@@ -146,6 +146,8 @@ export async function extractMp4FramesWithWebCodecs(
     fps: number;
     maxEdge?: number;
     jpegQuality?: number;
+    startTimeSeconds?: number;
+    startIndexOffset?: number;
     onFrame: (frame: BrowserExtractedFrame, done: number, expectedTotal: number) => Promise<void> | void;
     waitIfPaused?: () => Promise<void>;
     shouldCancel?: () => boolean;
@@ -181,8 +183,9 @@ export async function extractMp4FramesWithWebCodecs(
   let canvas: HTMLCanvasElement | null = null;
   let ctx: CanvasRenderingContext2D | null = null;
   let decoder: VideoDecoder | null = null;
-  let savedCount = 0;
-  let nextTargetTime = 0;
+  const startT = Math.max(0, options.startTimeSeconds ?? 0);
+  let savedCount = Math.max(0, options.startIndexOffset ?? 0);
+  let nextTargetTime = startT;
   let cancelled = false;
   let decodeError: Error | null = null;
   let frameWriteChain = Promise.resolve();
@@ -234,6 +237,10 @@ export async function extractMp4FramesWithWebCodecs(
             return;
           }
           const tSec = Math.max(0, (videoFrame.timestamp ?? 0) / 1_000_000);
+          if (startT > 0 && tSec + 0.0005 < startT) {
+            videoFrame.close();
+            return;
+          }
           const shouldKeep = options.mode === 'every' || tSec + 0.0005 >= nextTargetTime;
           if (!shouldKeep) {
             videoFrame.close();
@@ -375,15 +382,17 @@ export async function extractMp4FramesWithWebCodecs(
     if (!cancelled) {
       mp4file.flush();
       await drainSamples();
-      if (decoder && decoder.state === 'configured') {
-        await decoder.flush();
+      const activeDecoder = decoder as VideoDecoder | null;
+      if (activeDecoder && activeDecoder.state === 'configured') {
+        await activeDecoder.flush();
       }
     }
     await frameWriteChain;
     if (decodeError) throw decodeError;
   } finally {
     try {
-      if (decoder && decoder.state !== 'closed') decoder.close();
+      const activeDecoder = decoder as VideoDecoder | null;
+      if (activeDecoder && activeDecoder.state !== 'closed') activeDecoder.close();
     } catch {
       // ignore close errors
     }

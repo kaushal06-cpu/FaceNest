@@ -25,7 +25,9 @@ jobs:
         with:
           node-version: '22'
           cache: npm
-      - run: npm install --legacy-peer-deps || npm install
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
       - run: npm run build
         env:
           VITE_BASE_PATH: /FaceNest/

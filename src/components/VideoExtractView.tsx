@@ -5,12 +5,14 @@ import {
   Download,
   Film,
   Maximize2,
+  Play,
   ScanFace,
-  Square,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import type { BackendHealth } from '../types/facenest';
+import { ProgressPanel } from './ProgressPanel';
 import {
   runBrowserFaceSort,
   type BrowserSortController,
@@ -19,9 +21,16 @@ import {
 } from '../utils/browserFaceClient';
 import {
   clearVideoRunFrames,
+  deleteDraftRecord,
+  getDraftRecord,
   getVideoFrameBlob,
+  makeThumbnailDataUrl,
+  saveDraftRecord,
+  saveMediaHistoryEntry,
   saveVideoFrameBlob,
+  type MediaHistoryRecord,
   type StoredBrowserRun,
+  type VideoDraftRecord,
 } from '../utils/facenestDb';
 import {
   createZipBlob,
@@ -33,17 +42,35 @@ import {
   triggerBlobDownload,
   type BrowserExtractedFrameMeta,
 } from '../utils/browserMedia';
+import {
+  explainUnsupportedVideoFormat,
+  extractMp4FramesWithWebCodecs,
+  isMp4File,
+  isWebCodecsSupported,
+  probeMp4AccurateMeta,
+} from '../utils/webCodecsExtractor';
 import { estimateVideoFrameCount, formatDuration } from '../utils/scrfdMath';
 
 interface VideoExtractViewProps {
   health: BackendHealth | null;
+  reopenEntry?: MediaHistoryRecord | null;
+  onReopenConsumed?: () => void;
+  onVideoSavedToHistory?: () => void;
   onSortedVideoRun: (run: StoredBrowserRun) => void;
 }
 
 const PAGE_SIZE = 48;
+const ZIP_BATCH_SIZE = 400;
+const MAX_DRAFT_SOURCE_BLOB_BYTES = 150 * 1024 * 1024; // 150 MB
 
-export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
+export function VideoExtractView({
+  reopenEntry,
+  onReopenConsumed,
+  onVideoSavedToHistory,
+  onSortedVideoRun,
+}: VideoExtractViewProps) {
   const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [videoMetaLabel, setVideoMetaLabel] = useState<string | null>(null);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [browserMeta, setBrowserMeta] = useState<{
@@ -51,6 +78,9 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
     height: number;
     durationSeconds: number;
     estimatedSourceFps: number;
+    exactFrameCount?: number;
+    codec?: string;
+    accurateMethod?: boolean;
   } | null>(null);
 
   const [mode, setMode] = useState<'fps' | 'every'>('fps');
@@ -60,8 +90,22 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
   const [frameMetas, setFrameMetas] = useState<BrowserExtractedFrameMeta[]>([]);
   const [pageUrls, setPageUrls] = useState<Record<number, string>>({});
   const [browserPage, setBrowserPage] = useState(1);
+  const [zipBatchIdx, setZipBatchIdx] = useState(0);
+
   const [extracting, setExtracting] = useState(false);
-  const [progress, setProgress] = useState<{ done: number; total: number; elapsedSec: number } | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [decoderLabel, setDecoderLabel] = useState<string | null>(null);
+  const [progress, setProgress] = useState<{
+    done: number;
+    total: number;
+    elapsedSec: number;
+    etaSec: number | null;
+    fpsRate: number;
+    lastTimeSec: number;
+  } | null>(null);
+
+  // Saved draft state (survives page reload for resume)
+  const [savedDraft, setSavedDraft] = useState<VideoDraftRecord | null>(null);
 
   // Full-screen viewer state
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
@@ -77,21 +121,150 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
 
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const cancelExtractRef = useRef(false);
+  const pausedRef = useRef(false);
+  const pauseResolversRef = useRef<Array<() => void>>([]);
   const sortControllerRef = useRef<BrowserSortController | null>(null);
   const pageUrlsRef = useRef<Record<number, string>>({});
   const viewerUrlRef = useRef<string | null>(null);
   const previewUrlRef = useRef<string | null>(null);
+  const metasRef = useRef<BrowserExtractedFrameMeta[]>([]);
+  const activeRunIdRef = useRef<string | null>(null);
+  const lastFlushMsRef = useRef(0);
+  const draftLoadedRef = useRef(false);
+  const currentHistoryIdRef = useRef<string | null>(null);
+
+  const setPausedState = (next: boolean) => {
+    pausedRef.current = next;
+    setPaused(next);
+    if (!next) {
+      const list = pauseResolversRef.current.splice(0, pauseResolversRef.current.length);
+      for (const resolve of list) resolve();
+    }
+  };
+
+  const waitIfPaused = async () => {
+    if (!pausedRef.current) return;
+    await new Promise<void>((resolve) => {
+      pauseResolversRef.current.push(resolve);
+    });
+  };
 
   useEffect(() => {
     return () => {
       cancelExtractRef.current = true;
+      pausedRef.current = false;
+      for (const r of pauseResolversRef.current.splice(0)) r();
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
       if (viewerUrlRef.current) URL.revokeObjectURL(viewerUrlRef.current);
       for (const u of Object.values(pageUrlsRef.current)) URL.revokeObjectURL(u);
     };
   }, []);
 
-  // Load ONLY the current page's Object URLs from IndexedDB so RAM stays low on 10+ minute videos
+  // Restore saved video draft on initial mount so frames survive browser reload
+  useEffect(() => {
+    if (draftLoadedRef.current) return;
+    draftLoadedRef.current = true;
+    let active = true;
+    const restoreDraft = async () => {
+      try {
+        const draft = await getDraftRecord<VideoDraftRecord>('video_draft');
+        if (!active || !draft || draft.frameMetas.length === 0) return;
+        setSavedDraft(draft);
+        // Only auto-restore into gallery if no reopenEntry is already active
+        if (!activeRunIdRef.current) {
+          activeRunIdRef.current = draft.videoRunId;
+          metasRef.current = draft.frameMetas;
+          setVideoRunId(draft.videoRunId);
+          setFrameMetas(draft.frameMetas);
+          setMode(draft.mode);
+          setBrowserFps(draft.fps);
+          setMaxEdge(draft.maxEdge);
+          setVideoMetaLabel(`${draft.videoName} (${formatBytes(draft.videoSizeBytes)})`);
+          setBrowserMeta({
+            width: draft.width,
+            height: draft.height,
+            durationSeconds: draft.durationSeconds,
+            estimatedSourceFps: draft.fps || 30,
+          });
+          if (draft.sourceBlob) {
+            const restoredFile = new File([draft.sourceBlob], draft.videoName, {
+              type: draft.videoMime || 'video/mp4',
+            });
+            setVideoFile(restoredFile);
+            if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+            const url = URL.createObjectURL(restoredFile);
+            previewUrlRef.current = url;
+            setVideoPreviewUrl(url);
+          }
+          const incomplete = draft.completedCount < draft.expectedTotal;
+          setNotice(
+            incomplete
+              ? `Restored ${draft.completedCount.toLocaleString()} / ~${draft.expectedTotal.toLocaleString()} saved frame(s) from "${draft.videoName}" (up to ${draft.lastTimestampSeconds.toFixed(1)}s). Tap Resume to continue.`
+              : `Restored ${draft.completedCount.toLocaleString()} extracted frame(s) from "${draft.videoName}".`
+          );
+        }
+      } catch {
+        // ignore storage errors
+      }
+    };
+    void restoreDraft();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Reopen a video extraction entry when tapped from History
+  useEffect(() => {
+    if (!reopenEntry) return;
+    let active = true;
+    const applyReopen = async () => {
+      cancelExtractRef.current = true;
+      setPausedState(false);
+      for (const u of Object.values(pageUrlsRef.current)) URL.revokeObjectURL(u);
+      pageUrlsRef.current = {};
+      setPageUrls({});
+
+      const rid = reopenEntry.videoRunId;
+      const metas = reopenEntry.videoFramesMeta ?? [];
+      if (!rid || metas.length === 0) {
+        setError('This saved video entry does not contain stored frames.');
+        onReopenConsumed?.();
+        return;
+      }
+
+      if (!active) return;
+      activeRunIdRef.current = rid;
+      currentHistoryIdRef.current = reopenEntry.id;
+      metasRef.current = metas;
+      setVideoRunId(rid);
+      setFrameMetas(metas);
+      setBrowserPage(1);
+      setZipBatchIdx(0);
+      setViewerIndex(null);
+      setError(null);
+      setSavedDraft(null);
+      setMode(reopenEntry.mode ?? 'fps');
+      if (reopenEntry.fps) setBrowserFps(reopenEntry.fps);
+      setVideoMetaLabel(reopenEntry.title);
+      const [wStr, hStr] = (reopenEntry.resolution || '0x0').split(/[×x]/);
+      setBrowserMeta({
+        width: Number(wStr) || 0,
+        height: Number(hStr) || 0,
+        durationSeconds: reopenEntry.durationSeconds || 0,
+        estimatedSourceFps: reopenEntry.fps || 30,
+      });
+      setNotice(
+        `Reopened "${reopenEntry.title}" with ${metas.length.toLocaleString()} saved frame(s) from History.`
+      );
+      onReopenConsumed?.();
+    };
+    void applyReopen();
+    return () => {
+      active = false;
+    };
+  }, [reopenEntry, onReopenConsumed]);
+
+  // Load ONLY the current page's Object URLs from IndexedDB so RAM stays flat on 30-60 min videos
   useEffect(() => {
     let active = true;
     const loadPageBlobs = async () => {
@@ -157,17 +330,21 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
     return () => window.removeEventListener('keydown', onKey);
   }, [viewerIndex, frameMetas.length]);
 
-  const resetFrames = async (oldRunId: string | null) => {
+  const resetFrames = async (oldRunId: string | null, keepIfHistory = true) => {
     for (const u of Object.values(pageUrlsRef.current)) URL.revokeObjectURL(u);
     pageUrlsRef.current = {};
     setPageUrls({});
+    metasRef.current = [];
     setFrameMetas([]);
     setBrowserPage(1);
+    setZipBatchIdx(0);
     setProgress(null);
     setViewerIndex(null);
-    if (oldRunId) {
+    // Do NOT delete frames that belong to a saved History entry
+    if (oldRunId && (!keepIfHistory || currentHistoryIdRef.current === null)) {
       await clearVideoRunFrames(oldRunId).catch(() => {});
     }
+    currentHistoryIdRef.current = null;
   };
 
   const ingestVideo = async (file: File | null) => {
@@ -179,21 +356,57 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
       return;
     }
 
-    await resetFrames(videoRunId);
-    setVideoRunId(null);
+    // Check if the user is re-picking the exact same file to resume an incomplete draft
+    const isSameDraftFile =
+      savedDraft &&
+      savedDraft.videoName === file.name &&
+      savedDraft.videoSizeBytes === file.size &&
+      savedDraft.completedCount < savedDraft.expectedTotal;
+
+    if (!isSameDraftFile) {
+      await resetFrames(videoRunId, true);
+      activeRunIdRef.current = null;
+      setVideoRunId(null);
+    }
 
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
     const nextUrl = URL.createObjectURL(file);
     previewUrlRef.current = nextUrl;
     setVideoFile(file);
+    setVideoMetaLabel(`${file.name} (${formatBytes(file.size)})`);
     setVideoPreviewUrl(nextUrl);
 
     try {
-      const meta = await probeBrowserVideo(file);
-      setBrowserMeta(meta);
+      const [basicMeta, accurateMeta] = await Promise.all([
+        probeBrowserVideo(file),
+        isMp4File(file) ? probeMp4AccurateMeta(file) : Promise.resolve(null),
+      ]);
+      if (accurateMeta && accurateMeta.durationSeconds > 0) {
+        setBrowserMeta({
+          width: accurateMeta.width || basicMeta.width,
+          height: accurateMeta.height || basicMeta.height,
+          durationSeconds: accurateMeta.durationSeconds,
+          estimatedSourceFps: accurateMeta.fps || basicMeta.estimatedSourceFps,
+          exactFrameCount: accurateMeta.exactFrameCount || undefined,
+          codec: accurateMeta.codec || undefined,
+          accurateMethod: true,
+        });
+      } else {
+        setBrowserMeta({ ...basicMeta, accurateMethod: false });
+      }
+      if (isSameDraftFile) {
+        setNotice(
+          `Matched saved progress for "${file.name}" (${savedDraft.completedCount.toLocaleString()} frames saved). Tap Resume extraction to continue.`
+        );
+      }
     } catch (err) {
       setBrowserMeta(null);
-      setError(err instanceof Error ? err.message : 'Browser could not read video metadata.');
+      setError(
+        explainUnsupportedVideoFormat(
+          file,
+          err instanceof Error ? err.message : undefined
+        )
+      );
     }
   };
 
@@ -211,72 +424,274 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
   };
 
   const expectedCount = browserMeta
-    ? estimateVideoFrameCount(browserMeta.durationSeconds, mode, browserFps, browserMeta.estimatedSourceFps)
+    ? mode === 'every' && browserMeta.exactFrameCount
+      ? browserMeta.exactFrameCount
+      : estimateVideoFrameCount(
+          browserMeta.durationSeconds,
+          mode,
+          browserFps,
+          browserMeta.estimatedSourceFps
+        )
     : 0;
 
-  const handleStartExtract = async () => {
-    if (!videoFile || !browserMeta) return;
-    setError(null);
-    setNotice(null);
-    await resetFrames(videoRunId);
-
-    const nextRunId = `vid_${Date.now().toString(36)}`;
-    setVideoRunId(nextRunId);
-    setExtracting(true);
-    cancelExtractRef.current = false;
-    const t0 = performance.now();
-
+  const persistVideoDraft = async (
+    runId: string,
+    file: File,
+    meta: NonNullable<typeof browserMeta>,
+    expTotal: number,
+    lastTs: number
+  ) => {
     try {
-      const metas: BrowserExtractedFrameMeta[] = [];
-      const res = await streamBrowserVideoFrames(videoFile, {
+      const storeBlob = file.size <= MAX_DRAFT_SOURCE_BLOB_BYTES ? file : null;
+      const draft: VideoDraftRecord = {
+        id: 'video_draft',
+        updatedAt: Date.now(),
+        videoRunId: runId,
+        videoName: file.name,
+        videoSizeBytes: file.size,
+        videoMime: file.type || 'video/mp4',
+        width: meta.width,
+        height: meta.height,
+        durationSeconds: meta.durationSeconds,
         mode,
         fps: browserFps,
         maxEdge,
-        jpegQuality: 0.8,
-        expectedTotal: expectedCount,
-        shouldCancel: () => cancelExtractRef.current,
-        onFrame: async (frame, done, total) => {
-          // Persist blob directly to IndexedDB to keep RAM flat on long videos
-          await saveVideoFrameBlob({
-            key: `${nextRunId}:${frame.index}`,
-            videoRunId: nextRunId,
-            index: frame.index,
-            timestampSeconds: frame.timestampSeconds,
-            name: frame.name,
-            blob: frame.blob,
-          });
-          metas.push({
-            index: frame.index,
-            timestampSeconds: frame.timestampSeconds,
-            name: frame.name,
-            sizeBytes: frame.sizeBytes,
-          });
-          setFrameMetas((prev) => [...prev, metas[metas.length - 1]]);
-          setProgress({
-            done,
-            total,
-            elapsedSec: (performance.now() - t0) / 1000,
-          });
-        },
-      });
-
-      setNotice(
-        res.cancelled
-          ? `Stopped after extracting ${res.extractedCount} frame(s) (saved locally for viewing & ZIP).`
-          : `Extracted ${res.extractedCount} frame(s) from 0s to ${formatDuration(res.durationSeconds)}. Click any frame for full-screen view, or sort faces separately below.`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Frame extraction failed.');
-    } finally {
-      setExtracting(false);
+        completedCount: metasRef.current.length,
+        expectedTotal: expTotal,
+        lastTimestampSeconds: lastTs,
+        frameMetas: metasRef.current,
+        sourceBlob: storeBlob,
+      };
+      await saveDraftRecord(draft);
+      setSavedDraft(draft);
+    } catch {
+      // ignore quota error when saving draft metadata
     }
   };
 
-  const handleDownloadFrameZip = async () => {
-    if (!videoRunId || frameMetas.length === 0 || !videoFile) return;
+  const persistToHistory = async (
+    runId: string,
+    title: string,
+    meta: NonNullable<typeof browserMeta>
+  ) => {
+    const metas = metasRef.current;
+    if (metas.length === 0) return;
+    let thumb = '';
+    try {
+      const firstRec = await getVideoFrameBlob(runId, metas[0].index);
+      if (firstRec) thumb = await makeThumbnailDataUrl(firstRec.blob, 160);
+    } catch {
+      // ignore
+    }
+    const histId = currentHistoryIdRef.current ?? `vhist_${runId}`;
+    currentHistoryIdRef.current = histId;
+    const totalBytes = metas.reduce((acc, m) => acc + (m.sizeBytes || 0), 0);
+    await saveMediaHistoryEntry({
+      id: histId,
+      kind: 'video-extract',
+      title,
+      createdAt: Date.now(),
+      sizeBytes: totalBytes,
+      durationSeconds: meta.durationSeconds,
+      resolution: `${meta.width}×${meta.height}`,
+      frameCount: metas.length,
+      videoRunId: runId,
+      mode,
+      fps: browserFps,
+      thumbnail: thumb,
+      videoFramesMeta: metas,
+    });
+    onVideoSavedToHistory?.();
+  };
+
+  const runExtraction = async (isResume: boolean) => {
+    if (!videoFile || !browserMeta) return;
     setError(null);
-    const maxZipBatch = 400;
-    const slice = frameMetas.slice(0, maxZipBatch);
+    setNotice(null);
+
+    let nextRunId = videoRunId;
+    let startTimeSeconds = 0;
+    let startIndexOffset = 0;
+
+    if (isResume && savedDraft && savedDraft.videoRunId) {
+      nextRunId = savedDraft.videoRunId;
+      startIndexOffset = metasRef.current.length;
+      const step = mode === 'fps' ? 1 / Math.max(0.05, Math.min(60, browserFps)) : 0.001;
+      startTimeSeconds = Math.max(0, savedDraft.lastTimestampSeconds + step);
+    } else {
+      await resetFrames(videoRunId, true);
+      nextRunId = `vid_${Date.now().toString(36)}`;
+      currentHistoryIdRef.current = null;
+    }
+
+    activeRunIdRef.current = nextRunId;
+    setVideoRunId(nextRunId);
+    setExtracting(true);
+    setPausedState(false);
+    cancelExtractRef.current = false;
+    const t0 = performance.now();
+    let lastTs = startTimeSeconds;
+    const canUseWebCodecs = isWebCodecsSupported() && isMp4File(videoFile);
+    setDecoderLabel(canUseWebCodecs ? 'WebCodecs (MP4)' : 'Browser video decoder');
+
+    const handleFrame = async (frame: {
+      index: number;
+      timestampSeconds: number;
+      name: string;
+      sizeBytes: number;
+      blob: Blob;
+    }, done: number, total: number) => {
+      await saveVideoFrameBlob({
+        key: `${nextRunId}:${frame.index}`,
+        videoRunId: nextRunId,
+        index: frame.index,
+        timestampSeconds: frame.timestampSeconds,
+        name: frame.name,
+        blob: frame.blob,
+      });
+      const meta: BrowserExtractedFrameMeta = {
+        index: frame.index,
+        timestampSeconds: frame.timestampSeconds,
+        name: frame.name,
+        sizeBytes: frame.sizeBytes,
+      };
+      metasRef.current.push(meta);
+      lastTs = frame.timestampSeconds;
+
+      const now = performance.now();
+      const elapsedSec = (now - t0) / 1000;
+      const gained = Math.max(1, metasRef.current.length - startIndexOffset);
+      const fpsRate = elapsedSec > 0.1 ? gained / elapsedSec : 0;
+      const effTotal = Math.max(metasRef.current.length, total, expectedCount);
+      const etaSec = fpsRate > 0 ? Math.max(0, (effTotal - metasRef.current.length) / fpsRate) : null;
+
+      // Batch React array updates to keep long 30-60 min runs smooth
+      if (now - lastFlushMsRef.current >= 120 || done <= 4 || done >= effTotal) {
+        lastFlushMsRef.current = now;
+        setFrameMetas([...metasRef.current]);
+        setProgress({
+          done: metasRef.current.length,
+          total: effTotal,
+          elapsedSec,
+          etaSec,
+          fpsRate,
+          lastTimeSec: lastTs,
+        });
+      }
+
+      // Checkpoint draft every 8 frames so reload preserves progress
+      if (metasRef.current.length % 8 === 0) {
+        await persistVideoDraft(nextRunId, videoFile, browserMeta, effTotal, lastTs);
+      }
+    };
+
+    try {
+      let result: { extractedCount: number; durationSeconds: number; cancelled: boolean };
+
+      if (canUseWebCodecs) {
+        try {
+          result = await extractMp4FramesWithWebCodecs(videoFile, {
+            mode,
+            fps: browserFps,
+            maxEdge,
+            jpegQuality: 0.8,
+            startTimeSeconds,
+            startIndexOffset,
+            onFrame: handleFrame,
+            waitIfPaused,
+            shouldCancel: () => cancelExtractRef.current,
+          });
+        } catch (wcErr) {
+          // Graceful fallback to <video> streaming when codec isn't supported by WebCodecs
+          if (cancelExtractRef.current) {
+            result = {
+              extractedCount: metasRef.current.length,
+              durationSeconds: browserMeta.durationSeconds,
+              cancelled: true,
+            };
+          } else {
+            setDecoderLabel('Browser video decoder (fallback)');
+            const resumeStep = mode === 'fps' ? 1 / Math.max(0.05, Math.min(60, browserFps)) : 0.001;
+            const fbStart = metasRef.current.length > startIndexOffset ? lastTs + resumeStep : startTimeSeconds;
+            result = await streamBrowserVideoFrames(videoFile, {
+              mode,
+              fps: browserFps,
+              maxEdge,
+              jpegQuality: 0.8,
+              expectedTotal: expectedCount,
+              startTimeSeconds: fbStart,
+              startIndexOffset: metasRef.current.length,
+              onFrame: handleFrame,
+              waitIfPaused,
+              shouldCancel: () => cancelExtractRef.current,
+            });
+            if (wcErr instanceof Error && !result.extractedCount) throw wcErr;
+          }
+        }
+      } else {
+        result = await streamBrowserVideoFrames(videoFile, {
+          mode,
+          fps: browserFps,
+          maxEdge,
+          jpegQuality: 0.8,
+          expectedTotal: expectedCount,
+          startTimeSeconds,
+          startIndexOffset,
+          onFrame: handleFrame,
+          waitIfPaused,
+          shouldCancel: () => cancelExtractRef.current,
+        });
+      }
+
+      setFrameMetas([...metasRef.current]);
+      const finalTotal = result.cancelled ? Math.max(expectedCount, metasRef.current.length) : metasRef.current.length;
+      await persistVideoDraft(nextRunId, videoFile, browserMeta, finalTotal, lastTs);
+      await persistToHistory(nextRunId, videoFile.name, browserMeta);
+
+      setNotice(
+        result.cancelled
+          ? `Paused & saved after ${metasRef.current.length.toLocaleString()} frame(s). You can resume anytime — even after reloading.`
+          : `Extracted ${metasRef.current.length.toLocaleString()} frame(s) from 0s to ${formatDuration(result.durationSeconds)} and saved to History.`
+      );
+    } catch (err) {
+      setFrameMetas([...metasRef.current]);
+      if (metasRef.current.length > 0) {
+        await persistVideoDraft(nextRunId, videoFile, browserMeta, expectedCount, lastTs);
+        await persistToHistory(nextRunId, videoFile.name, browserMeta);
+      }
+      setError(
+        explainUnsupportedVideoFormat(
+          videoFile,
+          err instanceof Error ? err.message : undefined
+        )
+      );
+    } finally {
+      setExtracting(false);
+      setPausedState(false);
+      setDecoderLabel(null);
+    }
+  };
+
+  const handleDiscardDraft = async () => {
+    cancelExtractRef.current = true;
+    setPausedState(false);
+    const draftRunId = savedDraft?.videoRunId ?? null;
+    await deleteDraftRecord('video_draft').catch(() => {});
+    setSavedDraft(null);
+    await resetFrames(draftRunId ?? videoRunId, true);
+    setVideoRunId(null);
+    activeRunIdRef.current = null;
+    setNotice('Cleared saved video draft.');
+  };
+
+  const totalZipBatches = Math.max(1, Math.ceil(frameMetas.length / ZIP_BATCH_SIZE));
+
+  const handleDownloadFrameZip = async () => {
+    if (!videoRunId || frameMetas.length === 0) return;
+    setError(null);
+    const safeBatch = Math.min(zipBatchIdx, totalZipBatches - 1);
+    const start = safeBatch * ZIP_BATCH_SIZE;
+    const slice = frameMetas.slice(start, start + ZIP_BATCH_SIZE);
     try {
       const entries: Array<{ name: string; data: Uint8Array }> = [];
       for (const m of slice) {
@@ -285,12 +700,12 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
           entries.push({ name: m.name, data: new Uint8Array(await rec.blob.arrayBuffer()) });
         }
       }
-      const base = sanitizeFilename(videoFile.name.replace(/\.[^.]+$/, ''), 'video');
-      triggerBlobDownload(createZipBlob(entries), `${base}_frames.zip`);
+      const rawName = videoFile?.name ?? videoMetaLabel ?? 'video';
+      const base = sanitizeFilename(rawName.replace(/\.[^.]+$/, ''), 'video');
+      const suffix = totalZipBatches > 1 ? `_part${safeBatch + 1}` : '';
+      triggerBlobDownload(createZipBlob(entries), `${base}_frames${suffix}.zip`);
       setNotice(
-        frameMetas.length > maxZipBatch
-          ? `Downloaded first ${maxZipBatch} frames as ${base}_frames.zip (to protect browser memory).`
-          : `Downloaded ${entries.length} frames as ${base}_frames.zip.`
+        `Downloaded ${entries.length} frame(s) (#${start + 1}–#${start + entries.length}) as ${base}_frames${suffix}.zip.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create frames ZIP.');
@@ -304,10 +719,11 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
   };
 
   const handleSortExtractedFrames = async () => {
-    if (!videoRunId || frameMetas.length === 0 || !videoFile) return;
+    if (!videoRunId || frameMetas.length === 0) return;
     setError(null);
     setNotice(null);
     setSorting(true);
+    const label = videoFile?.name ?? savedDraft?.videoName ?? videoMetaLabel ?? 'Video';
 
     try {
       const items: BrowserSortInputItem[] = [];
@@ -317,7 +733,7 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
         items.push({
           id: m.name,
           name: m.name,
-          relPath: `${videoFile.name}/${m.name}`,
+          relPath: `${label}/${m.name}`,
           sourceKind: 'video-frame',
           timestampSeconds: m.timestampSeconds,
           blob: rec.blob,
@@ -326,8 +742,8 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
 
       const saved = await runBrowserFaceSort(items, {
         runType: 'video',
-        sourceLabel: `Video: ${videoFile.name}`,
-        runName: `${videoFile.name} (frames)`,
+        sourceLabel: `Video: ${label}`,
+        runName: `${label} (frames)`,
         matchThreshold: sortThreshold,
         fastMode: true,
         retryCloseup: false,
@@ -343,6 +759,13 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
       setSorting(false);
     }
   };
+
+  const canResumeSavedDraft = Boolean(
+    savedDraft &&
+      savedDraft.completedCount > 0 &&
+      savedDraft.completedCount < savedDraft.expectedTotal &&
+      !extracting
+  );
 
   const totalPages = Math.max(1, Math.ceil(frameMetas.length / PAGE_SIZE));
   const currentSlice = frameMetas.slice((browserPage - 1) * PAGE_SIZE, browserPage * PAGE_SIZE);
@@ -367,9 +790,55 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
           Extract frames from 0s to the end, right in your browser.
         </h1>
         <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-          Choose every frame or N frames per second. Frames stream straight into IndexedDB as they are captured so long videos stay memory-safe, with a full-screen viewer and separate face sorting.
+          Uses hardware-accelerated WebCodecs on MP4 files (with automatic fallback for WebM and other formats). Frames stream directly into IndexedDB so 1–60 minute videos stay memory-safe, survive reloads, and reopen from History.
         </p>
       </section>
+
+      {canResumeSavedDraft && savedDraft && (
+        <section className="fn-card p-5 border-l-2 border-[var(--fn-accent)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1 text-xs">
+            <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
+              Saved progress ready to resume
+            </p>
+            <p className="font-medium text-sm">
+              {savedDraft.videoName} · {savedDraft.completedCount.toLocaleString()} / ~
+              {savedDraft.expectedTotal.toLocaleString()} frames saved (up to{' '}
+              {savedDraft.lastTimestampSeconds.toFixed(1)}s)
+            </p>
+            {!videoFile && (
+              <p className="text-[var(--fn-muted)]">
+                This file exceeds {Math.round(MAX_DRAFT_SOURCE_BLOB_BYTES / (1024 * 1024))} MB, so re-pick &ldquo;{savedDraft.videoName}&rdquo; to continue from {savedDraft.lastTimestampSeconds.toFixed(1)}s.
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {videoFile ? (
+              <button
+                type="button"
+                onClick={() => void runExtraction(true)}
+                className="px-3.5 py-2 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" /> Resume extraction
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => videoInputRef.current?.click()}
+                className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer"
+              >
+                Re-pick file to resume
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleDiscardDraft()}
+              className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Discard draft
+            </button>
+          </div>
+        </section>
+      )}
 
       <section
         onDragOver={(e) => {
@@ -391,10 +860,8 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
             >
               <Film className="w-4 h-4" /> Choose video
             </button>
-            {videoFile && (
-              <span className="text-xs text-[var(--fn-muted)]">
-                {videoFile.name} ({formatBytes(videoFile.size)})
-              </span>
+            {videoMetaLabel && (
+              <span className="text-xs text-[var(--fn-muted)]">{videoMetaLabel}</span>
             )}
           </div>
           <span className="text-[11px] text-[var(--fn-muted)] hidden sm:inline-flex items-center gap-1">
@@ -417,23 +884,44 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
               {browserMeta && (
                 <div className="grid grid-cols-3 gap-3 bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3.5 text-xs">
                   <div>
-                    <span className="text-[10px] text-[var(--fn-muted)] block uppercase tracking-[0.12em]">Resolution</span>
+                    <span className="text-[10px] text-[var(--fn-muted)] block uppercase tracking-[0.12em]">
+                      Resolution
+                    </span>
                     <span className="fn-serif text-lg tabular-nums mt-0.5 block">
                       {browserMeta.width}×{browserMeta.height}
                     </span>
                   </div>
                   <div>
-                    <span className="text-[10px] text-[var(--fn-muted)] block uppercase tracking-[0.12em]">Duration</span>
+                    <span className="text-[10px] text-[var(--fn-muted)] block uppercase tracking-[0.12em]">
+                      Duration
+                    </span>
                     <span className="fn-serif text-lg tabular-nums mt-0.5 block">
                       {formatDuration(browserMeta.durationSeconds)}
                     </span>
                   </div>
                   <div>
-                    <span className="text-[10px] text-[var(--fn-muted)] block uppercase tracking-[0.12em]">Expected frames</span>
+                    <span className="text-[10px] text-[var(--fn-muted)] block uppercase tracking-[0.12em]">
+                      {browserMeta.exactFrameCount && mode === 'every' ? 'Exact frames' : 'Expected frames'}
+                    </span>
                     <span className="fn-serif text-lg tabular-nums text-[var(--fn-accent)] mt-0.5 block">
-                      ~{expectedCount.toLocaleString()}
+                      {browserMeta.exactFrameCount && mode === 'every' ? '' : '~'}
+                      {expectedCount.toLocaleString()}
                     </span>
                   </div>
+                  {(browserMeta.codec || browserMeta.accurateMethod !== undefined) && (
+                    <div className="col-span-3 pt-2 border-t border-[var(--fn-border)] text-[11px] text-[var(--fn-muted)] flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        {browserMeta.accurateMethod && isWebCodecsSupported()
+                          ? 'Frame-accurate MP4 decoder ready (WebCodecs)'
+                          : 'Standard browser video decoder'}
+                      </span>
+                      {browserMeta.codec && (
+                        <span className="tabular-nums">
+                          {browserMeta.codec} · {browserMeta.estimatedSourceFps.toFixed(1)} fps
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -485,7 +973,7 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
                     onChange={(e) => setMaxEdge(Number(e.target.value))}
                     className="bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1 text-xs"
                   >
-                    <option value={480}>480 px (longest videos)</option>
+                    <option value={480}>480 px (longest 30–60 min videos)</option>
                     <option value={640}>640 px (balanced)</option>
                     <option value={960}>960 px (high detail)</option>
                     <option value={0}>Original resolution</option>
@@ -495,37 +983,41 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
-                    disabled={extracting || !browserMeta}
-                    onClick={handleStartExtract}
+                    disabled={extracting || !browserMeta || !videoFile}
+                    onClick={() => void runExtraction(false)}
                     className="px-4 py-2 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
                   >
                     {extracting ? 'Extracting frames...' : 'Extract frames'}
                   </button>
-                  {extracting && (
+                  {canResumeSavedDraft && videoFile && (
                     <button
                       type="button"
-                      onClick={() => {
-                        cancelExtractRef.current = true;
-                      }}
-                      className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs inline-flex items-center gap-1 cursor-pointer"
+                      disabled={extracting || !browserMeta}
+                      onClick={() => void runExtraction(true)}
+                      className="px-3.5 py-2 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium cursor-pointer"
                     >
-                      <Square className="w-3 h-3" /> Stop
+                      Resume from {savedDraft?.lastTimestampSeconds.toFixed(1)}s
                     </button>
                   )}
                 </div>
 
-                {progress && (
-                  <div className="space-y-1">
-                    <div className="h-[3px] w-full bg-[var(--fn-border)] overflow-hidden">
-                      <div
-                        className="h-full bg-[var(--fn-accent)] fn-transition"
-                        style={{ width: `${Math.min(100, progress.total > 0 ? (progress.done / progress.total) * 100 : 0)}%` }}
-                      />
-                    </div>
-                    <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
-                      Captured {progress.done} / ~{progress.total} frames · Elapsed {progress.elapsedSec.toFixed(1)}s
-                    </p>
-                  </div>
+                {extracting && progress && (
+                  <ProgressPanel
+                    label={decoderLabel ?? 'Extracting frames'}
+                    message={`Captured up to ${progress.lastTimeSec.toFixed(1)}s`}
+                    done={progress.done}
+                    total={progress.total}
+                    elapsedSeconds={progress.elapsedSec}
+                    etaSeconds={progress.etaSec}
+                    paused={paused}
+                    speedLabel={progress.fpsRate > 0 ? `${progress.fpsRate.toFixed(1)} frames/s` : undefined}
+                    onPause={() => setPausedState(true)}
+                    onResume={() => setPausedState(false)}
+                    onCancel={() => {
+                      cancelExtractRef.current = true;
+                      setPausedState(false);
+                    }}
+                  />
                 )}
               </div>
             </div>
@@ -551,7 +1043,7 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
             <div>
               <h2 className="fn-serif text-xl font-medium">Sort extracted frames by face (separate step)</h2>
               <p className="text-xs text-[var(--fn-muted)] mt-0.5">
-                Runs the local browser face engine over the {frameMetas.length} extracted frames and saves the result to History.
+                Runs the local browser face engine over the {frameMetas.length.toLocaleString()} extracted frames and saves the result to History.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3">
@@ -571,7 +1063,7 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
               <button
                 type="button"
                 disabled={sorting || extracting}
-                onClick={handleSortExtractedFrames}
+                onClick={() => void handleSortExtractedFrames()}
                 className="px-4 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <ScanFace className="w-3.5 h-3.5" />
@@ -593,7 +1085,8 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
             <div className="text-xs text-[var(--fn-muted)] space-y-1 tabular-nums">
               <p className="text-[var(--fn-ink)] font-medium">{sortProgress.message}</p>
               <p>
-                {sortProgress.done}/{sortProgress.total} · {sortProgress.imagesPerSec.toFixed(1)} img/s · ETA {formatDuration(sortProgress.etaSeconds)}
+                {sortProgress.done}/{sortProgress.total} · {sortProgress.imagesPerSec.toFixed(1)} img/s · ETA{' '}
+                {formatDuration(sortProgress.etaSeconds)}
               </p>
             </div>
           )}
@@ -606,19 +1099,38 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
           <div className="flex flex-wrap items-center justify-between gap-4 pb-3 border-b border-[var(--fn-border)]">
             <div>
               <h2 className="fn-serif text-2xl font-medium tabular-nums">
-                {frameMetas.length} frames extracted
+                {frameMetas.length.toLocaleString()} frames extracted
               </h2>
               <p className="text-xs text-[var(--fn-muted)]">
-                Stored safely in IndexedDB. Tap any frame to open the full-screen viewer.
+                Stored safely in IndexedDB (persists across reloads &amp; History). Tap any frame for full-screen view.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3">
+              {totalZipBatches > 1 && (
+                <select
+                  aria-label="ZIP batch selector"
+                  value={zipBatchIdx}
+                  onChange={(e) => setZipBatchIdx(Number(e.target.value))}
+                  className="bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-2 text-xs tabular-nums"
+                >
+                  {Array.from({ length: totalZipBatches }, (_, i) => {
+                    const s = i * ZIP_BATCH_SIZE + 1;
+                    const e = Math.min(frameMetas.length, (i + 1) * ZIP_BATCH_SIZE);
+                    return (
+                      <option key={i} value={i}>
+                        Frames {s}–{e}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
               <button
                 type="button"
-                onClick={handleDownloadFrameZip}
+                onClick={() => void handleDownloadFrameZip()}
                 className="px-4 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <Download className="w-3.5 h-3.5" /> Download ZIP
+                <Download className="w-3.5 h-3.5" />
+                {totalZipBatches > 1 ? `Download ZIP (part ${zipBatchIdx + 1})` : 'Download ZIP'}
               </button>
               <div className="flex items-center gap-2 text-xs tabular-nums">
                 <button
@@ -692,7 +1204,7 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => handleDownloadSingleFrame(viewerMeta.index)}
+                onClick={() => void handleDownloadSingleFrame(viewerMeta.index)}
                 className="px-3 py-1.5 border border-white/30 hover:border-white text-xs inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" /> Download
@@ -730,7 +1242,9 @@ export function VideoExtractView({ onSortedVideoRun }: VideoExtractViewProps) {
             <button
               type="button"
               disabled={viewerIndex >= frameMetas.length}
-              onClick={() => setViewerIndex((cur) => (cur !== null && cur < frameMetas.length ? cur + 1 : cur))}
+              onClick={() =>
+                setViewerIndex((cur) => (cur !== null && cur < frameMetas.length ? cur + 1 : cur))
+              }
               aria-label="Next frame"
               className="absolute right-2 p-2.5 bg-black/60 text-white border border-white/30 disabled:opacity-30 cursor-pointer"
             >

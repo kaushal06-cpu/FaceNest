@@ -3,27 +3,40 @@ import {
   ArrowDown,
   ArrowUp,
   Download,
+  Film,
   FolderOpen,
   GripVertical,
   Images,
   Music,
   Pause,
   Play,
+  Square,
   Trash2,
   Upload,
   Video,
+  Volume2,
 } from 'lucide-react';
 import { backendApi, mediaDownloadUrl } from '../api/backendClient';
+import { ROYALTY_FREE_TRACKS, loadRoyaltyFreeTrackAsFile, type RoyaltyFreeTrack } from '../data/royaltyFreeTracks';
 import type { BackendHealth } from '../types/facenest';
-import type { StoredBrowserRun } from '../utils/facenestDb';
 import {
+  makeThumbnailDataUrl,
+  saveMediaHistoryEntry,
+  type MediaHistoryRecord,
+  type StoredBrowserRun,
+} from '../utils/facenestDb';
+import { ProgressPanel } from './ProgressPanel';
+import {
+  formatBytes,
   isAudioFile,
   isImageFile,
+  isVideoFile,
   renderBrowserSlideshowWebM,
   sanitizeFilename,
   triggerBlobDownload,
   triggerUrlDownload,
 } from '../utils/browserMedia';
+import { extractAudioFromVideoFile } from '../utils/webCodecsExtractor';
 
 interface StudioPhoto {
   id: string;
@@ -35,25 +48,51 @@ interface StudioPhoto {
 interface StudioViewProps {
   health: BackendHealth | null;
   activeBrowserRun: StoredBrowserRun | null;
+  reopenExport?: MediaHistoryRecord | null;
+  onReopenConsumed?: () => void;
+  onExportSavedToHistory?: () => void;
 }
 
-export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
+export function StudioView({
+  health,
+  activeBrowserRun,
+  reopenExport,
+  onReopenConsumed,
+  onExportSavedToHistory,
+}: StudioViewProps) {
   const [available, setAvailable] = useState<StudioPhoto[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [secondsPerImage, setSecondsPerImage] = useState(2.0);
   const [resolution, setResolution] = useState('720p');
   const [fadeSeconds, setFadeSeconds] = useState(0.4);
-  const [musicFile, setMusicFile] = useState<File | null>(null);
   const [title, setTitle] = useState('FaceNest Reel');
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
 
-  // Live preview player state
+  // Audio state: built-in royalty-free track, own file, or extracted from video
+  const [musicFile, setMusicFile] = useState<File | null>(null);
+  const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
+  const [audioSourceLabel, setAudioSourceLabel] = useState<string | null>(null);
+  const [audioDuration, setAudioDuration] = useState(0);
+  const [musicStartSec, setMusicStartSec] = useState(0);
+  const [musicEndSec, setMusicEndSec] = useState<number>(20);
+  const [musicVolume, setMusicVolume] = useState(0.8);
+  const [loadingAudio, setLoadingAudio] = useState(false);
+  const [previewingAudio, setPreviewingAudio] = useState(false);
+
+  // Live slideshow preview player state
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
   const [previewIdx, setPreviewIdx] = useState(0);
 
+  // Export progress & Pause/Resume/Cancel state
   const [busy, setBusy] = useState(false);
-  const [progressPct, setProgressPct] = useState<number | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{
+    pct: number;
+    done: number;
+    total: number;
+    etaSec: number | null;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [result, setResult] = useState<{
@@ -68,46 +107,194 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const photosInputRef = useRef<HTMLInputElement | null>(null);
   const musicInputRef = useRef<HTMLInputElement | null>(null);
+  const videoAudioInputRef = useRef<HTMLInputElement | null>(null);
   const previewUrlsRef = useRef<string[]>([]);
   const resultBlobUrlRef = useRef<string | null>(null);
+  const musicUrlRef = useRef<string | null>(null);
   const musicAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioPreviewTimerRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
+  const cancelExportRef = useRef(false);
+  const pausedRef = useRef(false);
+  const pauseResolversRef = useRef<Array<() => void>>([]);
 
   const acceleratorReady = Boolean(health?.ok && health?.ffmpeg_installed);
 
+  const setPausedState = (next: boolean) => {
+    pausedRef.current = next;
+    setPaused(next);
+    if (!next) {
+      for (const r of pauseResolversRef.current.splice(0)) r();
+    }
+  };
+
+  const waitIfPaused = async () => {
+    if (!pausedRef.current) return;
+    await new Promise<void>((resolve) => {
+      pauseResolversRef.current.push(resolve);
+    });
+  };
+
+  const clearMusicAudioElement = () => {
+    if (audioPreviewTimerRef.current !== null) {
+      window.clearInterval(audioPreviewTimerRef.current);
+      audioPreviewTimerRef.current = null;
+    }
+    if (musicAudioRef.current) {
+      musicAudioRef.current.pause();
+      musicAudioRef.current.src = '';
+      musicAudioRef.current = null;
+    }
+    if (musicUrlRef.current) {
+      URL.revokeObjectURL(musicUrlRef.current);
+      musicUrlRef.current = null;
+    }
+    setPreviewingAudio(false);
+  };
+
   useEffect(() => {
     return () => {
+      cancelExportRef.current = true;
+      pausedRef.current = false;
+      for (const r of pauseResolversRef.current.splice(0)) r();
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
-      if (musicAudioRef.current) {
-        musicAudioRef.current.pause();
-        URL.revokeObjectURL(musicAudioRef.current.src);
-      }
+      clearMusicAudioElement();
       for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
       if (resultBlobUrlRef.current) URL.revokeObjectURL(resultBlobUrlRef.current);
     };
   }, []);
 
+  // Reopen a saved Studio export when tapped in History
+  useEffect(() => {
+    if (!reopenExport) return;
+    if (!reopenExport.blob) {
+      setError('This saved Studio export no longer contains its video file.');
+      onReopenConsumed?.();
+      return;
+    }
+    if (resultBlobUrlRef.current) URL.revokeObjectURL(resultBlobUrlRef.current);
+    const blobUrl = URL.createObjectURL(reopenExport.blob);
+    resultBlobUrlRef.current = blobUrl;
+    const ext = reopenExport.mimeType?.includes('mp4') ? 'mp4' : 'webm';
+    const filename = reopenExport.title.toLowerCase().endsWith(`.${ext}`)
+      ? reopenExport.title
+      : `${sanitizeFilename(reopenExport.title, 'facenest_reel')}.${ext}`;
+    setResult({
+      kind: 'browser-webm',
+      filename,
+      durationSeconds: reopenExport.durationSeconds,
+      resolution: reopenExport.resolution,
+      sizeBytes: reopenExport.sizeBytes || reopenExport.blob.size,
+      downloadUrl: blobUrl,
+    });
+    setTitle(reopenExport.title.replace(/\.(webm|mp4)$/i, ''));
+    setNotice(`Reopened saved Studio export "${filename}" from History.`);
+    setError(null);
+    onReopenConsumed?.();
+  }, [reopenExport, onReopenConsumed]);
+
+  // Keep volume updated live on any playing audio element
+  useEffect(() => {
+    if (musicAudioRef.current) {
+      musicAudioRef.current.volume = Math.max(0, Math.min(1, musicVolume));
+    }
+  }, [musicVolume]);
+
+  const applyMusicFile = async (
+    file: File,
+    label: string,
+    trackId: string | null = null
+  ) => {
+    clearMusicAudioElement();
+    const url = URL.createObjectURL(file);
+    musicUrlRef.current = url;
+    const probe = new Audio();
+    probe.preload = 'metadata';
+    probe.src = url;
+    const dur = await new Promise<number>((resolve) => {
+      probe.onloadedmetadata = () =>
+        resolve(Number.isFinite(probe.duration) ? probe.duration : 0);
+      probe.onerror = () => resolve(0);
+    });
+    setMusicFile(file);
+    setSelectedTrackId(trackId);
+    setAudioSourceLabel(label);
+    const cleanDur = dur > 0 ? Number(dur.toFixed(1)) : 20;
+    setAudioDuration(cleanDur);
+    setMusicStartSec(0);
+    setMusicEndSec(cleanDur);
+  };
+
+  const stopAudioPreview = () => {
+    if (audioPreviewTimerRef.current !== null) {
+      window.clearInterval(audioPreviewTimerRef.current);
+      audioPreviewTimerRef.current = null;
+    }
+    if (musicAudioRef.current) {
+      musicAudioRef.current.pause();
+    }
+    setPreviewingAudio(false);
+  };
+
+  const ensureAudioElement = () => {
+    if (!musicFile) return null;
+    if (!musicUrlRef.current) {
+      musicUrlRef.current = URL.createObjectURL(musicFile);
+    }
+    if (!musicAudioRef.current) {
+      const a = new Audio(musicUrlRef.current);
+      a.volume = Math.max(0, Math.min(1, musicVolume));
+      musicAudioRef.current = a;
+    }
+    return musicAudioRef.current;
+  };
+
+  const startTrimmedAudioLoop = (el: HTMLAudioElement) => {
+    const start = Math.max(0, musicStartSec);
+    const end = musicEndSec > start ? musicEndSec : audioDuration || el.duration || 0;
+    el.volume = Math.max(0, Math.min(1, musicVolume));
+    el.currentTime = start;
+    void el.play().catch(() => {});
+    if (audioPreviewTimerRef.current !== null) {
+      window.clearInterval(audioPreviewTimerRef.current);
+    }
+    audioPreviewTimerRef.current = window.setInterval(() => {
+      const limit = end > start ? end : el.duration;
+      if (Number.isFinite(limit) && limit > start && el.currentTime >= limit) {
+        el.currentTime = start;
+      }
+    }, 150);
+  };
+
+  const toggleAudioPreview = () => {
+    if (previewingAudio) {
+      stopAudioPreview();
+      return;
+    }
+    const el = ensureAudioElement();
+    if (!el) return;
+    startTrimmedAudioLoop(el);
+    setPreviewingAudio(true);
+  };
+
   const selectedPhotos = selectedIds
     .map((id) => available.find((p) => p.id === id))
     .filter((p): p is StudioPhoto => Boolean(p));
 
-  // Keep preview player running smoothly
+  // Keep live slideshow preview player running smoothly with trimmed audio & volume
   useEffect(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
     if (!isPlayingPreview || selectedPhotos.length === 0) {
-      musicAudioRef.current?.pause();
+      if (!previewingAudio) musicAudioRef.current?.pause();
       return;
     }
 
-    if (musicFile) {
-      if (!musicAudioRef.current) {
-        musicAudioRef.current = new Audio(URL.createObjectURL(musicFile));
-        musicAudioRef.current.loop = true;
-      }
-      void musicAudioRef.current.play().catch(() => {});
+    if (musicFile && musicVolume > 0) {
+      const el = ensureAudioElement();
+      if (el) startTrimmedAudioLoop(el);
     }
 
     const ms = Math.max(400, Math.round(secondsPerImage * 1000));
@@ -118,13 +305,15 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
     return () => {
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
     };
-  }, [isPlayingPreview, selectedPhotos.length, secondsPerImage, musicFile]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlayingPreview, selectedPhotos.length, secondsPerImage, musicFile, musicStartSec, musicEndSec]);
 
   const stopPreview = () => {
     setIsPlayingPreview(false);
+    stopAudioPreview();
     if (musicAudioRef.current) {
       musicAudioRef.current.pause();
-      musicAudioRef.current.currentTime = 0;
+      musicAudioRef.current.currentTime = Math.max(0, musicStartSec);
     }
   };
 
@@ -184,14 +373,14 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
     const files = Array.from(e.dataTransfer.files ?? []);
     const audio = files.find(isAudioFile);
     if (audio && !files.some(isImageFile)) {
-      setMusicFile(audio);
+      void applyMusicFile(audio, audio.name, null);
       setNotice(`Selected audio: ${audio.name}`);
       return;
     }
     if (files.length) ingestImages(files);
   };
 
-  const handleMusicPicked = (e: ChangeEvent<HTMLInputElement>) => {
+  const handleMusicPicked = async (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0] ?? null;
     e.currentTarget.value = '';
     if (!f) return;
@@ -199,14 +388,54 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
       setError('Please pick a supported audio file (MP3, WAV, M4A, AAC, FLAC, OGG).');
       return;
     }
-    if (musicAudioRef.current) {
-      musicAudioRef.current.pause();
-      URL.revokeObjectURL(musicAudioRef.current.src);
-      musicAudioRef.current = null;
+    setError(null);
+    await applyMusicFile(f, f.name, null);
+    setNotice(`Selected your audio: ${f.name}`);
+  };
+
+  const handleSelectBuiltInTrack = async (track: RoyaltyFreeTrack) => {
+    setError(null);
+    setLoadingAudio(true);
+    try {
+      const file = await loadRoyaltyFreeTrackAsFile(track);
+      await applyMusicFile(file, `${track.title} (CC0)`, track.id);
+      setNotice(`Loaded built-in track "${track.title}". Trim, adjust volume, or preview below.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load built-in track.');
+    } finally {
+      setLoadingAudio(false);
+    }
+  };
+
+  const handleExtractAudioFromVideo = async (e: ChangeEvent<HTMLInputElement>) => {
+    const videoFile = e.target.files?.[0] ?? null;
+    e.currentTarget.value = '';
+    if (!videoFile) return;
+    if (!isVideoFile(videoFile)) {
+      setError('Please choose a video file (MP4, WebM, MOV) containing audio.');
+      return;
     }
     setError(null);
-    setMusicFile(f);
-    setNotice(`Selected audio: ${f.name}`);
+    setLoadingAudio(true);
+    try {
+      const wavFile = await extractAudioFromVideoFile(videoFile);
+      await applyMusicFile(wavFile, `From video: ${videoFile.name}`, null);
+      setNotice(`Extracted audio from "${videoFile.name}" (${formatBytes(wavFile.size)}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not extract audio from video.');
+    } finally {
+      setLoadingAudio(false);
+    }
+  };
+
+  const removeMusic = () => {
+    clearMusicAudioElement();
+    setMusicFile(null);
+    setSelectedTrackId(null);
+    setAudioSourceLabel(null);
+    setAudioDuration(0);
+    setMusicStartSec(0);
+    setMusicEndSec(0);
   };
 
   const moveItem = (index: number, delta: -1 | 1) => {
@@ -250,7 +479,10 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
     setError(null);
     setNotice(null);
     setBusy(true);
-    setProgressPct(0);
+    setPausedState(false);
+    cancelExportRef.current = false;
+    setExportProgress({ pct: 0, done: 0, total: selectedPhotos.length, etaSec: null });
+
     try {
       const out = await renderBrowserSlideshowWebM(
         selectedPhotos.map((p) => p.blob),
@@ -259,9 +491,26 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
           fadeSeconds,
           resolution,
           musicFile,
-          onProgress: (pct) => setProgressPct(pct),
+          musicVolume,
+          musicStartSec,
+          musicEndSec: musicFile && musicEndSec > musicStartSec ? musicEndSec : null,
+          waitIfPaused,
+          shouldCancel: () => cancelExportRef.current,
+          onProgress: (pct, done, total, etaSeconds) =>
+            setExportProgress({
+              pct,
+              done: done ?? 0,
+              total: total ?? selectedPhotos.length,
+              etaSec: etaSeconds ?? null,
+            }),
         }
       );
+
+      if (out.cancelled) {
+        setNotice('Export cancelled.');
+        return;
+      }
+
       if (resultBlobUrlRef.current) URL.revokeObjectURL(resultBlobUrlRef.current);
       const blobUrl = URL.createObjectURL(out.blob);
       resultBlobUrlRef.current = blobUrl;
@@ -275,13 +524,36 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
         sizeBytes: out.blob.size,
         downloadUrl: blobUrl,
       });
+
+      // Save Studio export into IndexedDB History so user can reopen & replay after reload
+      let thumb = '';
+      try {
+        thumb = await makeThumbnailDataUrl(selectedPhotos[0].blob, 160);
+      } catch {
+        // ignore
+      }
+      await saveMediaHistoryEntry({
+        id: `studio_${Date.now().toString(36)}`,
+        kind: 'studio-export',
+        title: filename,
+        createdAt: Date.now(),
+        sizeBytes: out.blob.size,
+        durationSeconds: out.durationSeconds,
+        resolution,
+        mimeType: out.mimeType || 'video/webm',
+        blob: out.blob,
+        thumbnail: thumb,
+      });
+      onExportSavedToHistory?.();
+
       triggerBlobDownload(out.blob, filename);
-      setNotice(`Exported ${filename} directly in your browser and started download.`);
+      setNotice(`Exported ${filename}, saved to History, and started download.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Browser video export failed.');
     } finally {
       setBusy(false);
-      setProgressPct(null);
+      setPausedState(false);
+      setExportProgress(null);
     }
   };
 
@@ -290,9 +562,11 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
     stopPreview();
     setError(null);
     setBusy(true);
-    setProgressPct(10);
+    setExportProgress({ pct: 10, done: 0, total: selectedPhotos.length, etaSec: null });
     try {
-      const files = selectedPhotos.map((p) => new File([p.blob], p.name, { type: p.blob.type || 'image/jpeg' }));
+      const files = selectedPhotos.map(
+        (p) => new File([p.blob], p.name, { type: p.blob.type || 'image/jpeg' })
+      );
       const uploaded = await backendApi.uploadFiles(files, 'slideshow_photos');
       const imagePaths = uploaded.files.map((f) => f.path);
       let serverMusicPath: string | undefined;
@@ -325,12 +599,13 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
       setError(err instanceof Error ? err.message : 'MP4 export failed.');
     } finally {
       setBusy(false);
-      setProgressPct(null);
+      setExportProgress(null);
     }
   };
 
   const estDuration = selectedPhotos.length * secondsPerImage;
   const activePreviewPhoto = selectedPhotos[previewIdx] ?? selectedPhotos[0] ?? null;
+  const selectedTrack = ROYALTY_FREE_TRACKS.find((t) => t.id === selectedTrackId) ?? null;
 
   return (
     <div className="space-y-10">
@@ -358,7 +633,15 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
         accept="audio/*"
         className="sr-only"
         aria-label="Choose slideshow music input"
-        onChange={handleMusicPicked}
+        onChange={(e) => void handleMusicPicked(e)}
+      />
+      <input
+        ref={videoAudioInputRef}
+        type="file"
+        accept="video/*"
+        className="sr-only"
+        aria-label="Extract audio from video input"
+        onChange={(e) => void handleExtractAudioFromVideo(e)}
       />
 
       <section className="pb-7 border-b border-[var(--fn-border)] max-w-2xl">
@@ -366,10 +649,10 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
           03 / Make Video
         </p>
         <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
-          Preview, reorder, then export &amp; download.
+          Preview, reorder, add audio, then export.
         </h1>
         <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-          Pick or drag photos onto the studio, watch your slideshow with optional music in the live preview player, then download a WebM video right from your browser.
+          Pick or drag photos onto the studio, add a built-in CC0 soundtrack, your own audio, or sound extracted from a video, trim and preview volume, then export a WebM saved automatically to History.
         </p>
       </section>
 
@@ -457,7 +740,8 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
                   Preview Player
                 </span>
                 <span className="tabular-nums text-[var(--fn-muted)]">
-                  Slide {previewIdx + 1} / {selectedPhotos.length} · {((previewIdx + 1) * secondsPerImage).toFixed(1)}s / {estDuration.toFixed(1)}s
+                  Slide {previewIdx + 1} / {selectedPhotos.length} ·{' '}
+                  {((previewIdx + 1) * secondsPerImage).toFixed(1)}s / {estDuration.toFixed(1)}s
                 </span>
               </div>
               <div className="aspect-video bg-[#0A0A0B] border border-[var(--fn-border)] overflow-hidden flex items-center justify-center">
@@ -474,7 +758,11 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
                   onClick={() => (isPlayingPreview ? stopPreview() : setIsPlayingPreview(true))}
                   className="px-3.5 py-1.5 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
                 >
-                  {isPlayingPreview ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  {isPlayingPreview ? (
+                    <Pause className="w-3.5 h-3.5" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5" />
+                  )}
                   {isPlayingPreview ? 'Pause' : 'Play preview'}
                 </button>
                 <input
@@ -509,9 +797,15 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
                     }`}
                   >
                     <GripVertical className="w-3.5 h-3.5 text-[var(--fn-muted)] shrink-0" />
-                    <span className="text-xs text-[var(--fn-muted)] w-5 tabular-nums">{idx + 1}.</span>
+                    <span className="text-xs text-[var(--fn-muted)] w-5 tabular-nums">
+                      {idx + 1}.
+                    </span>
                     <div className="w-12 h-9 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden shrink-0">
-                      <img src={photo.previewUrl} alt={photo.name} className="w-full h-full object-cover" />
+                      <img
+                        src={photo.previewUrl}
+                        alt={photo.name}
+                        className="w-full h-full object-cover"
+                      />
                     </div>
                     <span className="text-xs truncate flex-1">{photo.name}</span>
                     <div className="flex items-center gap-1">
@@ -551,7 +845,10 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
 
         <aside className="lg:col-span-5 fn-card p-6 space-y-5 self-start">
           <div>
-            <label htmlFor="studio-title" className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5">
+            <label
+              htmlFor="studio-title"
+              className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5"
+            >
               Title / Download filename
             </label>
             <input
@@ -565,7 +862,10 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
 
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label htmlFor="studio-dur" className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5">
+              <label
+                htmlFor="studio-dur"
+                className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5"
+              >
                 Seconds / image
               </label>
               <input
@@ -580,7 +880,10 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
               />
             </div>
             <div>
-              <label htmlFor="studio-fade" className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5">
+              <label
+                htmlFor="studio-fade"
+                className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5"
+              >
                 Crossfade (sec)
               </label>
               <input
@@ -597,7 +900,10 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
           </div>
 
           <div>
-            <label htmlFor="studio-res" className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5">
+            <label
+              htmlFor="studio-res"
+              className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5"
+            >
               Resolution
             </label>
             <select
@@ -612,30 +918,156 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
             </select>
           </div>
 
-          <div className="space-y-2">
-            <button
-              type="button"
-              onClick={() => musicInputRef.current?.click()}
-              className="w-full py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Music className="w-3.5 h-3.5" />
-              {musicFile ? `Music: ${musicFile.name}` : 'Choose optional music'}
-            </button>
-            {musicFile && (
+          {/* Audio section: Royalty-free tracks, own audio, or extracted from video */}
+          <div className="space-y-3 pt-3 border-t border-[var(--fn-border)]">
+            <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
+              Soundtrack (optional)
+            </p>
+
+            <div className="space-y-1.5">
+              {ROYALTY_FREE_TRACKS.map((track) => {
+                const active = selectedTrackId === track.id;
+                return (
+                  <button
+                    key={track.id}
+                    type="button"
+                    disabled={loadingAudio}
+                    onClick={() => void handleSelectBuiltInTrack(track)}
+                    className={`w-full text-left px-3 py-2 border text-xs flex items-center justify-between gap-2 cursor-pointer disabled:opacity-50 ${
+                      active
+                        ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
+                        : 'border-[var(--fn-border)] hover:border-[var(--fn-ink)]'
+                    }`}
+                  >
+                    <span className="min-w-0">
+                      <span className="font-medium block truncate">{track.title}</span>
+                      <span className="text-[10px] text-[var(--fn-muted)] block truncate">
+                        {track.mood} · {track.durationSeconds}s · {track.licenseName}
+                      </span>
+                    </span>
+                    <Music className="w-3.5 h-3.5 shrink-0 text-[var(--fn-muted)]" />
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  if (musicAudioRef.current) {
-                    musicAudioRef.current.pause();
-                    URL.revokeObjectURL(musicAudioRef.current.src);
-                    musicAudioRef.current = null;
-                  }
-                  setMusicFile(null);
-                }}
-                className="w-full text-[11px] text-[var(--fn-muted)] hover:text-[var(--fn-accent)] cursor-pointer"
+                disabled={loadingAudio}
+                onClick={() => musicInputRef.current?.click()}
+                className="py-2 px-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
-                Remove music
+                <Music className="w-3.5 h-3.5" /> My audio file
               </button>
+              <button
+                type="button"
+                disabled={loadingAudio}
+                onClick={() => videoAudioInputRef.current?.click()}
+                className="py-2 px-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Film className="w-3.5 h-3.5" /> From my video
+              </button>
+            </div>
+
+            {loadingAudio && (
+              <p className="text-[11px] text-[var(--fn-muted)]">Loading audio track...</p>
+            )}
+
+            {musicFile && (
+              <div className="bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 space-y-3 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-medium truncate">{audioSourceLabel ?? musicFile.name}</p>
+                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                      Length: {audioDuration.toFixed(1)}s · {formatBytes(musicFile.size)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={removeMusic}
+                    className="text-[11px] text-[var(--fn-muted)] hover:text-[var(--fn-accent)] cursor-pointer shrink-0"
+                  >
+                    Remove
+                  </button>
+                </div>
+
+                {selectedTrack && (
+                  <p className="text-[10px] text-[var(--fn-muted)] leading-snug">
+                    {selectedTrack.attribution}
+                  </p>
+                )}
+
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-[var(--fn-muted)] uppercase tracking-[0.1em] block">
+                      Trim start (s)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.max(0, musicEndSec - 0.5)}
+                      step={0.5}
+                      value={musicStartSec}
+                      onChange={(e) => {
+                        const v = Math.max(0, Number(e.target.value) || 0);
+                        setMusicStartSec(Math.min(v, Math.max(0, musicEndSec - 0.5)));
+                      }}
+                      className="w-full bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1 text-xs tabular-nums"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-[var(--fn-muted)] uppercase tracking-[0.1em] block">
+                      Trim end (s)
+                    </span>
+                    <input
+                      type="number"
+                      min={Math.min(audioDuration, musicStartSec + 0.5)}
+                      max={Math.max(1, audioDuration)}
+                      step={0.5}
+                      value={musicEndSec}
+                      onChange={(e) => {
+                        const v = Math.max(musicStartSec + 0.5, Number(e.target.value) || audioDuration);
+                        setMusicEndSec(Math.min(v, audioDuration || v));
+                      }}
+                      className="w-full bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1 text-xs tabular-nums"
+                    />
+                  </label>
+                </div>
+
+                <label className="flex items-center gap-2.5">
+                  <Volume2 className="w-3.5 h-3.5 text-[var(--fn-muted)] shrink-0" />
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={musicVolume}
+                    onChange={(e) => setMusicVolume(Number(e.target.value))}
+                    aria-label="Audio volume"
+                    className="flex-1 fn-range"
+                  />
+                  <span className="w-9 text-right tabular-nums font-medium">
+                    {Math.round(musicVolume * 100)}%
+                  </span>
+                </label>
+
+                <button
+                  type="button"
+                  onClick={toggleAudioPreview}
+                  className="w-full py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] bg-[var(--fn-bg)] text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {previewingAudio ? (
+                    <>
+                      <Square className="w-3 h-3" /> Stop audio preview
+                    </>
+                  ) : (
+                    <>
+                      <Play className="w-3 h-3" /> Preview trimmed audio ({musicStartSec.toFixed(1)}s–{musicEndSec.toFixed(1)}s)
+                    </>
+                  )}
+                </button>
+              </div>
             )}
           </div>
 
@@ -648,20 +1080,41 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
             <button
               type="button"
               disabled={busy || selectedPhotos.length === 0}
-              onClick={handleExportBrowserWebM}
+              onClick={() => void handleExportBrowserWebM()}
               className="w-full py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
             >
               <Video className="w-4 h-4" />
-              {busy ? `Exporting${progressPct !== null ? ` (${progressPct}%)` : '...'}` : 'Export & download video (WebM)'}
+              {busy
+                ? `Exporting${exportProgress ? ` (${exportProgress.pct}%)` : '...'}`
+                : 'Export & download video (WebM)'}
             </button>
             {selectedPhotos.length === 0 && (
-              <p className="text-[11px] text-[var(--fn-muted)]">Add at least one photo to enable export.</p>
+              <p className="text-[11px] text-[var(--fn-muted)]">
+                Add at least one photo to enable export.
+              </p>
+            )}
+            {busy && exportProgress && (
+              <ProgressPanel
+                label="Exporting WebM"
+                message={`Rendering slide ${exportProgress.done} / ${exportProgress.total}`}
+                done={exportProgress.done}
+                total={exportProgress.total}
+                percent={exportProgress.pct}
+                etaSeconds={exportProgress.etaSec}
+                paused={paused}
+                onPause={() => setPausedState(true)}
+                onResume={() => setPausedState(false)}
+                onCancel={() => {
+                  cancelExportRef.current = true;
+                  setPausedState(false);
+                }}
+              />
             )}
             {acceleratorReady && (
               <button
                 type="button"
                 disabled={busy || selectedPhotos.length === 0}
-                onClick={handleExportBackendMp4}
+                onClick={() => void handleExportBackendMp4()}
                 className="w-full py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" /> Export MP4 (local accelerator)
@@ -683,9 +1136,15 @@ export function StudioView({ health, activeBrowserRun }: StudioViewProps) {
           {result && (
             <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-3 py-2.5 text-xs space-y-2">
               <p className="font-medium">
-                Ready: {result.filename} ({result.resolution} · {result.durationSeconds}s)
+                Ready: {result.filename} ({result.resolution} · {result.durationSeconds}s ·{' '}
+                {formatBytes(result.sizeBytes)})
               </p>
-              <video src={result.downloadUrl} controls playsInline className="w-full max-h-40 bg-black" />
+              <video
+                src={result.downloadUrl}
+                controls
+                playsInline
+                className="w-full max-h-40 bg-black"
+              />
               <a
                 href={result.downloadUrl}
                 download={result.filename}
