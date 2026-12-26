@@ -15,7 +15,6 @@ ThemeData buildFaceNestTheme() {
   return ThemeData(
     brightness: Brightness.dark,
     scaffoldBackgroundColor: FaceNestColors.background,
-    fontFamily: 'DMSans',
     colorScheme: const ColorScheme.dark(
       surface: FaceNestColors.surface,
       primary: FaceNestColors.accent,

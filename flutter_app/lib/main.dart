@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'engine/scan_controller.dart';
 import 'screens/home_screen.dart';
 import 'theme/facenest_theme.dart';
 
@@ -7,8 +8,27 @@ void main() {
   runApp(const FaceNestApp());
 }
 
-class FaceNestApp extends StatelessWidget {
+class FaceNestApp extends StatefulWidget {
   const FaceNestApp({super.key});
+
+  @override
+  State<FaceNestApp> createState() => _FaceNestAppState();
+}
+
+class _FaceNestAppState extends State<FaceNestApp> {
+  final ScanController _scanController = ScanController();
+
+  @override
+  void initState() {
+    super.initState();
+    _scanController.checkModel();
+  }
+
+  @override
+  void dispose() {
+    _scanController.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -16,7 +36,7 @@ class FaceNestApp extends StatelessWidget {
       title: 'FaceNest',
       debugShowCheckedModeBanner: false,
       theme: buildFaceNestTheme(),
-      home: const HomeScreen(),
+      home: HomeScreen(controller: _scanController),
     );
   }
 }

@@ -1,61 +1,7 @@
 import 'dart:io';
 import 'dart:math' as math;
 import 'package:path/path.dart' as p;
-
-class FaceItem {
-  final String id;
-  final String sourcePath;
-  final double detScore;
-  final double blurScore;
-  final double faceSizePx;
-  final List<double> embedding;
-
-  const FaceItem({
-    required this.id,
-    required this.sourcePath,
-    required this.detScore,
-    required this.blurScore,
-    required this.faceSizePx,
-    required this.embedding,
-  });
-}
-
-class PersonGroup {
-  final String id;
-  final String name;
-  final bool isNamed;
-  final List<String> faceIds;
-  final List<double> centroid;
-
-  const PersonGroup({
-    required this.id,
-    required this.name,
-    required this.isNamed,
-    required this.faceIds,
-    required this.centroid,
-  });
-
-  PersonGroup copyWith({
-    String? name,
-    bool? isNamed,
-    List<String>? faceIds,
-    List<double>? centroid,
-  }) =>
-      PersonGroup(
-        id: id,
-        name: name ?? this.name,
-        isNamed: isNamed ?? this.isNamed,
-        faceIds: faceIds ?? this.faceIds,
-        centroid: centroid ?? this.centroid,
-      );
-}
-
-class ClusterOutcome {
-  final List<PersonGroup> people;
-  final List<FaceItem> review;
-
-  const ClusterOutcome({required this.people, required this.review});
-}
+import 'models.dart';
 
 List<double> l2Normalize(List<double> v) {
   double sumSq = 0;
@@ -92,32 +38,85 @@ List<double> meanEmbedding(List<List<double>> vectors) {
   return l2Normalize(acc);
 }
 
-/// Clusters confident, sharp faces by cosine similarity.
-/// A person seen once still receives their own folder.
-ClusterOutcome clusterByCosine({
-  required List<FaceItem> faces,
-  double similarityThreshold = 0.45,
+/// Evaluates whether a face is reliable enough to seed a new person cluster.
+/// Blurry, tiny, steep-angle, or low-confidence faces are marked uncertain and
+/// routed to Review instead of creating bad clusters.
+bool isClearFace(
+  FaceItem face, {
   double minDetScore = 0.60,
-  double minBlurScore = 75.0,
+  double minBlurScore = 65.0,
   double minFaceSizePx = 56.0,
+  double maxAbsYawDeg = 42.0,
+  double maxAbsPitchDeg = 35.0,
 }) {
-  final good = <FaceItem>[];
-  final review = <FaceItem>[];
+  return face.detScore >= minDetScore &&
+      face.blurScore >= minBlurScore &&
+      face.faceSizePx >= minFaceSizePx &&
+      face.absYawDeg <= maxAbsYawDeg &&
+      face.absPitchDeg <= maxAbsPitchDeg;
+}
 
-  for (final f in faces) {
-    if (f.detScore < minDetScore || f.blurScore < minBlurScore || f.faceSizePx < minFaceSizePx) {
-      review.add(f);
-    } else {
-      good.add(f);
+/// Clusters scanned photo records into:
+/// - `Person 1`, `Person 2`, ... (a person seen once still gets an album)
+/// - `Review` (photos containing unclear/blurry/tiny/side faces that couldn't
+///   confidently join an existing person)
+/// - `No Face` (readable photos with zero detected faces)
+/// - `unreadablePhotos` (corrupt/unsupported files reported honestly)
+///
+/// Group photos appear in EVERY matching person's album (deduplicated per person).
+ClusterOutcome clusterPhotoRecords({
+  required List<PhotoScanRecord> records,
+  double similarityThreshold = 0.45,
+  double weakMatchThreshold = 0.35,
+  double minDetScore = 0.60,
+  double minBlurScore = 65.0,
+  double minFaceSizePx = 56.0,
+  double maxAbsYawDeg = 42.0,
+  double maxAbsPitchDeg = 35.0,
+}) {
+  final recordsById = <String, PhotoScanRecord>{};
+  final clearFaces = <FaceItem>[];
+  final uncertainFaces = <FaceItem>[];
+  final noFacePhotos = <PhotoScanRecord>[];
+  final unreadablePhotos = <PhotoScanRecord>[];
+
+  for (final rec in records) {
+    recordsById[rec.assetId] = rec;
+    if (rec.unreadable) {
+      unreadablePhotos.add(rec);
+      continue;
+    }
+    if (rec.faces.isEmpty) {
+      noFacePhotos.add(rec);
+      continue;
+    }
+    for (final f in rec.faces) {
+      if (isClearFace(
+        f,
+        minDetScore: minDetScore,
+        minBlurScore: minBlurScore,
+        minFaceSizePx: minFaceSizePx,
+        maxAbsYawDeg: maxAbsYawDeg,
+        maxAbsPitchDeg: maxAbsPitchDeg,
+      )) {
+        clearFaces.add(f);
+      } else {
+        uncertainFaces.add(f);
+      }
     }
   }
 
-  good.sort((a, b) => b.detScore.compareTo(a.detScore));
+  // Sharpest, largest, highest-confidence faces seed clusters first.
+  clearFaces.sort((a, b) {
+    final scoreA = a.detScore * math.min(a.blurScore, 200.0) * math.min(a.faceSizePx, 240.0);
+    final scoreB = b.detScore * math.min(b.blurScore, 200.0) * math.min(b.faceSizePx, 240.0);
+    return scoreB.compareTo(scoreA);
+  });
 
   final buckets = <List<FaceItem>>[];
   final centroids = <List<double>>[];
 
-  for (final face in good) {
+  for (final face in clearFaces) {
     final vec = l2Normalize(face.embedding);
     var bestIdx = -1;
     var bestSim = -1.0;
@@ -137,17 +136,76 @@ ClusterOutcome clusterByCosine({
     }
   }
 
+  // Uncertain faces may ONLY join an existing strong cluster if they clearly match;
+  // otherwise their photo is placed in Review.
+  final reviewAssetIds = <String>{};
+  for (final face in uncertainFaces) {
+    final vec = l2Normalize(face.embedding);
+    var bestIdx = -1;
+    var bestSim = -1.0;
+    for (var i = 0; i < centroids.length; i++) {
+      final sim = cosineSimilarity(vec, centroids[i]);
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0 && bestSim >= math.max(similarityThreshold, weakMatchThreshold)) {
+      buckets[bestIdx].add(face);
+    } else {
+      reviewAssetIds.add(face.assetId);
+    }
+  }
+
   final people = <PersonGroup>[];
   for (var i = 0; i < buckets.length; i++) {
-    people.add(PersonGroup(
-      id: 'person-${i + 1}',
-      name: 'Person ${i + 1}',
-      isNamed: false,
-      faceIds: buckets[i].map((e) => e.id).toList(),
-      centroid: centroids[i],
-    ));
+    final seenAssets = <String>{};
+    final orderedAssets = <String>[];
+    for (final f in buckets[i]) {
+      if (seenAssets.add(f.assetId)) {
+        orderedAssets.add(f.assetId);
+      }
+    }
+    people.add(
+      PersonGroup(
+        id: 'person-${i + 1}',
+        name: 'Person ${i + 1}',
+        assetIds: orderedAssets,
+        faces: buckets[i],
+        centroid: centroids[i],
+      ),
+    );
   }
-  return ClusterOutcome(people: people, review: review);
+
+  // Sort albums with the most photos first, keeping deterministic numbering.
+  people.sort((a, b) => b.assetIds.length.compareTo(a.assetIds.length));
+  final numbered = <PersonGroup>[];
+  for (var i = 0; i < people.length; i++) {
+    final g = people[i];
+    numbered.add(
+      PersonGroup(
+        id: 'person-${i + 1}',
+        name: 'Person ${i + 1}',
+        assetIds: g.assetIds,
+        faces: g.faces,
+        centroid: g.centroid,
+      ),
+    );
+  }
+
+  final reviewPhotos = reviewAssetIds
+      .map((id) => recordsById[id])
+      .whereType<PhotoScanRecord>()
+      .toList();
+
+  return ClusterOutcome(
+    people: numbered,
+    reviewPhotos: reviewPhotos,
+    noFacePhotos: noFacePhotos,
+    unreadablePhotos: unreadablePhotos,
+    recordsById: recordsById,
+    threshold: similarityThreshold,
+  );
 }
 
 /// Never skips duplicate filenames: appends ' (1)', ' (2)', etc.
@@ -170,20 +228,18 @@ Future<String> copyWithoutOverwriting(String sourcePath, String destinationDir) 
   return candidate;
 }
 
-/// Recursively finds JPG, PNG, WEBP, and HEIC images while excluding outputDir.
-Future<List<String>> discoverFolderImages(String inputDir, String outputDir) async {
-  const allowed = {'.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'};
-  final outPrefix = p.normalize(p.absolute(outputDir)) + p.separator;
-  final files = <String>[];
+/// Ensures unique filenames inside a target MediaStore album folder.
+String uniqueFileName(String originalName, Set<String> usedLower) {
+  final cleanBase = originalName.trim().isEmpty ? 'photo.jpg' : originalName.trim();
+  final stem = p.basenameWithoutExtension(cleanBase);
+  final ext = p.extension(cleanBase).isEmpty ? '.jpg' : p.extension(cleanBase);
 
-  await for (final entity in Directory(inputDir).list(recursive: true, followLinks: false)) {
-    if (entity is! File) continue;
-    final abs = p.normalize(p.absolute(entity.path));
-    if (abs.startsWith(outPrefix)) continue;
-    if (allowed.contains(p.extension(abs).toLowerCase())) {
-      files.add(abs);
-    }
+  var candidate = '$stem$ext';
+  var idx = 1;
+  while (usedLower.contains(candidate.toLowerCase())) {
+    candidate = '$stem ($idx)$ext';
+    idx++;
   }
-  files.sort();
-  return files;
+  usedLower.add(candidate.toLowerCase());
+  return candidate;
 }
