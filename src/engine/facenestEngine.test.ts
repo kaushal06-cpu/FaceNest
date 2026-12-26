@@ -170,3 +170,84 @@ test('computeRecommendedWorkers respects WebGPU, memory, cores, and high-accurac
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: true }), 2);
 });
 
+test('average-link sends blurry ambiguous face between two close clusters to Unclear', async () => {
+  const { clusterByAverageLink } = await import('./facenestEngine');
+  const vec = (a: number, b: number) => {
+    const n = Math.hypot(a, b);
+    return [a / n, b / n, 0, 0, 0, 0, 0, 0];
+  };
+  // Two distinct clear clusters separated enough not to merge at 0.72
+  const faces: EngineFaceObservation[] = [
+    { face_id: 'a1', photo_path: '/a1.jpg', bbox: [0, 0, 100, 100], det_score: 0.96, blur_score: 220, face_size_px: 140, embedding: vec(0.95, 0.31) },
+    { face_id: 'a2', photo_path: '/a2.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 210, face_size_px: 135, embedding: vec(0.96, 0.28) },
+    { face_id: 'b1', photo_path: '/b1.jpg', bbox: [0, 0, 100, 100], det_score: 0.96, blur_score: 220, face_size_px: 140, embedding: vec(0.31, 0.95) },
+    { face_id: 'b2', photo_path: '/b2.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 210, face_size_px: 135, embedding: vec(0.28, 0.96) },
+    // Blurry face sitting almost equidistant between A and B (~0.88 to A, ~0.87 to B)
+    { face_id: 'ambig', photo_path: '/blur_mid.jpg', bbox: [0, 0, 80, 80], det_score: 0.62, blur_score: 28, face_size_px: 70, embedding: vec(0.72, 0.69) },
+  ];
+  const res = clusterByAverageLink(faces, 0.72, 0.6, 75, 56);
+  assert.equal(res.clusters.length, 2);
+  assert.equal(res.review.length, 1);
+  assert.equal(res.review[0].face_id, 'ambig');
+  assert.ok(res.clusters.every((c) => !c.face_ids.includes('ambig')));
+});
+
+test('knownPeople ignores generic names and matches clusters one-to-one', async () => {
+  const { applyKnownPeopleNames, isRememberableName } = await import('../utils/knownPeople');
+  assert.equal(isRememberableName('Person 1'), false);
+  assert.equal(isRememberableName('person 12'), false);
+  assert.equal(isRememberableName('Unnamed Person'), false);
+  assert.equal(isRememberableName('A'), false);
+  assert.equal(isRememberableName('Priya'), true);
+
+  const clusters = [
+    { cluster_id: 'c1', name: 'Person 1', is_named: false, face_ids: ['f1'], centroid: [0.99, 0.14, 0, 0] },
+    { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['f2'], centroid: [0.95, 0.31, 0, 0] },
+    { cluster_id: 'c3', name: 'Person 3', is_named: false, face_ids: ['f3'], centroid: [0, 0, 1, 0] },
+    { cluster_id: 'c4', name: 'Manual', is_named: true, face_ids: ['f4'], centroid: [0, 0, 0, 1] },
+  ];
+  const known = [
+    { id: 'k1', name: 'Priya', embedding: [1, 0, 0, 0], sampleCount: 3, updatedAt: 1 },
+    { id: 'k2', name: 'Rohan', embedding: [0, 0, 1, 0], sampleCount: 2, updatedAt: 2 },
+  ];
+
+  const { clusters: mapped, matchedCount } = applyKnownPeopleNames(clusters, known, 0.52);
+  assert.equal(matchedCount, 2);
+  // Stronger match (c1) gets Priya; c2 stays unnamed because Priya is already taken one-to-one
+  assert.equal(mapped[0].name, 'Priya');
+  assert.equal(mapped[0].is_named, true);
+  assert.equal(mapped[1].name, 'Person 2');
+  assert.equal(mapped[1].is_named, false);
+  assert.equal(mapped[2].name, 'Rohan');
+  assert.equal(mapped[2].is_named, true);
+  assert.equal(mapped[3].name, 'Manual');
+});
+
+test('findSuggestedClusterMerges detects close split groups and prefers named target', async () => {
+  const { findSuggestedClusterMerges } = await import('../utils/suspiciousMatches');
+  const vec = (a: number, b: number) => {
+    const n = Math.hypot(a, b);
+    return [a / n, b / n, 0, 0];
+  };
+  const result: EngineImportResult = {
+    input_dir: '/src',
+    output_dir: '/out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 4,
+    clusters: [
+      { cluster_id: 'p1', name: 'Person 1', is_named: false, face_ids: ['f1', 'f2', 'f3'], centroid: vec(0.98, 0.2) },
+      { cluster_id: 'p2', name: 'Meera', is_named: true, face_ids: ['f4'], centroid: vec(0.94, 0.34) },
+      { cluster_id: 'p3', name: 'Person 3', is_named: false, face_ids: ['f5'], centroid: [0, 0, 1, 0] },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+
+  const suggestions = findSuggestedClusterMerges(result, 0.45);
+  assert.equal(suggestions.length, 1);
+  assert.equal(suggestions[0].targetClusterId, 'p2');
+  assert.equal(suggestions[0].sourceClusterId, 'p1');
+  assert.ok(suggestions[0].similarity > 0.9);
+});

@@ -164,3 +164,70 @@ export function moveFaceToCluster(
     .filter((c) => c.face_ids.length > 0);
   return { ...result, clusters };
 }
+
+export interface SuggestedClusterMerge {
+  targetClusterId: string;
+  targetName: string;
+  targetCount: number;
+  sourceClusterId: string;
+  sourceName: string;
+  sourceCount: number;
+  similarity: number;
+}
+
+/**
+ * Finds pairs of clusters that look close enough to be the same person split into two folders,
+ * so the user can merge split groups with one tap.
+ */
+export function findSuggestedClusterMerges(
+  result: EngineImportResult,
+  matchThreshold = 0.45,
+  limit = 12
+): SuggestedClusterMerge[] {
+  if (result.clusters.length < 2) return [];
+  const faces = result.all_faces ?? [];
+  const faceById = new Map<string, EngineFaceObservation>();
+  for (const f of faces) faceById.set(f.face_id, f);
+
+  const centroids = result.clusters.map((c) => {
+    if (c.centroid?.length) return meanNormalized([c.centroid]);
+    const vecs = c.face_ids
+      .map((id) => faceById.get(id)?.embedding)
+      .filter((e): e is number[] => Boolean(e && e.length > 0));
+    return meanNormalized(vecs);
+  });
+
+  const minSim = Math.max(0.28, matchThreshold - 0.14);
+  const suggestions: SuggestedClusterMerge[] = [];
+
+  for (let i = 0; i < result.clusters.length; i++) {
+    const ci = result.clusters[i];
+    const vi = centroids[i];
+    if (!vi.length) continue;
+    for (let j = i + 1; j < result.clusters.length; j++) {
+      const cj = result.clusters[j];
+      const vj = centroids[j];
+      if (!vj.length || vj.length !== vi.length) continue;
+      const sim = dot(vi, vj);
+      if (sim >= minSim) {
+        const countI = ci.photo_count ?? ci.photo_paths?.length ?? ci.face_ids.length;
+        const countJ = cj.photo_count ?? cj.photo_paths?.length ?? cj.face_ids.length;
+        // Prefer keeping the named cluster or the larger one as target
+        const keepI = ci.is_named && !cj.is_named ? true : !ci.is_named && cj.is_named ? false : countI >= countJ;
+        const target = keepI ? ci : cj;
+        const source = keepI ? cj : ci;
+        suggestions.push({
+          targetClusterId: target.cluster_id,
+          targetName: target.name,
+          targetCount: keepI ? countI : countJ,
+          sourceClusterId: source.cluster_id,
+          sourceName: source.name,
+          sourceCount: keepI ? countJ : countI,
+          similarity: Number(sim.toFixed(3)),
+        });
+      }
+    }
+  }
+
+  return suggestions.sort((a, b) => b.similarity - a.similarity).slice(0, limit);
+}

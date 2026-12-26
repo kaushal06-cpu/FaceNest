@@ -734,6 +734,7 @@ export function VideoExtractView({
       });
     };
 
+    let primaryErrorCause: string | null = null;
     try {
       let result: { extractedCount: number; durationSeconds: number; cancelled: boolean };
 
@@ -752,7 +753,8 @@ export function VideoExtractView({
             waitIfPaused,
             shouldCancel: () => cancelExtractRef.current,
           });
-        } catch {
+        } catch (wcErr) {
+          primaryErrorCause = `WebCodecs: ${wcErr instanceof Error ? wcErr.message : String(wcErr)}`;
           if (cancelExtractRef.current) {
             result = {
               extractedCount: metasRef.current.length,
@@ -779,7 +781,8 @@ export function VideoExtractView({
             waitIfPaused,
             shouldCancel: () => cancelExtractRef.current,
           });
-        } catch {
+        } catch (bvErr) {
+          primaryErrorCause = `Browser video: ${bvErr instanceof Error ? bvErr.message : String(bvErr)}`;
           if (cancelExtractRef.current) {
             result = {
               extractedCount: metasRef.current.length,
@@ -810,15 +813,15 @@ export function VideoExtractView({
         await persistVideoDraft(nextRunId, videoFile, browserMeta, expectedCount, lastTs);
         await persistToHistory(nextRunId, videoFile.name, browserMeta);
       }
-      setError(
+      const backupMsg =
         err instanceof FileUnreadableError
           ? err.message
           : explainUnsupportedVideoFormat(
               videoFile,
               err instanceof Error ? err.message : undefined,
               browserMeta.codec
-            )
-      );
+            );
+      setError(primaryErrorCause ? `${backupMsg} (First attempt: ${primaryErrorCause})` : backupMsg);
     } finally {
       setExtracting(false);
       setPausedState(false);

@@ -360,13 +360,15 @@ export function clusterByAverageLink(
   const faceById = new Map<string, EngineFaceObservation>();
   for (const f of good) faceById.set(f.face_id, f);
 
-  // Blurry or small faces may still join an existing person on a close match (respecting cannot-link).
+  // Blurry or small faces may join a person ONLY when the match is unambiguous;
+  // otherwise leave them in Unclear for review instead of guessing.
   const unsure = review.filter((f) => {
     if (f.det_score < 0.5) return true;
     const fKey = faceConstraintKey(f);
     const vec = l2Normalize(f.embedding);
     let best: EnginePersonCluster | null = null;
-    let bestSim = similarityThreshold - 0.05;
+    let bestSim = -1;
+    let secondBestSim = -1;
     for (const c of clusters) {
       let blocked = false;
       for (const memberId of c.face_ids) {
@@ -378,13 +380,23 @@ export function clusterByAverageLink(
       }
       if (blocked) continue;
       const sim = cosineSimilarity(vec, c.centroid);
-      if (sim >= bestSim) {
+      if (sim > bestSim) {
+        secondBestSim = bestSim;
         best = c;
         bestSim = sim;
+      } else if (sim > secondBestSim) {
+        secondBestSim = sim;
       }
     }
-    best?.face_ids.push(f.face_id);
-    return !best;
+    const minAcceptSim = similarityThreshold - 0.05;
+    const isBlurryOrWeak = f.blur_score < minBlurScore || f.det_score < 0.7;
+    const margin = secondBestSim >= 0 ? bestSim - secondBestSim : 1;
+    const ambiguous = isBlurryOrWeak && secondBestSim >= minAcceptSim - 0.06 && margin < 0.07;
+    if (!best || bestSim < minAcceptSim || ambiguous) {
+      return true;
+    }
+    best.face_ids.push(f.face_id);
+    return false;
   });
 
   return { clusters, review: unsure };

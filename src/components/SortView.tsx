@@ -32,6 +32,13 @@ import {
   recordMergeConstraint,
   recordSplitConstraint,
 } from '../utils/clusteringConstraints';
+import {
+  clearKnownPeople,
+  forgetKnownPerson,
+  loadKnownPeople,
+  rememberKnownPerson,
+  type KnownPersonRecord,
+} from '../utils/knownPeople';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import {
   buildResultFromObservations,
@@ -66,6 +73,7 @@ import {
   type UploadCategoryStats,
 } from '../utils/scrfdMath';
 import {
+  findSuggestedClusterMerges,
   findSuspiciousMatches,
   getGroupPhotoIds,
   moveFaceToCluster,
@@ -166,8 +174,13 @@ export function SortView({
   const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
   const [highAccuracy, setHighAccuracy] = useState(false);
+  const [crowdMode, setCrowdMode] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(true);
   const [savedCorrectionsCount, setSavedCorrectionsCount] = useState(() => countClusteringConstraints());
+  const [knownPeople, setKnownPeople] = useState<KnownPersonRecord[]>(() => loadKnownPeople());
+  const [showKnownPeople, setShowKnownPeople] = useState(false);
+  const [showSuggestedMerges, setShowSuggestedMerges] = useState(false);
+  const [showReviewScreen, setShowReviewScreen] = useState(false);
   const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(false);
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -249,6 +262,7 @@ export function SortView({
         setMatchThreshold(draft.matchThreshold);
         setFastMode(draft.fastMode);
         setHighAccuracy(Boolean(draft.highAccuracy));
+        setCrowdMode(Boolean(draft.crowdMode));
         setRetryCloseup(draft.retryCloseup);
         setIncludeGroupInPersonZip(draft.includeGroupInPersonZip);
       }
@@ -284,6 +298,7 @@ export function SortView({
         matchThreshold,
         fastMode,
         highAccuracy,
+        crowdMode,
         retryCloseup,
         includeGroupInPersonZip,
         checkedIds: Array.from(checkedIds),
@@ -299,7 +314,7 @@ export function SortView({
       }).catch(() => {});
     }, 500);
     return () => window.clearTimeout(t);
-  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, highAccuracy, retryCloseup, includeGroupInPersonZip]);
+  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, highAccuracy, crowdMode, retryCloseup, includeGroupInPersonZip]);
 
   useEffect(() => {
     if (activeResult?.match_threshold) {
@@ -340,6 +355,16 @@ export function SortView({
   const groupPhotoIds = useMemo(
     () => (activeResult ? getGroupPhotoIds(activeResult) : new Set<string>()),
     [activeResult]
+  );
+
+  const suggestedMerges = useMemo(
+    () => (activeResult ? findSuggestedClusterMerges(activeResult, matchThreshold) : []),
+    [activeResult, matchThreshold]
+  );
+
+  const reviewUncertainFlags = useMemo(
+    () => (activeResult && showReviewScreen ? findSuspiciousMatches(activeResult, matchThreshold) : []),
+    [activeResult, matchThreshold, showReviewScreen]
   );
 
   const revokePickedPreviews = (next: PickedSortItem[]) => {
@@ -574,14 +599,20 @@ export function SortView({
     }));
 
     try {
+      let fallbackWarning: string | null = null;
       const savedRun = await runBrowserFaceSort(inputItems, {
         runType: 'photos',
         sourceLabel: sourceLabel ?? `${inputItems.length} items`,
         matchThreshold,
         fastMode,
         highAccuracy,
+        crowdMode,
         retryCloseup,
         resumeCheckpoint: checkpoint,
+        onFallbackNotice: (reason) => {
+          fallbackWarning = reason;
+          setError(reason);
+        },
         onCheckpoint: async (cp) => {
           await saveDraftRecord({
             id: 'sort_draft',
@@ -590,6 +621,7 @@ export function SortView({
             matchThreshold,
             fastMode,
             highAccuracy,
+            crowdMode,
             retryCloseup,
             includeGroupInPersonZip,
             checkedIds: Array.from(checkedIds),
@@ -616,6 +648,7 @@ export function SortView({
         matchThreshold,
         fastMode,
         highAccuracy,
+        crowdMode,
         retryCloseup,
         includeGroupInPersonZip,
         checkedIds: Array.from(checkedIds),
@@ -633,7 +666,8 @@ export function SortView({
       setSelectedClusterId(savedRun.result.clusters[0]?.cluster_id ?? null);
       void refreshStorage();
       setNotice(
-        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · saved to History).`
+        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · saved to History).` +
+          (fallbackWarning ? ' Used standard model because ResNet-50 was unavailable.' : '')
       );
     } catch (err) {
       wasRunningRef.current = false;
@@ -725,10 +759,14 @@ export function SortView({
     if (!activeCluster || !renameDraft.trim()) return;
     const trimmed = renameDraft.trim();
     if (activeBrowserRun) {
+      if (activeCluster.centroid?.length) {
+        const updatedKnown = rememberKnownPerson(trimmed, activeCluster.centroid, activeCluster.face_ids.length);
+        setKnownPeople(updatedKnown);
+      }
       const next = renameEngineCluster(activeBrowserRun.result, activeCluster.cluster_id, trimmed);
       applyBrowserMutation(`Rename to ${trimmed}`, next);
       setRenameDraft(trimmed);
-      setNotice(`Renamed to "${trimmed}".`);
+      setNotice(`Renamed to "${trimmed}" and remembered for future sorts.`);
     } else if (activeRunId && health?.ok) {
       try {
         const res = await backendApi.renameCluster(activeRunId, activeCluster.cluster_id, trimmed);
@@ -738,6 +776,78 @@ export function SortView({
         setError(err instanceof Error ? err.message : 'Rename failed.');
       }
     }
+  };
+
+  const handleMergePair = (targetId: string, sourceId: string, label = 'Merge split groups') => {
+    if (!activeBrowserRun || targetId === sourceId) return;
+    const allFaces = activeBrowserRun.result.all_faces ?? [];
+    const targetCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === targetId);
+    const sourceCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === sourceId);
+    if (!targetCluster || !sourceCluster) return;
+    const targetKeys = targetCluster.face_ids
+      .map((fid) => allFaces.find((f) => f.face_id === fid))
+      .filter((f): f is NonNullable<typeof f> => Boolean(f))
+      .map(faceConstraintKey);
+    const sourceKeys = sourceCluster.face_ids
+      .map((fid) => allFaces.find((f) => f.face_id === fid))
+      .filter((f): f is NonNullable<typeof f> => Boolean(f))
+      .map(faceConstraintKey);
+    const updatedConstraints = recordMergeConstraint(targetKeys, sourceKeys);
+    setSavedCorrectionsCount(countClusteringConstraints(updatedConstraints));
+    const next = mergeEngineClusters(activeBrowserRun.result, targetId, sourceId);
+    applyBrowserMutation(label, next);
+    setNotice(`Merged "${sourceCluster.name}" into "${targetCluster.name}" and remembered this correction.`);
+  };
+
+  const handleAssignUnclearFace = (faceId: string, targetClusterId: string | '__new__') => {
+    if (!activeBrowserRun) return;
+    const allFaces = activeBrowserRun.result.all_faces ?? [];
+    const face = allFaces.find((f) => f.face_id === faceId);
+    if (!face) return;
+
+    const remainingReview = (activeBrowserRun.result.review_faces ?? []).filter((f) => f.face_id !== faceId);
+    const remainingReviewPaths = Array.from(new Set(remainingReview.map((f) => f.photo_path)));
+
+    if (targetClusterId === '__new__') {
+      const nextNum = activeBrowserRun.result.clusters.length + 1;
+      const newCluster = {
+        cluster_id: `person-review-${Date.now().toString(36)}`,
+        name: `Person ${nextNum}`,
+        is_named: false,
+        face_ids: [faceId],
+        centroid: face.embedding,
+      };
+      applyBrowserMutation('Create person from Unclear face', {
+        ...activeBrowserRun.result,
+        clusters: [...activeBrowserRun.result.clusters, newCluster],
+        review_faces: remainingReview,
+        review_paths: remainingReviewPaths,
+      });
+      setNotice(`Created "${newCluster.name}" from Unclear face.`);
+      return;
+    }
+
+    const targetCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === targetClusterId);
+    if (!targetCluster) return;
+    const targetKeys = targetCluster.face_ids
+      .map((fid) => allFaces.find((f) => f.face_id === fid))
+      .filter((f): f is NonNullable<typeof f> => Boolean(f))
+      .map(faceConstraintKey);
+    const updatedConstraints = recordMergeConstraint(targetKeys, [faceConstraintKey(face)]);
+    setSavedCorrectionsCount(countClusteringConstraints(updatedConstraints));
+
+    const updatedClusters = activeBrowserRun.result.clusters.map((c) =>
+      c.cluster_id === targetClusterId
+        ? { ...c, face_ids: Array.from(new Set([...c.face_ids, faceId])) }
+        : c
+    );
+    applyBrowserMutation(`Assign Unclear face to ${targetCluster.name}`, {
+      ...activeBrowserRun.result,
+      clusters: updatedClusters,
+      review_faces: remainingReview,
+      review_paths: remainingReviewPaths,
+    });
+    setNotice(`Assigned Unclear face to "${targetCluster.name}" and remembered this correction.`);
   };
 
   const handleMergeIntoSelected = async (sourceId: string) => {
@@ -859,7 +969,7 @@ export function SortView({
       }
       const reviewIds = (activeResult.review_paths ?? Array.from(new Set(activeResult.review_faces.map((f) => f.photo_path))))
         .filter((p) => !groupPhotoIds.has(p));
-      await addFromList('Review', reviewIds);
+      await addFromList('Unclear', reviewIds);
       await addFromList('No Face', activeResult.no_face_paths);
 
       if (entries.length === 0) {
@@ -1187,6 +1297,20 @@ export function SortView({
               <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
                 <input
                   type="checkbox"
+                  checked={crowdMode}
+                  onChange={(e) => setCrowdMode(e.target.checked)}
+                  className="mt-0.5 accent-[var(--fn-accent)]"
+                />
+                <span>
+                  <span className="font-medium block">Crowd / group shot mode (tiled detection)</span>
+                  <span className="text-xs text-[var(--fn-muted)]">
+                    Scans overlapping high-resolution tiles to catch small faces in large crowds (100–1000+ faces). Uses more time &amp; memory.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
+                <input
+                  type="checkbox"
                   checked={highAccuracy}
                   onChange={(e) => setHighAccuracy(e.target.checked)}
                   className="mt-0.5 accent-[var(--fn-accent)]"
@@ -1194,7 +1318,7 @@ export function SortView({
                 <span>
                   <span className="font-medium block">High-accuracy mode (ResNet-50)</span>
                   <span className="text-xs text-[var(--fn-muted)]">
-                    Uses InsightFace w600k_r50 for tougher angles &amp; lighting (optional ~167 MB download, cached offline after first use)
+                    Uses InsightFace w600k_r50 if installed (~167 MB optional split parts). Automatically falls back to the standard model if unavailable.
                   </span>
                 </span>
               </label>
@@ -1476,12 +1600,14 @@ export function SortView({
                         onClick={async () => {
                           await clearAllBrowserData();
                           clearClusteringConstraints();
+                          clearKnownPeople();
                           setSavedCorrectionsCount(0);
+                          setKnownPeople([]);
                           onClearActiveRun();
                           setSavedDraft(null);
                           setConfirmClearAll(false);
                           await refreshStorage();
-                          setNotice('All saved runs, drafts, cache, corrections, and video frames cleared.');
+                          setNotice('All saved runs, people memory, drafts, cache, corrections, and video frames cleared.');
                         }}
                         className="text-[var(--fn-accent)] font-medium underline cursor-pointer"
                       >
@@ -1497,6 +1623,50 @@ export function SortView({
                     </span>
                   )}
                 </div>
+              </div>
+            )}
+            {knownPeople.length > 0 && (
+              <div className="pt-2 border-t border-[var(--fn-border)] text-xs space-y-2">
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    onClick={() => setShowKnownPeople((s) => !s)}
+                    className="font-medium text-[var(--fn-ink)] cursor-pointer hover:text-[var(--fn-accent)]"
+                  >
+                    Remembered people ({knownPeople.length}) {showKnownPeople ? '−' : '+'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearKnownPeople();
+                      setKnownPeople([]);
+                      setNotice('Cleared remembered named people.');
+                    }}
+                    className="text-[var(--fn-muted)] hover:text-[var(--fn-accent)] cursor-pointer"
+                  >
+                    Forget all
+                  </button>
+                </div>
+                {showKnownPeople && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {knownPeople.map((kp) => (
+                      <span
+                        key={kp.id}
+                        className="inline-flex items-center gap-1.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] px-2 py-1 text-[11px]"
+                      >
+                        {kp.name}
+                        <button
+                          type="button"
+                          aria-label={`Forget ${kp.name}`}
+                          onClick={() => setKnownPeople(forgetKnownPerson(kp.id))}
+                          className="text-[var(--fn-muted)] hover:text-[var(--fn-accent)] cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1515,7 +1685,7 @@ export function SortView({
                 {activeResult.clusters.length} people across {activeResult.total_images_scanned} items
               </h2>
               <p className="text-xs text-[var(--fn-muted)] mt-1 tabular-nums">
-                Group photos: {groupPhotoIds.size} · Review:{' '}
+                Group photos: {groupPhotoIds.size} · Unclear:{' '}
                 {activeResult.review_paths?.length ?? activeResult.review_faces.length} · No Face:{' '}
                 {activeResult.no_face_paths.length} · Unreadable: {activeResult.unreadable_files.length}
                 {typeof activeResult.images_per_sec === 'number' && activeResult.images_per_sec > 0
@@ -1524,17 +1694,54 @@ export function SortView({
               </p>
             </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-              <label className="flex items-center gap-2 text-xs text-[var(--fn-muted)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={includeGroupInPersonZip}
-                  onChange={(e) => setIncludeGroupInPersonZip(e.target.checked)}
-                  className="accent-[var(--fn-accent)]"
-                />
-                <span>Also copy group photos to each person</span>
-              </label>
+            <div className="flex flex-col items-start lg:items-end gap-2.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs bg-[var(--fn-surface)] border border-[var(--fn-border)] px-3 py-2">
+                <span className="font-medium text-[var(--fn-ink)] mr-1">Group photos in ZIP:</span>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="group-zip-mode"
+                    checked={!includeGroupInPersonZip}
+                    onChange={() => setIncludeGroupInPersonZip(false)}
+                    className="accent-[var(--fn-accent)]"
+                  />
+                  <span>&ldquo;Group photos&rdquo; folder only</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer ml-2">
+                  <input
+                    type="radio"
+                    name="group-zip-mode"
+                    checked={includeGroupInPersonZip}
+                    onChange={() => setIncludeGroupInPersonZip(true)}
+                    className="accent-[var(--fn-accent)]"
+                  />
+                  <span>Also copy into each person</span>
+                </label>
+              </div>
               <div className="flex flex-wrap gap-2">
+                {activeBrowserRun && (
+                  <button
+                    type="button"
+                    onClick={() => setShowReviewScreen((s) => !s)}
+                    className={`px-3.5 py-2 border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                      showReviewScreen
+                        ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)]'
+                        : 'border-[var(--fn-border)] hover:border-[var(--fn-accent)]'
+                    }`}
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Review Unclear ({activeResult.review_faces.length})
+                  </button>
+                )}
+                {activeBrowserRun && suggestedMerges.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSuggestedMerges((s) => !s)}
+                    className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <GitMerge className="w-3.5 h-3.5" /> Merge split groups ({suggestedMerges.length})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleCheckMatches}
@@ -1552,6 +1759,183 @@ export function SortView({
               </div>
             </div>
           </div>
+
+          {/* Suggested Split-Group Merges */}
+          {showSuggestedMerges && activeBrowserRun && suggestedMerges.length > 0 && (
+            <div className="fn-card p-4 space-y-3 border-l-2 border-[var(--fn-accent)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-medium">
+                  Possible split groups for the same person — tap Merge to keep each person in one folder.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowSuggestedMerges(false)}
+                  className="text-xs text-[var(--fn-muted)] cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {suggestedMerges.map((pair) => (
+                  <div
+                    key={`${pair.targetClusterId}-${pair.sourceClusterId}`}
+                    className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 text-xs flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-medium truncate">
+                        {pair.targetName} + {pair.sourceName}
+                      </p>
+                      <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                        {(pair.similarity * 100).toFixed(0)}% match · {pair.targetCount + pair.sourceCount} photos total
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleMergePair(pair.targetClusterId, pair.sourceClusterId, `Merge ${pair.sourceName} into ${pair.targetName}`)}
+                      className="px-2.5 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium shrink-0 cursor-pointer"
+                    >
+                      Merge
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Dedicated Review Uncertain Matches & Unclear Faces Screen */}
+          {showReviewScreen && activeBrowserRun && (
+            <div className="fn-card p-5 space-y-5 border-l-2 border-[var(--fn-accent)]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fn-border)] pb-3">
+                <div>
+                  <h3 className="fn-serif text-2xl font-medium">Review uncertain matches &amp; Unclear faces</h3>
+                  <p className="text-xs text-[var(--fn-muted)]">
+                    Blurry, tiny, low-confidence, or ambiguous faces stay in Unclear instead of guessing. Assign them once and FaceNest remembers.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowReviewScreen(false)}
+                  className="px-3 py-1.5 border border-[var(--fn-border)] text-xs cursor-pointer"
+                >
+                  Close review
+                </button>
+              </div>
+
+              <div className="space-y-3">
+                <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)]">
+                  Unclear faces ({activeResult.review_faces.length})
+                </p>
+                {activeResult.review_faces.length === 0 ? (
+                  <p className="text-xs text-[var(--fn-muted)]">No blurry or unclear faces left to review.</p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {activeResult.review_faces.map((face) => {
+                      const rec = itemById.get(face.photo_path);
+                      const src = rec?.previewUrl || '';
+                      const label = rec?.name || face.photo_path;
+                      return (
+                        <div key={face.face_id} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 text-xs space-y-2">
+                          <div className="flex items-center gap-2.5">
+                            {src && (
+                              <img src={src} alt={label} className="w-14 h-14 object-cover shrink-0 border border-[var(--fn-border)]" />
+                            )}
+                            <div className="min-w-0">
+                              <p className="font-medium truncate">{label}</p>
+                              <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                                Sharpness {face.blur_score.toFixed(0)} · Confidence {(face.det_score * 100).toFixed(0)}%
+                              </p>
+                              <p className="text-[10px] text-[var(--fn-accent)]">
+                                {face.blur_score < 45
+                                  ? 'Blurry face — kept in Unclear'
+                                  : face.det_score < 0.55
+                                    ? 'Low confidence — kept in Unclear'
+                                    : face.face_size_px < 40
+                                      ? 'Very small face — kept in Unclear'
+                                      : 'Ambiguous match — kept in Unclear'}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {activeResult.clusters.slice(0, 4).map((c) => (
+                              <button
+                                key={c.cluster_id}
+                                type="button"
+                                onClick={() => handleAssignUnclearFace(face.face_id, c.cluster_id)}
+                                className="px-2 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-[10px] cursor-pointer"
+                              >
+                                Assign: {c.name}
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              onClick={() => handleAssignUnclearFace(face.face_id, '__new__')}
+                              className="px-2 py-1 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[10px] cursor-pointer"
+                            >
+                              New person
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-3 pt-3 border-t border-[var(--fn-border)]">
+                <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)]">
+                  Uncertain assigned matches ({reviewUncertainFlags.length})
+                </p>
+                {reviewUncertainFlags.length === 0 ? (
+                  <p className="text-xs text-[var(--fn-muted)]">No uncertain matches detected among assigned people.</p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    {reviewUncertainFlags.map((flag) => {
+                      const src = itemById.get(flag.photoPath)?.previewUrl || '';
+                      const label = itemById.get(flag.photoPath)?.name || flag.photoPath;
+                      return (
+                        <div key={`rv-${flag.faceId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
+                          {src && <img src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="font-medium truncate">{label}</p>
+                            <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {flag.closestOtherClusterId && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = moveFaceToCluster(
+                                      activeBrowserRun.result,
+                                      flag.clusterId,
+                                      flag.closestOtherClusterId!,
+                                      flag.faceId
+                                    );
+                                    applyBrowserMutation(`Move face to ${flag.closestOtherClusterName}`, next);
+                                  }}
+                                  className="px-2 py-0.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium cursor-pointer"
+                                >
+                                  Move to {flag.closestOtherClusterName}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = splitFaceToNewCluster(activeBrowserRun.result, flag.clusterId, flag.faceId);
+                                  applyBrowserMutation('Split uncertain face', next);
+                                }}
+                                className="px-2 py-0.5 border border-[var(--fn-border)] bg-[var(--fn-card)] text-[10px] cursor-pointer"
+                              >
+                                Split out
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Wrong-Match Check Report */}
           {suspiciousFlags && (

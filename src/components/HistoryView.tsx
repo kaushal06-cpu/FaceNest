@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { Download, Film, HardDrive, Pencil, Trash2, Video } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
 import { sanitizeFolderName } from '../engine/facenestEngine';
+import { clearClusteringConstraints } from '../utils/clusteringConstraints';
+import { clearKnownPeople } from '../utils/knownPeople';
 import {
   clearAllBrowserData,
   deleteBrowserRun,
@@ -58,6 +60,7 @@ export function HistoryView({
   const [editingKind, setEditingKind] = useState<'run' | 'media' | null>(null);
   const [draftName, setDraftName] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [includeGroupInHistoryZip, setIncludeGroupInHistoryZip] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -167,7 +170,10 @@ export function HistoryView({
     };
 
     for (const c of full.result.clusters) {
-      const chosen = (c.photo_paths ?? []).filter((p) => !groupPhotoIds.has(p));
+      const cPaths = c.photo_paths ?? [];
+      const chosen = includeGroupInHistoryZip
+        ? cPaths
+        : cPaths.filter((p) => !groupPhotoIds.has(p));
       if (chosen.length > 0) await addFolder(c.name, chosen);
     }
     if (groupPhotoIds.size > 0) {
@@ -177,13 +183,17 @@ export function HistoryView({
       full.result.review_paths ??
       Array.from(new Set(full.result.review_faces.map((f) => f.photo_path)))
     ).filter((p) => !groupPhotoIds.has(p));
-    await addFolder('Review', reviewIds);
+    await addFolder('Unclear', reviewIds);
     await addFolder('No Face', full.result.no_face_paths);
 
     triggerBlobDownload(createZipBlob(entries), `${sanitizeFilename(full.name)}_sorted.zip`);
     setNotice(
       `Downloaded ${entries.length} sorted files as ZIP` +
-        (groupPhotoIds.size > 0 ? ` (${groupPhotoIds.size} in "Group photos").` : '.')
+        (groupPhotoIds.size > 0
+          ? includeGroupInHistoryZip
+            ? ` (${groupPhotoIds.size} group photo(s) in "Group photos" and each person folder).`
+            : ` (${groupPhotoIds.size} group photo(s) in "Group photos" only).`
+          : '.')
     );
   };
 
@@ -285,9 +295,11 @@ export function HistoryView({
                   type="button"
                   onClick={async () => {
                     await clearAllBrowserData();
+                    clearClusteringConstraints();
+                    clearKnownPeople();
                     onAllDataCleared();
                     setConfirmClearAll(false);
-                    setNotice('Cleared all saved runs, video sessions, exports, cache, and frames.');
+                    setNotice('Cleared all saved runs, people memory, corrections, video sessions, exports, cache, and frames.');
                     await loadAll();
                   }}
                   className="text-[11px] text-[var(--fn-accent)] font-medium underline cursor-pointer"
@@ -331,9 +343,20 @@ export function HistoryView({
 
       {browserRuns.length > 0 && (
         <section className="space-y-3">
-          <h2 className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
-            Sorted face runs ({browserRuns.length})
-          </h2>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h2 className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
+              Sorted face runs ({browserRuns.length})
+            </h2>
+            <label className="inline-flex items-center gap-2 text-xs text-[var(--fn-muted)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeGroupInHistoryZip}
+                onChange={(e) => setIncludeGroupInHistoryZip(e.target.checked)}
+                className="accent-[var(--fn-accent)]"
+              />
+              <span>Also copy group photos to each person when downloading ZIP</span>
+            </label>
+          </div>
           <div className="divide-y divide-[var(--fn-border)] border-t border-b border-[var(--fn-border)]">
             {browserRuns.map((run) => {
               const dateStr = new Date(run.createdAt).toLocaleString();
@@ -403,7 +426,7 @@ export function HistoryView({
 
                     <p className="text-xs text-[var(--fn-muted)] truncate">{run.sourceLabel}</p>
                     <p className="text-xs text-[var(--fn-muted)] tabular-nums pt-0.5">
-                      {run.totalItems} items · {run.peopleCount} people · {run.reviewCount} Review ·{' '}
+                      {run.totalItems} items · {run.peopleCount} people · {run.reviewCount} Unclear ·{' '}
                       {run.noFaceCount} No Face
                       {run.imagesPerSec > 0 ? ` · ${run.imagesPerSec.toFixed(1)}/s` : ''}
                       {run.cacheHits > 0 ? ` · ${run.cacheHits} cached` : ''}

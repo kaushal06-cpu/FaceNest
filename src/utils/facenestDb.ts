@@ -98,6 +98,7 @@ export interface SortDraftRecord {
   matchThreshold: number;
   fastMode: boolean;
   highAccuracy?: boolean;
+  crowdMode?: boolean;
   retryCloseup: boolean;
   includeGroupInPersonZip: boolean;
   checkedIds: string[];

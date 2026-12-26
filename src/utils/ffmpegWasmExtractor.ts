@@ -52,7 +52,18 @@ export async function verifyFileIsReadable(file: File): Promise<void> {
 
 let cachedFfmpeg: FFmpeg | null = null;
 let loadPromise: Promise<FFmpeg> | null = null;
+let recentLogs: string[] = [];
 let seqCounter = 0;
+
+function clearRecentLogs(): void {
+  recentLogs = [];
+}
+
+function getLastErrorDetail(): string | null {
+  const meaningful = recentLogs.map((l) => l.trim()).filter((l) => l.length > 0 && !/^aborted$/i.test(l));
+  if (meaningful.length === 0) return null;
+  return meaningful.slice(-2).join(' | ');
+}
 
 function nextTag(prefix: string): string {
   seqCounter += 1;
@@ -80,6 +91,12 @@ async function loadFfmpegIfNeeded(onStatus?: (message: string) => void): Promise
     onStatus?.('Loading built-in backup video decoder (one-time download)...');
     const { FFmpeg: FFmpegClass } = await import('@ffmpeg/ffmpeg');
     const inst = new FFmpegClass();
+    inst.on('log', ({ message }) => {
+      if (message) {
+        recentLogs.push(message);
+        if (recentLogs.length > 25) recentLogs.shift();
+      }
+    });
     const coreURL = new URL(publicAssetUrl('ffmpeg/ffmpeg-core.js'), window.location.origin).href;
     const wasmURL = new URL(publicAssetUrl('ffmpeg/ffmpeg-core.wasm'), window.location.origin).href;
     try {
@@ -158,6 +175,7 @@ export async function probeVideoWithFfmpegWasm(
   const probeFile = `/probe_${tag}.json`;
 
   onStatus?.('Reading video details with backup decoder...');
+  clearRecentLogs();
   await ffmpeg.createDir(mountDir);
   try {
     await ffmpeg.mount(FFFSType.WORKERFS, { files: [file] }, mountDir);
@@ -176,7 +194,12 @@ export async function probeVideoWithFfmpegWasm(
       inputPath,
     ]);
     if (ret !== 0) {
-      throw new FileUnreadableError(plainUnreadableFileMessage(file.name));
+      const cause = getLastErrorDetail();
+      throw new FileUnreadableError(
+        cause
+          ? `${plainUnreadableFileMessage(file.name)} Details: ${cause}`
+          : plainUnreadableFileMessage(file.name)
+      );
     }
     const raw = await ffmpeg.readFile(probeFile, 'utf8');
     const jsonText = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
@@ -194,7 +217,7 @@ export async function probeVideoWithFfmpegWasm(
     };
     const stream = parsed.streams?.[0];
     if (!stream) {
-      throw new FileUnreadableError(plainUnreadableFileMessage(file.name));
+      throw new FileUnreadableError(`No video stream was found inside "${file.name}".`);
     }
     const duration = Number(stream.duration ?? parsed.format?.duration ?? 0);
     const fps = parseFrameRate(stream.avg_frame_rate) || parseFrameRate(stream.r_frame_rate) || 30;
@@ -209,7 +232,11 @@ export async function probeVideoWithFfmpegWasm(
     };
   } catch (err) {
     if (err instanceof FileUnreadableError) throw err;
-    throw new FileUnreadableError(plainUnreadableFileMessage(file.name));
+    const detail = err instanceof Error ? err.message : String(err);
+    const cause = getLastErrorDetail();
+    throw new FileUnreadableError(
+      `${plainUnreadableFileMessage(file.name)} Details: ${cause || detail}`
+    );
   } finally {
     await ffmpeg.deleteFile(probeFile).catch(() => {});
     await ffmpeg.unmount(mountDir).catch(() => {});
@@ -336,6 +363,7 @@ export async function extractFramesWithFfmpegWasm(
         if (options.shouldCancel?.()) controller.abort();
       }, 150);
 
+      clearRecentLogs();
       let ret = 0;
       try {
         ret = await ffmpeg.exec(args, -1, { signal: controller.signal });
@@ -358,7 +386,12 @@ export async function extractFramesWithFfmpegWasm(
         .sort();
 
       if (ret !== 0 && frameFiles.length === 0 && !sawAnyFrames) {
-        throw new FileUnreadableError(plainUnreadableFileMessage(file.name));
+        const cause = getLastErrorDetail();
+        throw new FileUnreadableError(
+          cause
+            ? `${plainUnreadableFileMessage(file.name)} Details: ${cause}`
+            : plainUnreadableFileMessage(file.name)
+        );
       }
 
       const stepWithinSeg =

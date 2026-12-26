@@ -12,7 +12,11 @@ import {
   estimateVideoFrameCount,
   findBlurryPhotosInResult,
   formatDuration,
+  generateCrowdTiles,
   invertAffine2x3,
+  mergeTiledDetections,
+  remapDetectionToImage,
+  type ScrfdDetection,
 } from './scrfdMath';
 import type { EngineImportResult } from '../types/facenest';
 
@@ -176,3 +180,68 @@ test('extras analytics compute best shots, together albums, blur, and timelines'
   assert.equal(timelines.length, 2);
   assert.equal(timelines[0].total_frames_present, 2);
 });
+
+test('crowd tiled detection remaps and deduplicates 100, 500, and 1200 synthetic faces', () => {
+  const cases = [
+    { actual: 100, cols: 10, rows: 10, imgW: 2000, imgH: 1600, faceW: 40, faceH: 48 },
+    { actual: 500, cols: 25, rows: 20, imgW: 4000, imgH: 3000, faceW: 36, faceH: 44 },
+    { actual: 1200, cols: 40, rows: 30, imgW: 6000, imgH: 4000, faceW: 32, faceH: 40 },
+  ];
+
+  for (const c of cases) {
+    const tiles = generateCrowdTiles(c.imgW, c.imgH, { maxGrid: 4, overlapRatio: 0.22, includeFullFrame: true });
+    assert.ok(tiles.length >= 5, `expected tiled grid for ${c.actual} faces`);
+
+    // Build ground-truth grid of non-overlapping synthetic face boxes
+    const truth: ScrfdDetection[] = [];
+    const cellW = c.imgW / c.cols;
+    const cellH = c.imgH / c.rows;
+    for (let r = 0; r < c.rows; r++) {
+      for (let col = 0; col < c.cols; col++) {
+        const cx = (col + 0.5) * cellW;
+        const cy = (r + 0.5) * cellH;
+        truth.push({
+          bbox: [cx - c.faceW / 2, cy - c.faceH / 2, cx + c.faceW / 2, cy + c.faceH / 2],
+          score: 0.85 + ((r * c.cols + col) % 10) * 0.01,
+          landmarks5: [[cx - 6, cy - 6], [cx + 6, cy - 6], [cx, cy], [cx - 5, cy + 8], [cx + 5, cy + 8]],
+        });
+      }
+    }
+    assert.equal(truth.length, c.actual);
+
+    // Simulate each overlapping tile detecting every face fully inside it (creating seam duplicates!)
+    const rawFromTiles: ScrfdDetection[] = [];
+    for (const tile of tiles) {
+      for (let i = 0; i < truth.length; i++) {
+        const f = truth[i];
+        const inside =
+          f.bbox[0] >= tile.x &&
+          f.bbox[1] >= tile.y &&
+          f.bbox[2] <= tile.x + tile.width &&
+          f.bbox[3] <= tile.y + tile.height;
+        if (!inside) continue;
+        // Full-frame skips faces smaller than 36px to simulate small back-row misses without tiling
+        if (tile.scale === 'full' && f.bbox[2] - f.bbox[0] < 38) continue;
+        const jitter = tile.scale === 'tile' ? 0.5 : 0;
+        const local: ScrfdDetection = {
+          bbox: [
+            f.bbox[0] - tile.x + jitter,
+            f.bbox[1] - tile.y + jitter,
+            f.bbox[2] - tile.x + jitter,
+            f.bbox[3] - tile.y + jitter,
+          ],
+          score: tile.scale === 'tile' ? f.score : f.score - 0.05,
+          landmarks5: f.landmarks5.map(([lx, ly]) => [lx - tile.x + jitter, ly - tile.y + jitter]),
+        };
+        rawFromTiles.push(remapDetectionToImage(local, tile.x, tile.y, c.imgW, c.imgH));
+      }
+    }
+
+    const merged = mergeTiledDetections(rawFromTiles, 0.4, 2000);
+    console.log(
+      `[crowd-tiling] actual=${c.actual} tiles=${tiles.length} raw_dets=${rawFromTiles.length} merged_found=${merged.length}`
+    );
+    assert.equal(merged.length, c.actual, `expected exact deduplicated count ${c.actual}, got ${merged.length}`);
+  }
+});
+

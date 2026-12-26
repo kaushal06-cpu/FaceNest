@@ -17,9 +17,12 @@ import {
 import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
 import {
   cosineSimilarity,
+  faceConstraintKey,
   mergeEngineClusters,
   renameEngineCluster,
 } from '../engine/facenestEngine';
+import { recordMergeConstraint } from '../utils/clusteringConstraints';
+import { rememberKnownPerson } from '../utils/knownPeople';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import { analyzeSingleImageInBrowser } from '../utils/browserFaceClient';
 import type { StoredBrowserRun } from '../utils/facenestDb';
@@ -726,6 +729,13 @@ export function ExtrasView({
               <FileText className="w-3.5 h-3.5" /> {pdfBusy ? 'Building PDF...' : 'Download PDF'}
             </button>
           </div>
+          {(pdfBusy || (pdfFiles.length === 0 && !activeResult)) && (
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              {pdfBusy
+                ? 'Generating PDF pages in your browser...'
+                : 'Disabled: choose photos for the PDF or sort/reopen a run first.'}
+            </p>
+          )}
           {bestShots.length > 0 && (
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
               {bestShots.map((b) => (
@@ -881,15 +891,20 @@ export function ExtrasView({
               disabled={!activeResult || !selectedPersonId || !renameText.trim()}
               onClick={async () => {
                 if (!selectedPersonId || !activeResult) return;
+                const cleanName = renameText.trim();
+                const targetCluster = activeResult.clusters.find((c) => c.cluster_id === selectedPersonId);
                 if (activeBrowserRun) {
+                  if (targetCluster?.centroid?.length) {
+                    rememberKnownPerson(cleanName, targetCluster.centroid, targetCluster.face_ids.length);
+                  }
                   persistBrowserMutation(
-                    `Rename to ${renameText.trim()}`,
-                    renameEngineCluster(activeBrowserRun.result, selectedPersonId, renameText.trim())
+                    `Rename to ${cleanName}`,
+                    renameEngineCluster(activeBrowserRun.result, selectedPersonId, cleanName)
                   );
                   setRenameText('');
-                  setNotice('Renamed person and saved to History.');
+                  setNotice(`Renamed to "${cleanName}" — remembered across future sorts.`);
                 } else if (backendOnline && activeRunId) {
-                  const res = await backendApi.renameCluster(activeRunId, selectedPersonId, renameText.trim());
+                  const res = await backendApi.renameCluster(activeRunId, selectedPersonId, cleanName);
                   onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
                   setRenameText('');
                 }
@@ -899,6 +914,15 @@ export function ExtrasView({
               Rename
             </button>
           </div>
+          {(!activeResult || !selectedPersonId || !renameText.trim()) && (
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              {!activeResult
+                ? `Rename disabled: ${noRunReason}`
+                : !selectedPersonId
+                  ? 'Rename disabled: pick a person from the dropdown.'
+                  : 'Rename disabled: enter a new name.'}
+            </p>
+          )}
 
           <div className="flex flex-wrap gap-2 text-xs pt-2 border-t border-[var(--fn-border)]">
             <select
@@ -931,11 +955,26 @@ export function ExtrasView({
               onClick={async () => {
                 if (!activeResult) return;
                 if (activeBrowserRun) {
+                  const allFaces = activeBrowserRun.result.all_faces ?? [];
+                  const tCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === mergeTarget);
+                  const sCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === mergeSource);
+                  if (tCluster && sCluster) {
+                    const tKeys = tCluster.face_ids
+                      .map((id) => allFaces.find((f) => f.face_id === id))
+                      .filter((f): f is NonNullable<typeof f> => Boolean(f))
+                      .map(faceConstraintKey);
+                    const sKeys = sCluster.face_ids
+                      .map((id) => allFaces.find((f) => f.face_id === id))
+                      .filter((f): f is NonNullable<typeof f> => Boolean(f))
+                      .map(faceConstraintKey);
+                    recordMergeConstraint(tKeys, sKeys);
+                  }
                   persistBrowserMutation(
                     'Merge people',
                     mergeEngineClusters(activeBrowserRun.result, mergeTarget, mergeSource)
                   );
-                  setNotice('Merged people and saved to History.');
+                  setMergeSource('');
+                  setNotice('Merged people, remembered this correction, and saved to History.');
                 } else if (backendOnline && activeRunId) {
                   const res = await backendApi.mergeClusters(activeRunId, mergeTarget, mergeSource);
                   onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
@@ -946,6 +985,15 @@ export function ExtrasView({
               Merge
             </button>
           </div>
+          {(!activeResult || !mergeTarget || !mergeSource || mergeTarget === mergeSource) && (
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              {!activeResult
+                ? `Merge disabled: ${noRunReason}`
+                : !mergeTarget || !mergeSource
+                  ? 'Merge disabled: choose both a person to keep and a person to fold in.'
+                  : 'Merge disabled: pick two different people.'}
+            </p>
+          )}
 
           <button
             type="button"
@@ -956,8 +1004,10 @@ export function ExtrasView({
             <Film className="w-3.5 h-3.5" />
             {exportingReel ? 'Rendering highlight reel...' : 'Download one-person highlight video'}
           </button>
-          {clusters.length === 0 && (
-            <p className="text-[11px] text-[var(--fn-muted)]">{noRunReason}</p>
+          {(clusters.length === 0 || exportingReel) && (
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              {exportingReel ? 'Rendering slideshow video in your browser...' : noRunReason}
+            </p>
           )}
         </section>
       </div>

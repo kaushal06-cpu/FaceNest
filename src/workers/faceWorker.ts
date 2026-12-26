@@ -3,8 +3,12 @@ import * as ort from 'onnxruntime-web';
 import { computeLaplacianVariance } from '../engine/facenestEngine';
 import {
   decodeScrfdStrides,
+  generateCrowdTiles,
   l2NormalizeFloat32,
+  mergeTiledDetections,
+  remapDetectionToImage,
   warpAlignedFace112,
+  type ScrfdDetection,
   type ScrfdStrideOutput,
 } from '../utils/scrfdMath';
 
@@ -25,7 +29,8 @@ let detSession: ort.InferenceSession | null = null;
 let recSession: ort.InferenceSession | null = null;
 let activeRecModel: RecModelKind | null = null;
 let activeProvider: 'WebGPU' | 'WASM' = 'WASM';
-let initPromise: Promise<'WebGPU' | 'WASM'> | null = null;
+let lastFallbackReason: string | null = null;
+let initPromise: Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> | null = null;
 
 let cachesCleaned = false;
 
@@ -178,19 +183,43 @@ async function hasWebGpuAdapter(): Promise<boolean> {
 async function ensureInitialized(
   preferWebGpu = true,
   recModel: RecModelKind = 'mbf'
-): Promise<'WebGPU' | 'WASM'> {
-  if (detSession && recSession && activeRecModel === recModel) return activeProvider;
+): Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> {
+  if (detSession && recSession && activeRecModel === recModel) {
+    return { provider: activeProvider, recModelUsed: activeRecModel, fallbackReason: null };
+  }
+  if (detSession && recSession && recModel === 'r50' && activeRecModel === 'mbf' && lastFallbackReason) {
+    return { provider: activeProvider, recModelUsed: 'mbf', fallbackReason: lastFallbackReason };
+  }
   if (initPromise) {
     await initPromise.catch(() => {});
-    if (detSession && recSession && activeRecModel === recModel) return activeProvider;
+    if (detSession && recSession && activeRecModel === recModel) {
+      return { provider: activeProvider, recModelUsed: activeRecModel, fallbackReason: null };
+    }
+    if (detSession && recSession && recModel === 'r50' && activeRecModel === 'mbf' && lastFallbackReason) {
+      return { provider: activeProvider, recModelUsed: 'mbf', fallbackReason: lastFallbackReason };
+    }
   }
 
   initPromise = (async () => {
     const needDet = !detSession;
-    const [detBytes, recBytes] = await Promise.all([
-      needDet ? fetchModelBytes(DET_MODEL_URL) : Promise.resolve(null),
-      recModel === 'r50' ? fetchSplitR50ModelBytes() : fetchModelBytes(REC_MBF_MODEL_URL),
-    ]);
+    const detBytes = needDet ? await fetchModelBytes(DET_MODEL_URL) : null;
+
+    let actualModel: RecModelKind = recModel;
+    let fallbackReason: string | null = null;
+    let recBytes: ArrayBuffer;
+
+    if (recModel === 'r50') {
+      try {
+        recBytes = await fetchSplitR50ModelBytes();
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        fallbackReason = `High-accuracy model (w600k_r50) could not be loaded (${reason}). Switched to the standard model.`;
+        actualModel = 'mbf';
+        recBytes = await fetchModelBytes(REC_MBF_MODEL_URL);
+      }
+    } else {
+      recBytes = await fetchModelBytes(REC_MBF_MODEL_URL);
+    }
 
     const tryProviders: Array<{ name: 'WebGPU' | 'WASM'; eps: string[] }> = [];
     if (preferWebGpu && (await hasWebGpuAdapter())) {
@@ -207,15 +236,32 @@ async function ensureInitialized(
             executionProviders: candidate.eps,
             graphOptimizationLevel: 'all',
           }));
-        const rec = await ort.InferenceSession.create(recBytes, {
-          executionProviders: candidate.eps,
-          graphOptimizationLevel: 'all',
-        });
+        let rec: ort.InferenceSession;
+        try {
+          rec = await ort.InferenceSession.create(recBytes, {
+            executionProviders: candidate.eps,
+            graphOptimizationLevel: 'all',
+          });
+        } catch (recErr) {
+          if (actualModel === 'r50') {
+            const reason = recErr instanceof Error ? recErr.message : String(recErr);
+            fallbackReason = `High-accuracy model (w600k_r50) failed to start (${reason}). Switched to the standard model.`;
+            actualModel = 'mbf';
+            recBytes = await fetchModelBytes(REC_MBF_MODEL_URL);
+            rec = await ort.InferenceSession.create(recBytes, {
+              executionProviders: candidate.eps,
+              graphOptimizationLevel: 'all',
+            });
+          } else {
+            throw recErr;
+          }
+        }
         detSession = det;
         recSession = rec;
-        activeRecModel = recModel;
+        activeRecModel = actualModel;
         activeProvider = candidate.name;
-        return activeProvider;
+        lastFallbackReason = actualModel === 'mbf' && recModel === 'r50' ? fallbackReason : null;
+        return { provider: activeProvider, recModelUsed: actualModel, fallbackReason };
       } catch (err) {
         lastErr = err;
       }
@@ -337,6 +383,52 @@ async function detectOnRgba(
   return decodeScrfdStrides(strideOutputs, inputSize, scale, detScoreThreshold, 0.4, padX, padY, 2);
 }
 
+function cropRgbaTile(
+  src: Uint8ClampedArray<ArrayBufferLike>,
+  srcW: number,
+  tileX: number,
+  tileY: number,
+  tileW: number,
+  tileH: number
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(tileW * tileH * 4);
+  const rowBytes = tileW * 4;
+  for (let y = 0; y < tileH; y++) {
+    const sOff = ((tileY + y) * srcW + tileX) * 4;
+    out.set(src.subarray(sOff, sOff + rowBytes), y * rowBytes);
+  }
+  return out;
+}
+
+async function detectCrowdTiled(
+  rgba: Uint8ClampedArray<ArrayBufferLike>,
+  srcW: number,
+  srcH: number,
+  inputSize: number,
+  scoreThresh: number,
+  initialFullDets?: ScrfdDetection[]
+): Promise<ScrfdDetection[]> {
+  const tiles = generateCrowdTiles(srcW, srcH, {
+    maxGrid: 4,
+    overlapRatio: 0.22,
+    includeFullFrame: !initialFullDets,
+  });
+  const collected: ScrfdDetection[] = initialFullDets ? [...initialFullDets] : [];
+  for (const tile of tiles) {
+    if (tile.scale === 'full') {
+      const fullDets = await detectOnRgba(rgba, srcW, srcH, inputSize, scoreThresh);
+      collected.push(...fullDets);
+    } else {
+      const crop = cropRgbaTile(rgba, srcW, tile.x, tile.y, tile.width, tile.height);
+      const tileDets = await detectOnRgba(crop, tile.width, tile.height, inputSize, Math.max(0.35, scoreThresh - 0.05));
+      for (const d of tileDets) {
+        collected.push(remapDetectionToImage(d, tile.x, tile.y, srcW, srcH));
+      }
+    }
+  }
+  return mergeTiledDetections(collected, 0.4, 2000);
+}
+
 self.onmessage = async (event: MessageEvent) => {
   const msg = event.data as
     | { type: 'init'; preferWebGpu?: boolean; recModel?: RecModelKind }
@@ -348,20 +440,26 @@ self.onmessage = async (event: MessageEvent) => {
         height: number;
         inputSize: number;
         retryCloseup?: boolean;
+        crowdMode?: boolean;
         detScoreThreshold?: number;
         recModel?: RecModelKind;
       };
 
   try {
     if (msg.type === 'init') {
-      const provider = await ensureInitialized(msg.preferWebGpu !== false, msg.recModel ?? 'mbf');
-      self.postMessage({ type: 'ready', provider, recModel: msg.recModel ?? 'mbf' });
+      const info = await ensureInitialized(msg.preferWebGpu !== false, msg.recModel ?? 'mbf');
+      self.postMessage({
+        type: 'ready',
+        provider: info.provider,
+        recModel: info.recModelUsed,
+        fallbackReason: info.fallbackReason,
+      });
       return;
     }
 
     if (msg.type === 'analyze') {
       const t0 = performance.now();
-      const provider = await ensureInitialized(true, msg.recModel ?? 'mbf');
+      const info = await ensureInitialized(true, msg.recModel ?? 'mbf');
       const rgba = new Uint8ClampedArray(msg.rgba);
       const inputSize = msg.inputSize || 640;
       const scoreThresh = msg.detScoreThreshold ?? 0.45;
@@ -370,6 +468,14 @@ self.onmessage = async (event: MessageEvent) => {
       let workW = msg.width;
       let workH = msg.height;
       let dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+
+      // Multi-scale tiled pass for explicit crowd mode OR dense high-res group photos
+      const shouldTile =
+        Math.max(msg.width, msg.height) >= 700 &&
+        (msg.crowdMode || (Math.max(msg.width, msg.height) >= 1100 && dets.length >= 8));
+      if (shouldTile) {
+        dets = await detectCrowdTiled(rgba, msg.width, msg.height, inputSize, scoreThresh, dets);
+      }
 
       if (dets.length === 0 && msg.retryCloseup) {
         const p = padRgbaImage(rgba, msg.width, msg.height, 0.5);
@@ -410,7 +516,9 @@ self.onmessage = async (event: MessageEvent) => {
       self.postMessage({
         type: 'result',
         id: msg.id,
-        provider,
+        provider: info.provider,
+        recModel: info.recModelUsed,
+        fallbackReason: info.fallbackReason,
         faces,
         elapsedMs: Math.round(performance.now() - t0),
       });

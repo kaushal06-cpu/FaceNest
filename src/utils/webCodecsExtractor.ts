@@ -609,8 +609,9 @@ export async function extractMp4FramesWithWebCodecs(
     if (!track) mp4file.flush();
     await readyPromise;
 
-    // Pass 2: rewind to the first frame and decode to the end.
-    offset = mp4file.seek(0, true).offset;
+    // Pass 2: seek near saved resume timestamp (keyframe) or start of video and decode to the end.
+    const seekInfo = mp4file.seek(startT > 0 ? startT : 0, true);
+    offset = typeof seekInfo?.offset === 'number' && seekInfo.offset >= 0 ? seekInfo.offset : 0;
     while (offset < file.size) {
       if (options.shouldCancel?.()) {
         cancelled = true;

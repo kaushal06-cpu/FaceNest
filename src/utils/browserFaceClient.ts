@@ -11,6 +11,7 @@ import {
 } from '../engine/facenestEngine';
 import type { EngineCopyAction, EngineFaceObservation, EngineImportResult } from '../types/facenest';
 import { loadClusteringConstraints } from './clusteringConstraints';
+import { applyKnownPeopleNames, loadKnownPeople } from './knownPeople';
 import {
   getCachedFaces,
   makeThumbnailDataUrl,
@@ -87,6 +88,7 @@ type WorkerSlot = {
 let sharedSlots: WorkerSlot[] = [];
 let sharedProvider: 'WebGPU' | 'WASM' | null = null;
 let sharedRecModel: RecModelKind | null = null;
+let sharedFallbackReason: string | null = null;
 let reqSeq = 0;
 
 function createWorkerSlot(): WorkerSlot {
@@ -105,6 +107,7 @@ function createWorkerSlot(): WorkerSlot {
       id?: string;
       provider?: 'WebGPU' | 'WASM';
       recModel?: RecModelKind;
+      fallbackReason?: string | null;
       faces?: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       elapsedMs?: number;
       message?: string;
@@ -114,6 +117,7 @@ function createWorkerSlot(): WorkerSlot {
       slot.recModel = msg.recModel ?? slot.recModel;
       sharedProvider = msg.provider;
       sharedRecModel = slot.recModel;
+      if (msg.fallbackReason) sharedFallbackReason = msg.fallbackReason;
       return;
     }
     if (msg.type === 'result' && msg.id) {
@@ -166,20 +170,24 @@ function terminatePoolSlots(): void {
   sharedSlots = [];
   sharedProvider = null;
   sharedRecModel = null;
+  sharedFallbackReason = null;
 }
 
 async function initSlot(
   slot: WorkerSlot,
   preferWebGpu: boolean,
   recModel: RecModelKind
-): Promise<'WebGPU' | 'WASM'> {
-  if (slot.provider && slot.recModel === recModel) return slot.provider;
-  return new Promise<'WebGPU' | 'WASM'>((resolve, reject) => {
+): Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> {
+  if (slot.provider && slot.recModel === recModel) {
+    return { provider: slot.provider, recModelUsed: slot.recModel, fallbackReason: null };
+  }
+  return new Promise((resolve, reject) => {
     const onMsg = (ev: MessageEvent) => {
       const msg = ev.data as {
         type?: string;
         provider?: 'WebGPU' | 'WASM';
         recModel?: RecModelKind;
+        fallbackReason?: string | null;
         message?: string;
       };
       if (msg.type === 'ready' && msg.provider) {
@@ -188,7 +196,12 @@ async function initSlot(
         slot.recModel = msg.recModel ?? recModel;
         sharedProvider = msg.provider;
         sharedRecModel = slot.recModel;
-        resolve(msg.provider);
+        sharedFallbackReason = msg.fallbackReason ?? null;
+        resolve({
+          provider: msg.provider,
+          recModelUsed: slot.recModel,
+          fallbackReason: msg.fallbackReason ?? null,
+        });
       } else if (msg.type === 'error') {
         slot.worker.removeEventListener('message', onMsg);
         slot.provider = null;
@@ -211,7 +224,8 @@ export async function ensureBrowserFaceEngine(
     sharedSlots.push(createWorkerSlot());
   }
   try {
-    return await initSlot(sharedSlots[0], preferWebGpu, recModel);
+    const info = await initSlot(sharedSlots[0], preferWebGpu, recModel);
+    return info.provider;
   } catch (err) {
     terminatePoolSlots();
     throw err;
@@ -221,14 +235,26 @@ export async function ensureBrowserFaceEngine(
 async function ensureWorkerPool(
   recModel: RecModelKind,
   preferWebGpu = true
-): Promise<{ slots: WorkerSlot[]; provider: 'WebGPU' | 'WASM' }> {
-  const primaryProvider = await ensureBrowserFaceEngine(preferWebGpu, recModel);
+): Promise<{
+  slots: WorkerSlot[];
+  provider: 'WebGPU' | 'WASM';
+  recModelUsed: RecModelKind;
+  fallbackReason: string | null;
+}> {
+  if (sharedSlots.length === 0) {
+    sharedSlots.push(createWorkerSlot());
+  }
+  const primary = await initSlot(sharedSlots[0], preferWebGpu, recModel).catch((err) => {
+    terminatePoolSlots();
+    throw err;
+  });
+  const effectiveModel = primary.recModelUsed;
   const nav = navigator as Navigator & { deviceMemory?: number };
   const targetCount = computeRecommendedWorkers({
     hardwareConcurrency: navigator.hardwareConcurrency,
     deviceMemoryGb: nav.deviceMemory,
-    hasWebGpu: primaryProvider === 'WebGPU',
-    highAccuracy: recModel === 'r50',
+    hasWebGpu: primary.provider === 'WebGPU',
+    highAccuracy: effectiveModel === 'r50',
   });
 
   // Shrink extra workers if switching to WebGPU or high-accuracy on low-RAM device
@@ -244,7 +270,7 @@ async function ensureWorkerPool(
   while (sharedSlots.length < targetCount) {
     const slot = createWorkerSlot();
     try {
-      await initSlot(slot, false, recModel);
+      await initSlot(slot, false, effectiveModel);
       sharedSlots.push(slot);
     } catch {
       try {
@@ -255,7 +281,12 @@ async function ensureWorkerPool(
       break;
     }
   }
-  return { slots: sharedSlots, provider: primaryProvider };
+  return {
+    slots: sharedSlots,
+    provider: primary.provider,
+    recModelUsed: effectiveModel,
+    fallbackReason: primary.fallbackReason ?? sharedFallbackReason,
+  };
 }
 
 async function decodeBlobToRgba(
@@ -390,7 +421,8 @@ export function buildResultFromObservations(
   provider: string,
   cacheHits: number,
   elapsedSeconds: number,
-  constraints?: ClusteringConstraints
+  constraints?: ClusteringConstraints,
+  applyKnownNames = true
 ): EngineImportResult {
   const effectiveConstraints = constraints ?? loadClusteringConstraints();
   const { clusters: rawClusters, review } = clusterByAverageLink(
@@ -401,7 +433,10 @@ export function buildResultFromObservations(
     40.0,
     effectiveConstraints
   );
-  const clusters = hydrateClusterPhotoPaths(rawClusters, allFaces);
+  const known = applyKnownNames ? loadKnownPeople() : [];
+  const { clusters: namedClusters } =
+    known.length > 0 ? applyKnownPeopleNames(rawClusters, known) : { clusters: rawClusters };
+  const clusters = hydrateClusterPhotoPaths(namedClusters, allFaces);
   const reviewPaths = Array.from(new Set(review.map((f) => f.photo_path)));
 
   const copy_actions: EngineCopyAction[] = [];
@@ -434,7 +469,7 @@ export function buildResultFromObservations(
       pushCopy(p, c.name, (photoClusterCount.get(p) ?? 1) > 1 ? 'group' : 'person');
     }
   }
-  for (const rp of reviewPaths) pushCopy(rp, 'Review', 'review');
+  for (const rp of reviewPaths) pushCopy(rp, 'Unclear', 'review');
   for (const nf of noFacePaths) pushCopy(nf, 'No Face', 'no_face');
 
   return {
@@ -482,10 +517,12 @@ export async function runBrowserFaceSort(
     matchThreshold: number;
     fastMode: boolean;
     highAccuracy?: boolean;
+    crowdMode?: boolean;
     retryCloseup: boolean;
     videoFps?: number;
     resumeCheckpoint?: SortCheckpointState | null;
     onCheckpoint?: (state: SortCheckpointState) => Promise<void> | void;
+    onFallbackNotice?: (reason: string) => void;
     onProgress: (p: BrowserSortProgress) => void;
     controllerRef?: { current: BrowserSortController | null };
   }
@@ -535,10 +572,10 @@ export async function runBrowserFaceSort(
 
   const cp = options.resumeCheckpoint ?? null;
   const completedSet = new Set<string>(cp?.completedIds ?? []);
-  const recModel: RecModelKind = options.highAccuracy ? 'r50' : 'mbf';
+  const requestedModel: RecModelKind = options.highAccuracy ? 'r50' : 'mbf';
   const inputSize = options.fastMode ? 320 : 640;
-  // Shrink oversized phone photos before worker transfer to reduce decode & RAM cost
-  const decodeMaxSide = options.fastMode ? 640 : 960;
+  // Shrink oversized phone photos before worker transfer, except keep higher detail for crowd shots
+  const decodeMaxSide = options.crowdMode ? 2400 : options.fastMode ? 640 : 960;
   const startMs = performance.now();
   const baseElapsedMs = cp?.elapsedBeforeMs ?? 0;
   let doneCount = completedSet.size;
@@ -547,14 +584,6 @@ export async function runBrowserFaceSort(
     const s = (baseElapsedMs + (performance.now() - startMs)) / 1000;
     return s > 0.05 ? doneCount / s : 0;
   };
-  const friendlyProvider = (p: 'WebGPU' | 'WASM' | 'initializing') =>
-    p === 'WebGPU'
-      ? 'Fast graphics mode'
-      : p === 'WASM'
-        ? recModel === 'r50'
-          ? 'High-accuracy mode'
-          : 'On-device mode'
-        : 'Starting...';
 
   options.onProgress({
     status: 'loading-model',
@@ -568,12 +597,23 @@ export async function runBrowserFaceSort(
     cacheHits,
     currentName: '',
     message:
-      recModel === 'r50'
-        ? 'Preparing high-accuracy ResNet-50 face sorting (first load downloads ~167 MB)...'
+      requestedModel === 'r50'
+        ? 'Preparing high-accuracy ResNet-50 face sorting (falls back to standard model if unavailable)...'
         : 'Preparing on-device face sorting...',
   });
 
-  const { slots, provider } = await ensureWorkerPool(recModel, true);
+  const { slots, provider, recModelUsed: recModel, fallbackReason } = await ensureWorkerPool(requestedModel, true);
+  if (fallbackReason) {
+    options.onFallbackNotice?.(fallbackReason);
+  }
+  const friendlyProvider = (p: 'WebGPU' | 'WASM' | 'initializing') =>
+    p === 'WebGPU'
+      ? 'Fast graphics mode'
+      : p === 'WASM'
+        ? recModel === 'r50'
+          ? 'High-accuracy mode'
+          : 'On-device mode'
+        : 'Starting...';
 
   const runId = cp?.runId ?? `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const allFaces: EngineFaceObservation[] = cp ? [...cp.allFaces] : [];
@@ -589,7 +629,7 @@ export async function runBrowserFaceSort(
   const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
       const hash = await sha256Blob(item.blob);
-      const cacheKey = `${hash}:${inputSize}:${recModel}`;
+      const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}`;
       const cached = await getCachedFaces(cacheKey);
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
@@ -598,7 +638,7 @@ export async function runBrowserFaceSort(
         cacheHits += 1;
         rawFaces = cached.faces;
         if (previewBlob.size > 480 * 1024) {
-          const dec = await decodeBlobToRgba(item.blob, decodeMaxSide);
+          const dec = await decodeBlobToRgba(item.blob, Math.min(960, decodeMaxSide));
           previewBlob = dec.previewBlob;
         }
       } else {
@@ -620,6 +660,7 @@ export async function runBrowserFaceSort(
               height: decoded.height,
               inputSize,
               retryCloseup: options.retryCloseup,
+              crowdMode: options.crowdMode,
               detScoreThreshold: 0.45,
               recModel,
             },

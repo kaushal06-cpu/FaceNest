@@ -64,6 +64,113 @@ export function nmsDetections(dets: ScrfdDetection[], iouThreshold = 0.4): Scrfd
   return keep;
 }
 
+export interface CrowdTile {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: 'full' | 'tile';
+}
+
+/**
+ * Generates overlapping multi-scale tiles for crowd/group photos so small faces
+ * in the back rows and faces sitting on tile boundaries are still detected.
+ */
+export function generateCrowdTiles(
+  imageWidth: number,
+  imageHeight: number,
+  options?: { maxGrid?: number; overlapRatio?: number; includeFullFrame?: boolean }
+): CrowdTile[] {
+  const w = Math.max(1, Math.floor(imageWidth));
+  const h = Math.max(1, Math.floor(imageHeight));
+  const includeFull = options?.includeFullFrame !== false;
+  const maxGrid = Math.max(2, Math.min(6, options?.maxGrid ?? 4));
+  const overlap = Math.max(0.1, Math.min(0.4, options?.overlapRatio ?? 0.22));
+  const maxSide = Math.max(w, h);
+
+  const tiles: CrowdTile[] = [];
+  if (includeFull) {
+    tiles.push({ x: 0, y: 0, width: w, height: h, scale: 'full' });
+  }
+
+  let grid = 2;
+  if (maxSide >= 2400) grid = Math.min(maxGrid, 4);
+  else if (maxSide >= 1500) grid = Math.min(maxGrid, 3);
+  else if (maxSide >= 700) grid = 2;
+  else return tiles;
+
+  const baseW = w / grid;
+  const baseH = h / grid;
+  const stepX = baseW * (1 - overlap * 0.5);
+  const stepY = baseH * (1 - overlap * 0.5);
+  const tileW = Math.min(w, Math.ceil(baseW * (1 + overlap)));
+  const tileH = Math.min(h, Math.ceil(baseH * (1 + overlap)));
+
+  const xs: number[] = [];
+  for (let x = 0; x < w; x += Math.max(1, Math.floor(stepX))) {
+    const clampedX = Math.min(x, Math.max(0, w - tileW));
+    if (xs.length === 0 || xs[xs.length - 1] !== clampedX) xs.push(clampedX);
+    if (clampedX + tileW >= w) break;
+  }
+
+  const ys: number[] = [];
+  for (let y = 0; y < h; y += Math.max(1, Math.floor(stepY))) {
+    const clampedY = Math.min(y, Math.max(0, h - tileH));
+    if (ys.length === 0 || ys[ys.length - 1] !== clampedY) ys.push(clampedY);
+    if (clampedY + tileH >= h) break;
+  }
+
+  for (const y of ys) {
+    for (const x of xs) {
+      tiles.push({
+        x,
+        y,
+        width: Math.min(tileW, w - x),
+        height: Math.min(tileH, h - y),
+        scale: 'tile',
+      });
+    }
+  }
+  return tiles;
+}
+
+export function remapDetectionToImage(
+  det: ScrfdDetection,
+  offsetX: number,
+  offsetY: number,
+  imageWidth: number,
+  imageHeight: number
+): ScrfdDetection {
+  const clampX = (v: number) => Math.max(0, Math.min(imageWidth, v));
+  const clampY = (v: number) => Math.max(0, Math.min(imageHeight, v));
+  return {
+    bbox: [
+      clampX(det.bbox[0] + offsetX),
+      clampY(det.bbox[1] + offsetY),
+      clampX(det.bbox[2] + offsetX),
+      clampY(det.bbox[3] + offsetY),
+    ],
+    score: det.score,
+    landmarks5: det.landmarks5.map(([lx, ly]) => [
+      clampX(lx + offsetX),
+      clampY(ly + offsetY),
+    ]),
+  };
+}
+
+/**
+ * Deduplicates detections gathered across overlapping multi-scale tiles without
+ * capping large crowd scenes prematurely.
+ */
+export function mergeTiledDetections(
+  detections: ScrfdDetection[],
+  iouThreshold = 0.4,
+  maxDetections = 2000
+): ScrfdDetection[] {
+  const merged = nmsDetections(detections, iouThreshold);
+  return merged.length > maxDetections ? merged.slice(0, maxDetections) : merged;
+}
+
 /**
  * Decodes InsightFace SCRFD 3-stride outputs (strides 8, 16, 32 with 2 anchors per cell)
  * back to original image pixel coordinates.
