@@ -46,16 +46,18 @@ test('duplicate filenames are never skipped', () => {
   });
 });
 
-test('cosine clustering keeps singletons and routes blurry faces to Review', () => {
+test('cosine clustering keeps singletons and matches blurry faces, sends unknown ones to Review', () => {
   const faces: EngineFaceObservation[] = [
     { face_id: 'f1', photo_path: '/a.jpg', bbox: [0, 0, 100, 100], det_score: 0.96, blur_score: 240, face_size_px: 140, embedding: basis(0) },
     { face_id: 'f2', photo_path: '/b.jpg', bbox: [0, 0, 100, 100], det_score: 0.94, blur_score: 210, face_size_px: 120, embedding: basis(1) },
     { face_id: 'f3', photo_path: '/blur.jpg', bbox: [0, 0, 100, 100], det_score: 0.52, blur_score: 30, face_size_px: 80, embedding: basis(0) },
+    { face_id: 'f4', photo_path: '/unknown.jpg', bbox: [0, 0, 100, 100], det_score: 0.52, blur_score: 30, face_size_px: 80, embedding: basis(2) },
   ];
   const { clusters, review } = clusterByCosine(faces, 0.45);
   assert.equal(clusters.length, 2, 'Person seen once must still get a folder');
   assert.equal(review.length, 1);
-  assert.equal(review[0].face_id, 'f3');
+  assert.equal(review[0].face_id, 'f4');
+  assert.ok(clusters.some((c) => c.face_ids.includes('f3')));
 });
 
 test('Laplacian variance distinguishes flat blur from sharp edges', () => {
