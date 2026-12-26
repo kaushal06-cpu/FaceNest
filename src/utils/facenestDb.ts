@@ -545,6 +545,70 @@ export async function clearAllBrowserData(): Promise<void> {
   });
 }
 
+/**
+ * Counts how many saved run items store a full local copy (not thumbnail-only) and total bytes used.
+ */
+export async function getLocalCopiesStorageStats(): Promise<{
+  itemCount: number;
+  totalBytes: number;
+}> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_RUNS, 'readonly');
+  const runs = (await reqToPromise(tx.objectStore(STORE_RUNS).getAll())) as StoredBrowserRun[];
+  let itemCount = 0;
+  let totalBytes = 0;
+  for (const r of runs) {
+    for (const it of r.items ?? []) {
+      if (!it.isThumbnailOnly && it.blob && it.blob.size > 0) {
+        itemCount += 1;
+        totalBytes += it.blob.size;
+      }
+    }
+  }
+  return { itemCount, totalBytes };
+}
+
+/**
+ * Shrinks every saved full-size local copy inside IndexedDB runs back down to a compact
+ * 360px preview thumbnail so results, names, and previews remain usable after deleting local copies.
+ */
+export async function shrinkStoredLocalCopiesToThumbnails(): Promise<{ freedBytes: number; shrunkCount: number }> {
+  const db = await openDb();
+  const txRead = db.transaction(STORE_RUNS, 'readonly');
+  const runs = (await reqToPromise(txRead.objectStore(STORE_RUNS).getAll())) as StoredBrowserRun[];
+  let freedBytes = 0;
+  let shrunkCount = 0;
+
+  for (const r of runs) {
+    let changed = false;
+    const nextItems: StoredRunItem[] = [];
+    for (const it of r.items ?? []) {
+      if (!it.isThumbnailOnly && it.blob && it.blob.size > 0) {
+        const before = it.blob.size;
+        const thumbRes = await makePreviewThumbnailBlob(it.blob, it.name, 360, 0.76);
+        const after = thumbRes.blob.size;
+        freedBytes += Math.max(0, before - after);
+        shrunkCount += 1;
+        changed = true;
+        nextItems.push({
+          ...it,
+          blob: thumbRes.blob,
+          mimeType: thumbRes.isPreviewable ? thumbRes.blob.type || 'image/jpeg' : it.mimeType,
+          isThumbnailOnly: true,
+          isPreviewable: thumbRes.isPreviewable,
+          previewError: thumbRes.previewError,
+        });
+      } else {
+        nextItems.push(it);
+      }
+    }
+    if (changed) {
+      await saveBrowserRun({ ...r, items: nextItems });
+    }
+  }
+  return { freedBytes, shrunkCount };
+}
+
 export interface PreviewThumbnailResult {
   blob: Blob;
   isPreviewable: boolean;

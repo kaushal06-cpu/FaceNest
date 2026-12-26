@@ -59,8 +59,13 @@ import {
 } from '../utils/ffmpegWasmExtractor';
 import { estimateVideoExtraction, estimateVideoFrameCount, formatDuration } from '../utils/scrfdMath';
 import {
+  clearAllOpfsVideos,
+  copyFileToOpfsChunked,
   deleteOpfsFile,
   getAvailableStorageBytes,
+  getOpfsVideosTotalBytes,
+  isOpfsSupported,
+  readFileFromOpfs,
 } from '../utils/opfsStorage';
 
 interface VideoExtractViewProps {
@@ -149,6 +154,38 @@ export function VideoExtractView({
   const draftLoadedRef = useRef(false);
   const currentHistoryIdRef = useRef<string | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [keepLocalCopy, setKeepLocalCopy] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('facenest_video_keep_copy') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [opfsStats, setOpfsStats] = useState<{ count: number; totalBytes: number }>({ count: 0, totalBytes: 0 });
+  const [opfsSupported] = useState<boolean>(() => isOpfsSupported());
+  const [deletingCopies, setDeletingCopies] = useState(false);
+  const activeOpfsKeyRef = useRef<string | null>(null);
+
+  const refreshOpfsStats = async () => {
+    try {
+      const [stats, est] = await Promise.all([
+        getOpfsVideosTotalBytes(),
+        getAvailableStorageBytes(),
+      ]);
+      setOpfsStats(stats);
+      if (est) setFreeStorageBytes(est.freeBytes);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('facenest_video_keep_copy', keepLocalCopy ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [keepLocalCopy]);
 
   const setPausedState = (next: boolean) => {
     pausedRef.current = next;
@@ -206,17 +243,9 @@ export function VideoExtractView({
     };
   }, []);
 
-  // Read available browser storage quota once for pre-extraction estimates
+  // Read available browser storage quota and stored local video copies
   useEffect(() => {
-    if (!navigator.storage?.estimate) return;
-    navigator.storage
-      .estimate()
-      .then((est) => {
-        if (typeof est.quota === 'number' && typeof est.usage === 'number') {
-          setFreeStorageBytes(Math.max(0, est.quota - est.usage));
-        }
-      })
-      .catch(() => {});
+    void refreshOpfsStats();
   }, [frameMetas.length === 0]);
 
   // Restore saved video draft on initial mount so frames survive browser reload
@@ -232,6 +261,7 @@ export function VideoExtractView({
         // Only auto-restore into gallery if no reopenEntry is already active
         if (!activeRunIdRef.current) {
           activeRunIdRef.current = draft.videoRunId;
+          activeOpfsKeyRef.current = draft.opfsFileKey ?? null;
           metasRef.current = draft.frameMetas;
           setVideoRunId(draft.videoRunId);
           setFrameMetas(draft.frameMetas);
@@ -245,10 +275,23 @@ export function VideoExtractView({
             durationSeconds: draft.durationSeconds,
             estimatedSourceFps: draft.fps || 30,
           });
+          let restoredFile: File | null = null;
+          if (draft.opfsFileKey) {
+            restoredFile = await readFileFromOpfs(
+              draft.opfsFileKey,
+              draft.videoName,
+              draft.videoMime || 'video/mp4'
+            );
+            if (restoredFile && active) {
+              setVideoFile(restoredFile);
+            }
+          }
           const incomplete = draft.completedCount < draft.expectedTotal;
           setNotice(
             incomplete
-              ? `Restored ${draft.completedCount.toLocaleString()} / ~${draft.expectedTotal.toLocaleString()} saved frame(s) from "${draft.videoName}" (up to ${draft.lastTimestampSeconds.toFixed(1)}s). Reselect the video file to continue from where it stopped.`
+              ? restoredFile
+                ? `Restored ${draft.completedCount.toLocaleString()} / ~${draft.expectedTotal.toLocaleString()} saved frame(s) and your private local copy of "${draft.videoName}". Tap Resume extraction to continue from ${draft.lastTimestampSeconds.toFixed(1)}s.`
+                : `Restored ${draft.completedCount.toLocaleString()} / ~${draft.expectedTotal.toLocaleString()} saved frame(s) from "${draft.videoName}" (up to ${draft.lastTimestampSeconds.toFixed(1)}s). Reselect the video file to continue from where it stopped.`
               : `Restored ${draft.completedCount.toLocaleString()} extracted frame(s) from "${draft.videoName}".`
           );
         }
@@ -603,8 +646,8 @@ export function VideoExtractView({
         lastTimestampSeconds: lastTs,
         frameMetas: metasRef.current,
         sourceBlob: null,
-        opfsFileKey: null,
-        keepLocalCopy: false,
+        opfsFileKey: activeOpfsKeyRef.current,
+        keepLocalCopy: Boolean(activeOpfsKeyRef.current),
       };
       await saveDraftRecord(draft);
       setSavedDraft(draft);
@@ -643,7 +686,7 @@ export function VideoExtractView({
       mode,
       fps: browserFps,
       thumbnail: thumb,
-      opfsFileKey: null,
+      opfsFileKey: activeOpfsKeyRef.current,
       videoFramesMeta: metas,
     });
     onVideoSavedToHistory?.();
@@ -676,14 +719,42 @@ export function VideoExtractView({
     setPausedState(false);
     cancelExtractRef.current = false;
 
-    // Check available device storage for extracted frames (never copies original video)
+    // Check available device storage and optionally save a private OPFS copy ONLY when toggled on
     const estFramesBytes = extractionEstimate?.estimatedStorageBytes ?? 0;
     const estInfo = await getAvailableStorageBytes();
+    const copyNeeded = keepLocalCopy && opfsSupported && !activeOpfsKeyRef.current ? videoFile.size : 0;
     if (estInfo) {
       setFreeStorageBytes(estInfo.freeBytes);
-      if (estInfo.freeBytes > 0 && estFramesBytes > estInfo.freeBytes * 0.9) {
+      const totalNeeded = estFramesBytes + copyNeeded;
+      if (estInfo.freeBytes > 0 && totalNeeded > estInfo.freeBytes * 0.9) {
         setStorageWarning(
-          `Storage is tight: extracted frames need ~${formatBytes(estFramesBytes)}, with ~${formatBytes(estInfo.freeBytes)} free. Use 1 frame/sec or 480 px if saving stops early.`
+          `Storage is tight: this needs ~${formatBytes(totalNeeded)}, with ~${formatBytes(estInfo.freeBytes)} free. Turn off "Keep private local copy" or lower frame size if saving stops early.`
+        );
+      }
+    }
+
+    if (keepLocalCopy && opfsSupported && !activeOpfsKeyRef.current) {
+      try {
+        setDecoderStatus('Saving private local copy...');
+        activeOpfsKeyRef.current = await copyFileToOpfsChunked(
+          nextRunId,
+          videoFile,
+          (copied, total) => {
+            setDecoderStatus(`Saving private local copy (${formatBytes(copied)} / ${formatBytes(total)})...`);
+          },
+          () => cancelExtractRef.current
+        );
+        void refreshOpfsStats();
+      } catch (copyErr) {
+        if (cancelExtractRef.current) {
+          setExtracting(false);
+          setDecoderLabel(null);
+          setDecoderStatus(null);
+          return;
+        }
+        activeOpfsKeyRef.current = null;
+        setStorageWarning(
+          `Could not save private local copy (${copyErr instanceof Error ? copyErr.message : 'storage full'}). Continuing without a local copy.`
         );
       }
     }
@@ -1094,10 +1165,56 @@ export function VideoExtractView({
           </span>
         </div>
 
-        <p className="text-[11px] text-[var(--fn-muted)] leading-relaxed">
-          FaceNest never stores copies of your original video — only extracted frames are saved on this device
-          {freeStorageBytes !== null ? ` (~${formatBytes(freeStorageBytes)} free)` : ''}. If you reload mid-run, reselect the video file to continue right from where it stopped.
-        </p>
+        <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-2 text-xs">
+          <label className="flex items-start justify-between gap-3 cursor-pointer">
+            <span className="text-[var(--fn-muted)] leading-relaxed">
+              <span className="text-[var(--fn-ink)] font-medium block">Keep private local copy (optional)</span>
+              Off by default — only extracted frames are saved on this device
+              {freeStorageBytes !== null ? ` (~${formatBytes(freeStorageBytes)} free)` : ''}. Turn on to save a private video copy in this browser so reloads resume automatically without reselecting the file.
+              {!opfsSupported ? ' (Private file storage unavailable in this browser.)' : ''}
+            </span>
+            <input
+              type="checkbox"
+              disabled={!opfsSupported || extracting}
+              checked={keepLocalCopy && opfsSupported}
+              onChange={(e) => setKeepLocalCopy(e.target.checked)}
+              className="mt-0.5 accent-[var(--fn-accent)] shrink-0"
+            />
+          </label>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums pt-1 border-t border-[var(--fn-border)]">
+            <span className="text-[var(--fn-muted)]">
+              Private video copies stored:{' '}
+              <strong className="text-[var(--fn-ink)] font-medium">
+                {opfsStats.count > 0
+                  ? `${opfsStats.count} file(s) · ${formatBytes(opfsStats.totalBytes)}`
+                  : '0 bytes'}
+              </strong>
+            </span>
+            {opfsStats.count > 0 && (
+              <button
+                type="button"
+                disabled={deletingCopies || extracting}
+                onClick={async () => {
+                  setDeletingCopies(true);
+                  setError(null);
+                  try {
+                    await clearAllOpfsVideos();
+                    activeOpfsKeyRef.current = null;
+                    await refreshOpfsStats();
+                    setNotice('Deleted private video local copies. Extracted frames were kept.');
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Could not delete local video copies.');
+                  } finally {
+                    setDeletingCopies(false);
+                  }
+                }}
+                className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-[var(--fn-accent)] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" /> {deletingCopies ? 'Deleting...' : 'Delete copy'}
+              </button>
+            )}
+          </div>
+        </div>
 
         {videoPreviewUrl && (
           <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-start pt-2">

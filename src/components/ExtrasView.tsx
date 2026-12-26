@@ -100,6 +100,9 @@ export function ExtrasView({
   const [dupCountScanned, setDupCountScanned] = useState(0);
   const [dupRunId, setDupRunId] = useState('');
   const [dupScanNote, setDupScanNote] = useState<string | null>(null);
+  const [dupPreviewUrls, setDupPreviewUrls] = useState<Record<string, Array<{ name: string; url: string }>>>({});
+  const dupPreviewUrlsRef = useRef<string[]>([]);
+  const [dupScanError, setDupScanError] = useState<string | null>(null);
   const [blurThreshold, setBlurThreshold] = useState(75);
   const [blurry, setBlurry] = useState<Array<{ photo_path: string; blur_score: number }>>([]);
   const [hiddenBlurrySnapshot, setHiddenBlurrySnapshot] = useState<EngineImportResult | null>(null);
@@ -295,6 +298,19 @@ export function ExtrasView({
     };
   }, [runItemsSignature]);
 
+  useEffect(() => {
+    return () => {
+      for (const u of dupPreviewUrlsRef.current) URL.revokeObjectURL(u);
+      dupPreviewUrlsRef.current = [];
+    };
+  }, []);
+
+  const clearDupPreviews = () => {
+    for (const u of dupPreviewUrlsRef.current) URL.revokeObjectURL(u);
+    dupPreviewUrlsRef.current = [];
+    setDupPreviewUrls({});
+  };
+
   const itemById = useMemo(() => {
     const map = new Map<string, { name: string; blob: Blob; url: string }>();
     if (!activeBrowserRun) return map;
@@ -380,26 +396,57 @@ export function ExtrasView({
   const runBrowserDuplicates = async (files: File[]) => {
     if (files.length === 0) return;
     setError(null);
+    setDupScanError(null);
     setNotice(null);
+    setDupScanNote(null);
+    clearDupPreviews();
     const images = files.filter(isImageFile);
     if (images.length === 0) {
-      setError('No supported images found in your selection.');
+      const msg = 'No supported images found in your selection.';
+      setDupScanError(msg);
+      setError(msg);
       return;
     }
     try {
       const groups = await findBrowserDuplicates(images);
+      const nextUrls: Record<string, Array<{ name: string; url: string }>> = {};
+      const allocated: string[] = [];
+      const byNameSize = new Map<string, File>();
+      for (const f of images) byNameSize.set(`${f.name}:${f.size}`, f);
+      for (const g of groups) {
+        const previews: Array<{ name: string; url: string }> = [];
+        for (const info of g.files.slice(0, 6)) {
+          const match = byNameSize.get(`${info.name}:${info.size}`);
+          if (match) {
+            const url = URL.createObjectURL(match);
+            allocated.push(url);
+            previews.push({ name: info.name, url });
+          }
+        }
+        if (previews.length > 0) nextUrls[g.sha256] = previews;
+      }
+      dupPreviewUrlsRef.current = allocated;
+      setDupPreviewUrls(nextUrls);
       setDupCountScanned(images.length);
       setBrowserDupGroups(groups);
-      setNotice(`Scanned ${images.length} photo(s): found ${groups.length} exact duplicate group(s).`);
+      setNotice(
+        groups.length === 0
+          ? `Scanned ${images.length} photo(s): No duplicates found.`
+          : `Scanned ${images.length} photo(s): found ${groups.length} exact duplicate group(s).`
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Duplicate scan failed.');
+      const msg = err instanceof Error ? err.message : 'Duplicate scan failed.';
+      setDupScanError(msg);
+      setError(msg);
     }
   };
 
   const runSavedRunDuplicates = async (targetId?: string) => {
     setError(null);
+    setDupScanError(null);
     setNotice(null);
     setDupScanNote(null);
+    clearDupPreviews();
     const desiredId = targetId || selectedDupRunId;
     let targetRun: StoredBrowserRun | null =
       activeBrowserRun && (!desiredId || activeBrowserRun.id === desiredId) ? activeBrowserRun : null;
@@ -410,50 +457,100 @@ export function ExtrasView({
         targetRun = await getBrowserRun(desiredId);
         if (targetRun) onBrowserRunSelected?.(targetRun);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load that saved run.');
+        const msg = err instanceof Error ? err.message : 'Failed to load that saved run.';
+        setDupScanError(msg);
+        setError(msg);
         return;
       } finally {
         setLoadingRun(false);
       }
     }
 
-    if (!targetRun || targetRun.items.length === 0) {
-      setError('No saved run with stored images is selected. Choose a saved run or pick a folder/photos.');
+    if (!targetRun) {
+      const msg = 'No saved run is selected. Pick a saved run from the list or choose a folder/photos.';
+      setDupScanError(msg);
+      setError(msg);
       return;
     }
 
-    const thumbnailOnlyCount = targetRun.items.filter((it) => it.isThumbnailOnly).length;
+    const items = targetRun.items ?? [];
+    if (items.length === 0) {
+      const msg = `"${targetRun.name}" has no stored images or thumbnails to compare. Use Choose folder or Choose photos to scan the original files.`;
+      setDupScanError(msg);
+      setError(msg);
+      return;
+    }
+
+    const thumbnailOnlyCount = items.filter((it) => it.isThumbnailOnly).length;
+    const allocated: string[] = [];
     try {
-      const buckets = new Map<string, Array<{ name: string; size: number }>>();
-      for (const it of targetRun.items) {
-        const hash = it.sha256 || (await sha256Blob(it.blob));
+      const buckets = new Map<string, Array<{ name: string; size: number; blob: Blob | null; isPreviewable: boolean }>>();
+      let skippedCount = 0;
+      for (const it of items) {
+        let hash = it.sha256 || '';
+        if (!hash && it.blob && it.blob.size > 0) {
+          hash = await sha256Blob(it.blob);
+        }
+        if (!hash) {
+          skippedCount += 1;
+          continue;
+        }
         const list = buckets.get(hash) ?? [];
-        list.push({ name: it.name, size: it.blob?.size ?? it.sizeBytes });
+        list.push({
+          name: it.name,
+          size: it.sizeBytes || it.blob?.size || 0,
+          blob: it.blob && it.blob.size > 0 ? it.blob : null,
+          isPreviewable: it.isPreviewable !== false,
+        });
         buckets.set(hash, list);
       }
       const groups: BrowserDuplicateGroup[] = [];
+      const nextUrls: Record<string, Array<{ name: string; url: string }>> = {};
       for (const [sha256, list] of buckets.entries()) {
         if (list.length > 1) {
           groups.push({
             sha256,
             count: list.length,
             wastedBytes: list.slice(1).reduce((acc, f) => acc + f.size, 0),
-            files: list,
+            files: list.map((f) => ({ name: f.name, size: f.size })),
           });
+          const previews: Array<{ name: string; url: string }> = [];
+          for (const entry of list.slice(0, 6)) {
+            if (entry.blob && entry.isPreviewable) {
+              const url = URL.createObjectURL(entry.blob);
+              allocated.push(url);
+              previews.push({ name: entry.name, url });
+            }
+          }
+          if (previews.length > 0) nextUrls[sha256] = previews;
         }
       }
-      setDupCountScanned(targetRun.items.length);
+      dupPreviewUrlsRef.current = allocated;
+      setDupPreviewUrls(nextUrls);
+      setDupCountScanned(items.length - skippedCount);
       setBrowserDupGroups(groups);
-      if (thumbnailOnlyCount > 0) {
-        setDupScanNote(
-          `Scanned stored thumbnail hashes (${thumbnailOnlyCount} of ${targetRun.items.length} items are thumbnail-only). Use Choose folder or Choose photos to check exact original-file bytes.`
-        );
+      if (thumbnailOnlyCount > 0 || skippedCount > 0) {
+        const parts: string[] = [];
+        if (thumbnailOnlyCount > 0) {
+          parts.push(
+            `Compared saved hashes for ${thumbnailOnlyCount} thumbnail-only item(s) (no full local copy needed).`
+          );
+        }
+        if (skippedCount > 0) {
+          parts.push(`${skippedCount} item(s) had no readable hash/data and were skipped.`);
+        }
+        setDupScanNote(parts.join(' '));
       }
       setNotice(
-        `Scanned ${targetRun.items.length} item(s) in "${targetRun.name}": found ${groups.length} duplicate group(s)${thumbnailOnlyCount > 0 ? ' (based on saved thumbnails)' : ''}.`
+        groups.length === 0
+          ? `Scanned ${items.length - skippedCount} item(s) in "${targetRun.name}": No duplicates found.`
+          : `Scanned ${items.length - skippedCount} item(s) in "${targetRun.name}": found ${groups.length} duplicate group(s).`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Duplicate scan failed on saved run.');
+      for (const u of allocated) URL.revokeObjectURL(u);
+      const msg = err instanceof Error ? err.message : 'Duplicate scan failed on saved run.';
+      setDupScanError(msg);
+      setError(msg);
     }
   };
 
@@ -1046,8 +1143,11 @@ export function ExtrasView({
               Scan saved run disabled: {noRunReason}
             </p>
           )}
+          {dupScanError && (
+            <p className="text-[11px] text-[var(--fn-accent)] font-medium leading-relaxed">{dupScanError}</p>
+          )}
           {dupScanNote && (
-            <p className="text-[11px] text-[var(--fn-accent)] leading-relaxed">{dupScanNote}</p>
+            <p className="text-[11px] text-[var(--fn-muted)] leading-relaxed">{dupScanNote}</p>
           )}
           <div className="flex flex-wrap items-center gap-2 text-xs pt-1">
             <span className="text-[var(--fn-muted)]">Blur &lt;</span>
@@ -1071,10 +1171,12 @@ export function ExtrasView({
           </div>
 
           {dupCountScanned > 0 && (
-            <div className="space-y-2 text-xs border-t border-[var(--fn-border)] pt-3">
-              <div className="flex items-center justify-between gap-2">
+            <div className="space-y-3 text-xs border-t border-[var(--fn-border)] pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium">
-                  {browserDupGroups.length} duplicate group(s) in {dupCountScanned} scanned photo(s)
+                  {browserDupGroups.length === 0
+                    ? `No duplicates found in ${dupCountScanned} scanned photo(s)`
+                    : `${browserDupGroups.length} duplicate group(s) in ${dupCountScanned} scanned photo(s)`}
                 </span>
                 {browserDupGroups.length > 0 && (
                   <button
@@ -1086,14 +1188,40 @@ export function ExtrasView({
                   </button>
                 )}
               </div>
-              {browserDupGroups.length > 0 && (
-                <div className="max-h-32 overflow-y-auto space-y-1 text-[var(--fn-muted)]">
-                  {browserDupGroups.map((g) => (
-                    <p key={g.sha256} className="truncate">
-                      {g.count}× {g.files.map((f) => f.name).join(' · ')} ({formatBytes(g.wastedBytes)} extra)
-                    </p>
-                  ))}
+              {browserDupGroups.length > 0 ? (
+                <div className="max-h-64 overflow-y-auto space-y-2.5">
+                  {browserDupGroups.map((g) => {
+                    const previews = dupPreviewUrls[g.sha256] ?? [];
+                    return (
+                      <div key={g.sha256} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 space-y-2">
+                        <p className="text-[11px] text-[var(--fn-ink)] break-words">
+                          <strong className="font-medium tabular-nums">{g.count}×</strong>{' '}
+                          {g.files.map((f) => f.name).join(' · ')}{' '}
+                          <span className="text-[var(--fn-muted)] tabular-nums">({formatBytes(g.wastedBytes)} extra)</span>
+                        </p>
+                        {previews.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {previews.map((p, idx) => (
+                              <figure key={`${g.sha256}-${idx}`} className="w-16 space-y-0.5">
+                                <img
+                                  src={p.url}
+                                  alt={p.name}
+                                  className="w-16 h-16 object-cover border border-[var(--fn-border)] bg-[var(--fn-card)]"
+                                  decoding="async"
+                                />
+                                <figcaption className="text-[9px] text-[var(--fn-muted)] truncate">{p.name}</figcaption>
+                              </figure>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
+              ) : (
+                <p className="text-[11px] text-[var(--fn-muted)]">
+                  Every scanned image has a unique fingerprint.
+                </p>
               )}
             </div>
           )}

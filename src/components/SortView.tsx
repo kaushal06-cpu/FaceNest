@@ -53,8 +53,10 @@ import {
   clearFaceCache,
   deleteDraftRecord,
   getDraftRecord,
+  getLocalCopiesStorageStats,
   getStorageEstimateInfo,
   saveDraftRecord,
+  shrinkStoredLocalCopiesToThumbnails,
   type SortDraftRecord,
   type SortJobCheckpointRecord,
   type StorageEstimateInfo,
@@ -186,6 +188,19 @@ export function SortView({
   const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(true);
   const [speedProfile, setSpeedProfile] = useState<SpeedProfile>('responsive');
   const [preferWebGpu, setPreferWebGpu] = useState(false);
+  const [keepLocalCopy, setKeepLocalCopy] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('facenest_sort_keep_copy') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [localCopyStats, setLocalCopyStats] = useState<{ itemCount: number; totalBytes: number }>({
+    itemCount: 0,
+    totalBytes: 0,
+  });
+  const [shrinkingCopies, setShrinkingCopies] = useState(false);
+  const [partialRun, setPartialRun] = useState<StoredBrowserRun | null>(null);
   const [pickedVisibleCount, setPickedVisibleCount] = useState(36);
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -241,11 +256,24 @@ export function SortView({
 
   const refreshStorage = async () => {
     try {
-      setStorageInfo(await getStorageEstimateInfo());
+      const [est, copies] = await Promise.all([
+        getStorageEstimateInfo(),
+        getLocalCopiesStorageStats(),
+      ]);
+      setStorageInfo(est);
+      setLocalCopyStats(copies);
     } catch {
       // ignore
     }
   };
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('facenest_sort_keep_copy', keepLocalCopy ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [keepLocalCopy]);
 
   // Restore saved draft & offline cache status on mount
   useEffect(() => {
@@ -556,6 +584,12 @@ export function SortView({
               cacheHits: cur.cache_hits,
               currentName: '',
               message: cur.message,
+              numThreads: 1,
+              workerCount: 1,
+              crossOriginIsolated: typeof window !== 'undefined' && Boolean(window.crossOriginIsolated),
+              gpuStatus: 'off',
+              gpuReason: 'Running on local helper.',
+              gpuRecoveredCount: 0,
             });
             if (cur.status === 'completed' && cur.run_id) {
               window.clearInterval(timer);
@@ -591,6 +625,7 @@ export function SortView({
       blob: it.blob,
     }));
 
+    setPartialRun(null);
     try {
       const savedRun = await runBrowserFaceSort(inputItems, {
         runType: 'photos',
@@ -601,7 +636,11 @@ export function SortView({
         preferWebGpu,
         crowdMode,
         retryCloseup,
+        keepLocalCopy,
         resumeCheckpoint: checkpoint,
+        onPartialResult: (partial) => {
+          setPartialRun(partial);
+        },
         onFallbackNotice: (reason) => {
           setError(reason);
         },
@@ -617,6 +656,7 @@ export function SortView({
         controllerRef,
       });
       wasRunningRef.current = false;
+      setPartialRun(null);
       setSavedDraft(null);
       await deleteDraftRecord('sort_job_checkpoint').catch(() => {});
       onBrowserRunReady(savedRun);
@@ -627,6 +667,7 @@ export function SortView({
       );
     } catch (err) {
       wasRunningRef.current = false;
+      setPartialRun(null);
       const msg = err instanceof Error ? err.message : 'Sorting failed.';
       if (msg !== 'Sorting cancelled.') setError(msg);
       else {
@@ -1471,9 +1512,54 @@ export function SortView({
                     <span className="text-[var(--fn-ink)] font-medium">Try graphics acceleration</span> — falls back automatically to CPU if it errors or finds no faces.
                   </span>
                 </label>
-                <p className="text-[11px] text-[var(--fn-muted)] pt-1 border-t border-[var(--fn-border)]">
-                  FaceNest never stores copies of original photos — only your results and small preview thumbnails are kept so previews stay visible after reload and in History.
-                </p>
+                <div className="pt-2 border-t border-[var(--fn-border)] space-y-2">
+                  <label className="flex items-start justify-between gap-3 text-xs cursor-pointer">
+                    <span className="text-[var(--fn-muted)]">
+                      <span className="text-[var(--fn-ink)] font-medium block">Keep private local copy (optional)</span>
+                      Off by default: saves only results and small thumbnails. Turn on to keep full photo copies privately in this browser.
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={keepLocalCopy}
+                      onChange={(e) => setKeepLocalCopy(e.target.checked)}
+                      className="mt-0.5 accent-[var(--fn-accent)] shrink-0"
+                    />
+                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+                    <span className="text-[var(--fn-muted)]">
+                      Local copies stored:{' '}
+                      <strong className="text-[var(--fn-ink)] font-medium">
+                        {localCopyStats.itemCount > 0
+                          ? `${localCopyStats.itemCount} photo(s) · ${formatBytes(localCopyStats.totalBytes)}`
+                          : '0 bytes'}
+                      </strong>
+                    </span>
+                    {localCopyStats.itemCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={shrinkingCopies || isWorking}
+                        onClick={async () => {
+                          setShrinkingCopies(true);
+                          setError(null);
+                          try {
+                            const res = await shrinkStoredLocalCopiesToThumbnails();
+                            await refreshStorage();
+                            setNotice(
+                              `Deleted ${res.shrunkCount} full local copy(ies) and freed ${formatBytes(res.freedBytes)}. Results and thumbnails were kept.`
+                            );
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Could not delete local copies.');
+                          } finally {
+                            setShrinkingCopies(false);
+                          }
+                        }}
+                        className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-[var(--fn-accent)] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" /> {shrinkingCopies ? 'Deleting...' : 'Delete copies'}
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
               {acceleratorReady && (
                 <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
@@ -1532,30 +1618,102 @@ export function SortView({
           )}
 
           {progress && (
-            <ProgressPanel
-              label={
-                progress.status === 'loading-model'
-                  ? 'Starting up'
-                  : progress.status === 'completed'
-                  ? 'Completed'
-                  : progress.status === 'cancelled'
-                  ? 'Stopped'
-                  : 'Sorting photos'
-              }
-              message={progress.message}
-              done={progress.done}
-              total={progress.total}
-              percent={progress.percent}
-              elapsedSeconds={progress.elapsedSeconds}
-              etaSeconds={progress.etaSeconds}
-              paused={progress.status === 'paused'}
-              speedLabel={`${progress.imagesPerSec.toFixed(1)}/s`}
-              extraText={progress.cacheHits > 0 ? `${progress.cacheHits} cached` : undefined}
-              showControls={progress.status === 'running' || progress.status === 'paused'}
-              onPause={() => controllerRef.current?.pause()}
-              onResume={() => controllerRef.current?.resume()}
-              onCancel={() => controllerRef.current?.cancel()}
-            />
+            <div className="space-y-2.5">
+              <ProgressPanel
+                label={
+                  progress.status === 'loading-model'
+                    ? 'Starting up'
+                    : progress.status === 'completed'
+                    ? 'Completed'
+                    : progress.status === 'cancelled'
+                    ? 'Stopped'
+                    : 'Sorting photos'
+                }
+                message={progress.message}
+                done={progress.done}
+                total={progress.total}
+                percent={progress.percent}
+                elapsedSeconds={progress.elapsedSeconds}
+                etaSeconds={progress.etaSeconds}
+                paused={progress.status === 'paused'}
+                speedLabel={`${progress.imagesPerSec.toFixed(1)}/s`}
+                extraText={progress.cacheHits > 0 ? `${progress.cacheHits} cached` : undefined}
+                showControls={progress.status === 'running' || progress.status === 'paused'}
+                onPause={() => controllerRef.current?.pause()}
+                onResume={() => controllerRef.current?.resume()}
+                onCancel={() => controllerRef.current?.cancel()}
+              />
+              <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 grid grid-cols-2 sm:grid-cols-4 gap-3 text-[11px] tabular-nums">
+                <div>
+                  <span className="text-[var(--fn-muted)] uppercase tracking-[0.1em] block text-[10px]">Threads</span>
+                  <span className="font-medium">
+                    {progress.numThreads} {progress.crossOriginIsolated ? '(isolated)' : '(single)'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--fn-muted)] uppercase tracking-[0.1em] block text-[10px]">Workers</span>
+                  <span className="font-medium">{progress.workerCount}</span>
+                </div>
+                <div>
+                  <span className="text-[var(--fn-muted)] uppercase tracking-[0.1em] block text-[10px]">Speed</span>
+                  <span className="font-medium text-[var(--fn-accent)]">{progress.imagesPerSec.toFixed(2)} photos/s</span>
+                </div>
+                <div className="col-span-2 sm:col-span-1">
+                  <span className="text-[var(--fn-muted)] uppercase tracking-[0.1em] block text-[10px]">Graphics accel.</span>
+                  <span className="font-medium">
+                    {progress.gpuStatus === 'active'
+                      ? 'Active'
+                      : progress.gpuStatus === 'off'
+                      ? 'Off'
+                      : progress.gpuStatus === 'fallback'
+                      ? 'Fallback to CPU'
+                      : 'Unavailable'}
+                  </span>
+                </div>
+                {(progress.gpuStatus !== 'active' && progress.gpuReason) || progress.gpuRecoveredCount > 0 ? (
+                  <p className="col-span-2 sm:col-span-4 text-[var(--fn-muted)] pt-2 border-t border-[var(--fn-border)] leading-relaxed">
+                    {progress.gpuStatus === 'active' ? 'Graphics acceleration: Active. ' : progress.gpuReason ? `Graphics acceleration: ${progress.gpuReason} ` : ''}
+                    {progress.gpuRecoveredCount > 0
+                      ? `(${progress.gpuRecoveredCount} photo(s) automatically redone on CPU.)`
+                      : ''}
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          )}
+
+          {/* Live partial results appear while sorting so people cards update before finish */}
+          {isWorking && partialRun && partialRun.result.clusters.length > 0 && (
+            <div className="fn-card p-5 space-y-3 border-l-2 border-[var(--fn-accent)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-accent)]">
+                  Live results ({partialRun.result.clusters.length} people so far)
+                </p>
+                <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                  {partialRun.result.total_images_scanned} scanned · {partialRun.imagesPerSec.toFixed(1)} photos/s
+                </span>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+                {partialRun.result.clusters.slice(0, 12).map((c) => {
+                  const thumb = partialRun.personThumbs?.[c.cluster_id];
+                  return (
+                    <div key={c.cluster_id} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-1.5 text-center space-y-1">
+                      <div className="aspect-square w-full bg-[var(--fn-card)] overflow-hidden flex items-center justify-center">
+                        {thumb ? (
+                          <img src={thumb} alt={c.name} className="w-full h-full object-cover" decoding="async" />
+                        ) : (
+                          <span className="text-[10px] text-[var(--fn-muted)]">{c.photo_paths?.length ?? c.face_ids.length}</span>
+                        )}
+                      </div>
+                      <p className="text-[11px] font-medium truncate">{c.name}</p>
+                      <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                        {c.photo_paths?.length ?? c.face_ids.length} photo(s)
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           )}
 
           {/* Multi-select Thumbnail Grid */}

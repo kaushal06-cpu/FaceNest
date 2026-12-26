@@ -68,14 +68,27 @@ function getSxLut(srcW: number, newW: number, scale: number): Int32Array {
   return lut;
 }
 
+type GpuStatus = 'active' | 'off' | 'unavailable' | 'fallback';
+
 let detSession: ort.InferenceSession | null = null;
 let recSession: ort.InferenceSession | null = null;
 let detCpuFallbackSession: ort.InferenceSession | null = null;
 let recCpuFallbackSession: ort.InferenceSession | null = null;
 let activeRecModel: RecModelKind | null = null;
 let activeProvider: 'WebGPU' | 'WASM' = 'WASM';
+let activeNumThreads = ort.env.wasm.numThreads || 1;
+let activeGpuStatus: GpuStatus = 'off';
+let activeGpuReason: string | null = 'Turned off (using CPU mode).';
 let lastFallbackReason: string | null = null;
-let initPromise: Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> | null = null;
+let initPromise: Promise<{
+  provider: 'WebGPU' | 'WASM';
+  recModelUsed: RecModelKind;
+  fallbackReason: string | null;
+  gpuStatus: GpuStatus;
+  gpuReason: string | null;
+  numThreads: number;
+  crossOriginIsolated: boolean;
+}> | null = null;
 
 let cachesCleaned = false;
 
@@ -214,14 +227,22 @@ async function fetchSplitR50ModelBytes(): Promise<ArrayBuffer> {
   return assembled.buffer;
 }
 
-async function hasWebGpuAdapter(): Promise<boolean> {
+async function inspectWebGpuSupport(): Promise<{ ok: boolean; reason: string | null }> {
   try {
     const nav = self.navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown | null> } };
-    if (!nav?.gpu) return false;
+    if (!nav?.gpu) {
+      return { ok: false, reason: 'This browser does not expose WebGPU (navigator.gpu missing).' };
+    }
     const adapter = await nav.gpu.requestAdapter();
-    return Boolean(adapter);
-  } catch {
-    return false;
+    if (!adapter) {
+      return { ok: false, reason: 'No compatible WebGPU graphics adapter found on this device.' };
+    }
+    return { ok: true, reason: null };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `WebGPU adapter check failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 }
 
@@ -281,37 +302,80 @@ async function runGpuVsCpuSelfTest(
   return { ok: true, reason: null };
 }
 
+function targetWasmThreads(speedProfile: 'fast' | 'responsive'): number {
+  if (!isCrossOrigin) return 1;
+  return speedProfile === 'fast' ? Math.min(4, Math.max(2, hwThreads - 1)) : 1;
+}
+
 async function ensureInitialized(
   preferWebGpu = false,
   recModel: RecModelKind = 'mbf',
   speedProfile: 'fast' | 'responsive' = 'responsive'
-): Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> {
-  if (isCrossOrigin) {
-    ort.env.wasm.numThreads = speedProfile === 'fast' ? Math.min(4, Math.max(2, hwThreads - 1)) : 1;
-  } else {
-    ort.env.wasm.numThreads = 1;
-  }
-  if (detSession && recSession && activeRecModel === recModel) {
-    return { provider: activeProvider, recModelUsed: activeRecModel, fallbackReason: null };
-  }
-  if (detSession && recSession && recModel === 'r50' && activeRecModel === 'mbf' && lastFallbackReason) {
-    return { provider: activeProvider, recModelUsed: 'mbf', fallbackReason: lastFallbackReason };
+): Promise<{
+  provider: 'WebGPU' | 'WASM';
+  recModelUsed: RecModelKind;
+  fallbackReason: string | null;
+  gpuStatus: GpuStatus;
+  gpuReason: string | null;
+  numThreads: number;
+  crossOriginIsolated: boolean;
+}> {
+  const desiredThreads = targetWasmThreads(speedProfile);
+  const currentMatches =
+    Boolean(detSession && recSession) &&
+    activeRecModel === recModel &&
+    activeNumThreads === desiredThreads &&
+    ((preferWebGpu && activeProvider === 'WebGPU') ||
+      (!preferWebGpu && activeProvider === 'WASM') ||
+      (preferWebGpu && activeProvider === 'WASM' && (activeGpuStatus === 'unavailable' || activeGpuStatus === 'fallback')));
+
+  if (currentMatches) {
+    return {
+      provider: activeProvider,
+      recModelUsed: activeRecModel!,
+      fallbackReason: null,
+      gpuStatus: activeGpuStatus,
+      gpuReason: activeGpuReason,
+      numThreads: activeNumThreads,
+      crossOriginIsolated: isCrossOrigin,
+    };
   }
   if (initPromise) {
     await initPromise.catch(() => {});
-    if (detSession && recSession && activeRecModel === recModel) {
-      return { provider: activeProvider, recModelUsed: activeRecModel, fallbackReason: null };
-    }
-    if (detSession && recSession && recModel === 'r50' && activeRecModel === 'mbf' && lastFallbackReason) {
-      return { provider: activeProvider, recModelUsed: 'mbf', fallbackReason: lastFallbackReason };
+    if (detSession && recSession && activeRecModel === recModel && activeNumThreads === desiredThreads) {
+      return {
+        provider: activeProvider,
+        recModelUsed: activeRecModel,
+        fallbackReason: null,
+        gpuStatus: activeGpuStatus,
+        gpuReason: activeGpuReason,
+        numThreads: activeNumThreads,
+        crossOriginIsolated: isCrossOrigin,
+      };
     }
   }
 
   initPromise = (async () => {
+    const oldDet = detSession;
+    const oldRec = recSession;
+    const oldDetCpu = detCpuFallbackSession;
+    const oldRecCpu = recCpuFallbackSession;
+    detSession = null;
+    recSession = null;
+    detCpuFallbackSession = null;
+    recCpuFallbackSession = null;
+    await Promise.all([
+      releaseSessionSafe(oldDet),
+      releaseSessionSafe(oldRec),
+      oldDetCpu !== oldDet ? releaseSessionSafe(oldDetCpu) : Promise.resolve(),
+      oldRecCpu !== oldRec ? releaseSessionSafe(oldRecCpu) : Promise.resolve(),
+    ]);
+
+    ort.env.wasm.numThreads = desiredThreads;
+    activeNumThreads = desiredThreads;
+
     const effectivePreferWebGpu = Boolean(preferWebGpu);
-    const needDetCpu = !(detSession && activeProvider === 'WASM');
-    const needDetGpu = effectivePreferWebGpu;
-    const detBytes = needDetCpu || needDetGpu ? await fetchModelBytes(DET_MODEL_URL) : null;
+    const detBytes = await fetchModelBytes(DET_MODEL_URL);
 
     let actualModel: RecModelKind = recModel;
     let modelFallbackReason: string | null = null;
@@ -334,15 +398,13 @@ async function ensureInitialized(
     let detCpu: ort.InferenceSession | null = null;
     let recCpu: ort.InferenceSession | null = null;
 
-    // Always create the reference CPU WASM sessions first so we can verify WebGPU parity.
-    detCpu =
-      detSession && activeProvider === 'WASM'
-        ? detSession
-        : await ort.InferenceSession.create(detBytes!, {
-            executionProviders: ['wasm'],
-            graphOptimizationLevel: 'all',
-            logSeverityLevel: 3,
-          });
+    // Always create the reference CPU WASM sessions first so we can verify WebGPU parity
+    // and redo any photo on CPU if WebGPU errors or returns empty results.
+    detCpu = await ort.InferenceSession.create(detBytes, {
+      executionProviders: ['wasm'],
+      graphOptimizationLevel: 'all',
+      logSeverityLevel: 3,
+    });
     try {
       recCpu = await ort.InferenceSession.create(recBytes, {
         executionProviders: ['wasm'],
@@ -365,41 +427,64 @@ async function ensureInitialized(
       }
     }
 
-    // Attempt WebGPU only if enabled, requested, supported, and verified against CPU outputs.
-    if (effectivePreferWebGpu && detBytes && (await hasWebGpuAdapter())) {
-      let detGpu: ort.InferenceSession | null = null;
-      let recGpu: ort.InferenceSession | null = null;
-      try {
-        detGpu = await ort.InferenceSession.create(detBytes, {
-          executionProviders: ['webgpu', 'wasm'],
-          graphOptimizationLevel: 'all',
-        });
-        recGpu = await ort.InferenceSession.create(recBytes, {
-          executionProviders: ['webgpu', 'wasm'],
-          graphOptimizationLevel: 'all',
-        });
-        const parity = await runGpuVsCpuSelfTest(detGpu, recGpu, detCpu, recCpu);
-        if (parity.ok) {
-          // Keep CPU WASM sessions on standby so runtime errors or empty detections auto-fallback cleanly.
-          detCpuFallbackSession = detCpu;
-          recCpuFallbackSession = recCpu;
-          detSession = detGpu;
-          recSession = recGpu;
-          activeRecModel = actualModel;
-          activeProvider = 'WebGPU';
-          lastFallbackReason = fallbackReason;
-          return { provider: activeProvider, recModelUsed: actualModel, fallbackReason };
+    let gpuStatus: GpuStatus = effectivePreferWebGpu ? 'unavailable' : 'off';
+    let gpuReason: string | null = effectivePreferWebGpu ? null : 'Off (using CPU mode).';
+
+    // Strict WebGPU probe: pass ONLY ['webgpu'] so ONNX Runtime cannot silently hide a failed GPU behind WASM.
+    if (effectivePreferWebGpu) {
+      const support = await inspectWebGpuSupport();
+      if (!support.ok) {
+        gpuStatus = 'unavailable';
+        gpuReason = support.reason;
+        fallbackReason = fallbackReason ? `${fallbackReason} ${support.reason}` : support.reason;
+      } else {
+        let detGpu: ort.InferenceSession | null = null;
+        let recGpu: ort.InferenceSession | null = null;
+        try {
+          detGpu = await ort.InferenceSession.create(detBytes, {
+            executionProviders: ['webgpu'],
+            graphOptimizationLevel: 'all',
+          });
+          recGpu = await ort.InferenceSession.create(recBytes, {
+            executionProviders: ['webgpu'],
+            graphOptimizationLevel: 'all',
+          });
+          const parity = await runGpuVsCpuSelfTest(detGpu, recGpu, detCpu, recCpu);
+          if (parity.ok) {
+            detCpuFallbackSession = detCpu;
+            recCpuFallbackSession = recCpu;
+            detSession = detGpu;
+            recSession = recGpu;
+            activeRecModel = actualModel;
+            activeProvider = 'WebGPU';
+            activeGpuStatus = 'active';
+            activeGpuReason = 'Active (matched CPU self-test).';
+            lastFallbackReason = fallbackReason;
+            return {
+              provider: activeProvider,
+              recModelUsed: actualModel,
+              fallbackReason,
+              gpuStatus: activeGpuStatus,
+              gpuReason: activeGpuReason,
+              numThreads: activeNumThreads,
+              crossOriginIsolated: isCrossOrigin,
+            };
+          }
+          await releaseSessionSafe(detGpu);
+          await releaseSessionSafe(recGpu);
+          gpuStatus = 'fallback';
+          gpuReason = `Self-test mismatch: ${parity.reason}. Using CPU.`;
+          const gpuNote = `Graphics acceleration did not match CPU (${parity.reason}). Using verified CPU mode.`;
+          fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
+        } catch (gpuErr) {
+          await releaseSessionSafe(detGpu);
+          await releaseSessionSafe(recGpu);
+          const msg = gpuErr instanceof Error ? gpuErr.message : String(gpuErr);
+          gpuStatus = 'fallback';
+          gpuReason = `Failed to start WebGPU: ${msg}. Using CPU.`;
+          const gpuNote = `Graphics acceleration unavailable (${msg}). Using verified CPU mode.`;
+          fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
         }
-        await releaseSessionSafe(detGpu);
-        await releaseSessionSafe(recGpu);
-        const gpuNote = `Fast graphics (WebGPU) self-test did not match CPU (${parity.reason}). Using verified CPU mode.`;
-        fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
-      } catch (gpuErr) {
-        await releaseSessionSafe(detGpu);
-        await releaseSessionSafe(recGpu);
-        const msg = gpuErr instanceof Error ? gpuErr.message : String(gpuErr);
-        const gpuNote = `Fast graphics (WebGPU) unavailable (${msg}). Using verified CPU mode.`;
-        fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
       }
     }
 
@@ -407,8 +492,18 @@ async function ensureInitialized(
     recSession = recCpu;
     activeRecModel = actualModel;
     activeProvider = 'WASM';
+    activeGpuStatus = gpuStatus;
+    activeGpuReason = gpuReason;
     lastFallbackReason = fallbackReason;
-    return { provider: activeProvider, recModelUsed: actualModel, fallbackReason };
+    return {
+      provider: activeProvider,
+      recModelUsed: actualModel,
+      fallbackReason,
+      gpuStatus: activeGpuStatus,
+      gpuReason: activeGpuReason,
+      numThreads: activeNumThreads,
+      crossOriginIsolated: isCrossOrigin,
+    };
   })();
 
   try {
@@ -601,6 +696,8 @@ self.onmessage = async (event: MessageEvent) => {
       detCpuFallbackSession = null;
       recCpuFallbackSession = null;
       activeProvider = 'WASM';
+      activeGpuStatus = 'fallback';
+      activeGpuReason = reason;
       lastFallbackReason = reason;
       if (oldDet !== detSession) await releaseSessionSafe(oldDet);
       if (oldRec !== recSession) await releaseSessionSafe(oldRec);
@@ -621,6 +718,10 @@ self.onmessage = async (event: MessageEvent) => {
         provider: info.provider,
         recModel: info.recModelUsed,
         fallbackReason: info.fallbackReason,
+        gpuStatus: info.gpuStatus,
+        gpuReason: info.gpuReason,
+        numThreads: info.numThreads,
+        crossOriginIsolated: info.crossOriginIsolated,
       });
       return;
     }
@@ -635,89 +736,113 @@ self.onmessage = async (event: MessageEvent) => {
       const rgba = new Uint8ClampedArray(msg.rgba);
       const inputSize = msg.inputSize || 640;
       const scoreThresh = msg.detScoreThreshold ?? 0.45;
+      let gpuRecovered = false;
 
-      let workRgba: Uint8ClampedArray<ArrayBufferLike> = rgba;
-      let workW = msg.width;
-      let workH = msg.height;
-      let dets: ScrfdDetection[] = [];
-      try {
-        dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
-      } catch (detErr) {
-        if (activeProvider === 'WebGPU' && (await switchToCpuFallback(`Graphics acceleration error (${detErr instanceof Error ? detErr.message : String(detErr)}). Switched to CPU mode.`))) {
-          info = { ...info, provider: 'WASM', fallbackReason: lastFallbackReason };
-          dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
-        } else {
-          throw detErr;
-        }
-      }
+      const runFullPhotoAnalysis = async () => {
+        let workRgba: Uint8ClampedArray<ArrayBufferLike> = rgba;
+        let workW = msg.width;
+        let workH = msg.height;
+        let dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
 
-      // If WebGPU returned 0 faces, double-check once on CPU WASM and fall back permanently if CPU finds faces.
-      if (dets.length === 0 && activeProvider === 'WebGPU' && detCpuFallbackSession) {
-        const savedDet = detSession;
-        detSession = detCpuFallbackSession;
-        try {
-          const cpuDets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
-          if (cpuDets.length > 0) {
-            await switchToCpuFallback('Graphics acceleration returned no faces where CPU did. Switched to CPU mode.');
-            info = { ...info, provider: 'WASM', fallbackReason: lastFallbackReason };
-            dets = cpuDets;
-          } else {
+        // If WebGPU returned 0 faces, verify once on CPU WASM and switch permanently if CPU finds faces.
+        if (dets.length === 0 && activeProvider === 'WebGPU' && detCpuFallbackSession) {
+          const savedDet = detSession;
+          detSession = detCpuFallbackSession;
+          try {
+            const cpuDets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+            if (cpuDets.length > 0) {
+              await switchToCpuFallback('WebGPU returned no faces where CPU found faces — switched to CPU.');
+              info = {
+                ...info,
+                provider: 'WASM',
+                fallbackReason: lastFallbackReason,
+                gpuStatus: activeGpuStatus,
+                gpuReason: activeGpuReason,
+              };
+              gpuRecovered = true;
+              dets = cpuDets;
+            } else {
+              detSession = savedDet;
+            }
+          } catch {
             detSession = savedDet;
           }
-        } catch {
-          detSession = savedDet;
         }
-      }
 
-      // Multi-scale tiled pass for explicit crowd mode OR dense high-res group photos
-      const shouldTile =
-        Math.max(msg.width, msg.height) >= 700 &&
-        (msg.crowdMode || (Math.max(msg.width, msg.height) >= 1100 && dets.length >= 8));
-      if (shouldTile) {
-        dets = await detectCrowdTiled(rgba, msg.width, msg.height, inputSize, scoreThresh, dets);
-      }
-
-      if (dets.length === 0 && msg.retryCloseup) {
-        const p = padRgbaImage(rgba, msg.width, msg.height, 0.5);
-        const retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
-        if (retryDets.length > 0) {
-          workRgba = p.padded;
-          workW = p.width;
-          workH = p.height;
-          dets = retryDets;
+        const shouldTile =
+          Math.max(msg.width, msg.height) >= 700 &&
+          (msg.crowdMode || (Math.max(msg.width, msg.height) >= 1100 && dets.length >= 8));
+        if (shouldTile) {
+          dets = await detectCrowdTiled(rgba, msg.width, msg.height, inputSize, scoreThresh, dets);
         }
-      }
 
-      const minHumanScore = Math.max(0.45, Math.min(scoreThresh, 0.5));
-      dets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore));
+        if (dets.length === 0 && msg.retryCloseup) {
+          const p = padRgbaImage(rgba, msg.width, msg.height, 0.5);
+          const retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
+          if (retryDets.length > 0) {
+            workRgba = p.padded;
+            workW = p.width;
+            workH = p.height;
+            dets = retryDets;
+          }
+        }
 
-      if (!recSession) throw new Error('Recognition session not initialized.');
-      const recInputName = recSession.inputNames[0];
-      const recOutputName = recSession.outputNames[0];
+        const minHumanScore = Math.max(0.45, Math.min(scoreThresh, 0.5));
+        dets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore));
 
-      const faces = [];
-      for (const det of dets) {
-        const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
-        const blurScore = computeLaplacianVariance(aligned, 112, 112);
-        const recTensor = buildRecTensor(aligned);
-        const recOut = await recSession.run({ [recInputName]: recTensor });
-        const embRaw = recOut[recOutputName].data as Float32Array;
-        const embedding = l2NormalizeFloat32(embRaw);
+        if (!recSession) throw new Error('Recognition session not initialized.');
+        const recInputName = recSession.inputNames[0];
+        const recOutputName = recSession.outputNames[0];
 
-        const faceW = Math.max(0, det.bbox[2] - det.bbox[0]);
-        const faceH = Math.max(0, det.bbox[3] - det.bbox[1]);
-        faces.push({
-          bbox: det.bbox.map((v) => Number(v.toFixed(1))),
-          landmarks_5: det.landmarks5.map(([x, y]) => [Number(x.toFixed(1)), Number(y.toFixed(1))]),
-          det_score: Number(det.score.toFixed(4)),
-          blur_score: Number(blurScore.toFixed(1)),
-          face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),
-          embedding,
-        });
-      }
+        const faces = [];
+        for (const det of dets) {
+          const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
+          const blurScore = computeLaplacianVariance(aligned, 112, 112);
+          const recTensor = buildRecTensor(aligned);
+          const recOut = await recSession.run({ [recInputName]: recTensor });
+          const embRaw = recOut[recOutputName].data as Float32Array;
+          const embedding = l2NormalizeFloat32(embRaw);
 
-      if (!isValidFaceCacheEntry(faces)) {
-        throw new Error('Face recognition produced invalid embedding values.');
+          const faceW = Math.max(0, det.bbox[2] - det.bbox[0]);
+          const faceH = Math.max(0, det.bbox[3] - det.bbox[1]);
+          faces.push({
+            bbox: det.bbox.map((v) => Number(v.toFixed(1))),
+            landmarks_5: det.landmarks5.map(([x, y]) => [Number(x.toFixed(1)), Number(y.toFixed(1))]),
+            det_score: Number(det.score.toFixed(4)),
+            blur_score: Number(blurScore.toFixed(1)),
+            face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),
+            embedding,
+          });
+        }
+
+        if (!isValidFaceCacheEntry(faces)) {
+          throw new Error('Face recognition produced invalid embedding values.');
+        }
+        return faces;
+      };
+
+      let faces;
+      try {
+        faces = await runFullPhotoAnalysis();
+      } catch (err) {
+        if (
+          activeProvider === 'WebGPU' &&
+          (await switchToCpuFallback(
+            `WebGPU error (${err instanceof Error ? err.message : String(err)}) — redone on CPU.`
+          ))
+        ) {
+          info = {
+            ...info,
+            provider: 'WASM',
+            fallbackReason: lastFallbackReason,
+            gpuStatus: activeGpuStatus,
+            gpuReason: activeGpuReason,
+          };
+          gpuRecovered = true;
+          faces = await runFullPhotoAnalysis();
+        } else {
+          throw err;
+        }
       }
 
       self.postMessage({
@@ -726,6 +851,11 @@ self.onmessage = async (event: MessageEvent) => {
         provider: info.provider,
         recModel: info.recModelUsed,
         fallbackReason: info.fallbackReason,
+        gpuStatus: info.gpuStatus,
+        gpuReason: info.gpuReason,
+        gpuRecovered,
+        numThreads: info.numThreads,
+        crossOriginIsolated: info.crossOriginIsolated,
         faces,
         elapsedMs: Math.round(performance.now() - t0),
       });

@@ -64,6 +64,8 @@ export function computeRecommendedWorkers(options: {
   return 2;
 }
 
+export type GpuStatus = 'active' | 'off' | 'unavailable' | 'fallback';
+
 export interface BrowserSortProgress {
   status: 'loading-model' | 'running' | 'paused' | 'completed' | 'cancelled' | 'error';
   provider: 'WebGPU' | 'WASM' | 'initializing';
@@ -76,6 +78,12 @@ export interface BrowserSortProgress {
   cacheHits: number;
   currentName: string;
   message: string;
+  numThreads: number;
+  workerCount: number;
+  crossOriginIsolated: boolean;
+  gpuStatus: GpuStatus;
+  gpuReason: string | null;
+  gpuRecoveredCount: number;
 }
 
 export interface BrowserSortInputItem {
@@ -87,11 +95,26 @@ export interface BrowserSortInputItem {
   blob: Blob;
 }
 
+type WorkerMeta = {
+  provider: 'WebGPU' | 'WASM';
+  recModel: RecModelKind;
+  fallbackReason: string | null;
+  gpuStatus: GpuStatus;
+  gpuReason: string | null;
+  numThreads: number;
+  crossOriginIsolated: boolean;
+};
+
 type WorkerPending = {
   resolve: (value: {
     provider: 'WebGPU' | 'WASM';
     faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
     elapsedMs: number;
+    gpuStatus: GpuStatus;
+    gpuReason: string | null;
+    gpuRecovered: boolean;
+    numThreads: number;
+    crossOriginIsolated: boolean;
   }) => void;
   reject: (err: Error) => void;
 };
@@ -100,6 +123,12 @@ type WorkerSlot = {
   worker: Worker;
   provider: 'WebGPU' | 'WASM' | null;
   recModel: RecModelKind | null;
+  speedProfile: SpeedProfile | null;
+  preferWebGpu: boolean | null;
+  gpuStatus: GpuStatus;
+  gpuReason: string | null;
+  numThreads: number;
+  crossOriginIsolated: boolean;
   pending: Map<string, WorkerPending>;
 };
 
@@ -107,6 +136,11 @@ let sharedSlots: WorkerSlot[] = [];
 let sharedProvider: 'WebGPU' | 'WASM' | null = null;
 let sharedRecModel: RecModelKind | null = null;
 let sharedFallbackReason: string | null = null;
+let sharedGpuStatus: GpuStatus = 'off';
+let sharedGpuReason: string | null = 'Off (using CPU mode).';
+let sharedNumThreads = 1;
+let sharedCrossOriginIsolated =
+  typeof self !== 'undefined' && Boolean((self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated);
 let reqSeq = 0;
 
 function createWorkerSlot(): WorkerSlot {
@@ -117,6 +151,12 @@ function createWorkerSlot(): WorkerSlot {
     worker,
     provider: null,
     recModel: null,
+    speedProfile: null,
+    preferWebGpu: null,
+    gpuStatus: 'off',
+    gpuReason: 'Off (using CPU mode).',
+    numThreads: 1,
+    crossOriginIsolated: sharedCrossOriginIsolated,
     pending: new Map(),
   };
   worker.onmessage = (ev: MessageEvent) => {
@@ -126,6 +166,11 @@ function createWorkerSlot(): WorkerSlot {
       provider?: 'WebGPU' | 'WASM';
       recModel?: RecModelKind;
       fallbackReason?: string | null;
+      gpuStatus?: GpuStatus;
+      gpuReason?: string | null;
+      gpuRecovered?: boolean;
+      numThreads?: number;
+      crossOriginIsolated?: boolean;
       faces?: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       elapsedMs?: number;
       message?: string;
@@ -133,8 +178,16 @@ function createWorkerSlot(): WorkerSlot {
     if (msg.type === 'ready' && msg.provider) {
       slot.provider = msg.provider;
       slot.recModel = msg.recModel ?? slot.recModel;
+      slot.gpuStatus = msg.gpuStatus ?? (msg.provider === 'WebGPU' ? 'active' : 'off');
+      slot.gpuReason = msg.gpuReason ?? null;
+      slot.numThreads = msg.numThreads ?? slot.numThreads;
+      slot.crossOriginIsolated = Boolean(msg.crossOriginIsolated ?? slot.crossOriginIsolated);
       sharedProvider = msg.provider;
       sharedRecModel = slot.recModel;
+      sharedGpuStatus = slot.gpuStatus;
+      sharedGpuReason = slot.gpuReason;
+      sharedNumThreads = slot.numThreads;
+      sharedCrossOriginIsolated = slot.crossOriginIsolated;
       if (msg.fallbackReason) sharedFallbackReason = msg.fallbackReason;
       return;
     }
@@ -143,11 +196,24 @@ function createWorkerSlot(): WorkerSlot {
       if (p) {
         slot.pending.delete(msg.id);
         slot.provider = msg.provider ?? slot.provider ?? 'WASM';
+        slot.gpuStatus = msg.gpuStatus ?? slot.gpuStatus;
+        slot.gpuReason = msg.gpuReason ?? slot.gpuReason;
+        slot.numThreads = msg.numThreads ?? slot.numThreads;
+        slot.crossOriginIsolated = Boolean(msg.crossOriginIsolated ?? slot.crossOriginIsolated);
         sharedProvider = slot.provider;
+        sharedGpuStatus = slot.gpuStatus;
+        sharedGpuReason = slot.gpuReason;
+        sharedNumThreads = slot.numThreads;
+        sharedCrossOriginIsolated = slot.crossOriginIsolated;
         p.resolve({
           provider: slot.provider,
           faces: msg.faces ?? [],
           elapsedMs: msg.elapsedMs ?? 0,
+          gpuStatus: slot.gpuStatus,
+          gpuReason: slot.gpuReason,
+          gpuRecovered: Boolean(msg.gpuRecovered),
+          numThreads: slot.numThreads,
+          crossOriginIsolated: slot.crossOriginIsolated,
         });
       }
       return;
@@ -189,6 +255,9 @@ function terminatePoolSlots(): void {
   sharedProvider = null;
   sharedRecModel = null;
   sharedFallbackReason = null;
+  sharedGpuStatus = 'off';
+  sharedGpuReason = 'Off (using CPU mode).';
+  sharedNumThreads = 1;
 }
 
 async function initSlot(
@@ -196,9 +265,22 @@ async function initSlot(
   preferWebGpu: boolean,
   recModel: RecModelKind,
   speedProfile: SpeedProfile = 'responsive'
-): Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> {
-  if (slot.provider && slot.recModel === recModel) {
-    return { provider: slot.provider, recModelUsed: slot.recModel, fallbackReason: null };
+): Promise<WorkerMeta> {
+  if (
+    slot.provider &&
+    slot.recModel === recModel &&
+    slot.speedProfile === speedProfile &&
+    slot.preferWebGpu === preferWebGpu
+  ) {
+    return {
+      provider: slot.provider,
+      recModel: slot.recModel,
+      fallbackReason: null,
+      gpuStatus: slot.gpuStatus,
+      gpuReason: slot.gpuReason,
+      numThreads: slot.numThreads,
+      crossOriginIsolated: slot.crossOriginIsolated,
+    };
   }
   return new Promise((resolve, reject) => {
     const onMsg = (ev: MessageEvent) => {
@@ -207,19 +289,37 @@ async function initSlot(
         provider?: 'WebGPU' | 'WASM';
         recModel?: RecModelKind;
         fallbackReason?: string | null;
+        gpuStatus?: GpuStatus;
+        gpuReason?: string | null;
+        numThreads?: number;
+        crossOriginIsolated?: boolean;
         message?: string;
       };
       if (msg.type === 'ready' && msg.provider) {
         slot.worker.removeEventListener('message', onMsg);
         slot.provider = msg.provider;
         slot.recModel = msg.recModel ?? recModel;
+        slot.speedProfile = speedProfile;
+        slot.preferWebGpu = preferWebGpu;
+        slot.gpuStatus = msg.gpuStatus ?? (msg.provider === 'WebGPU' ? 'active' : 'off');
+        slot.gpuReason = msg.gpuReason ?? null;
+        slot.numThreads = msg.numThreads ?? 1;
+        slot.crossOriginIsolated = Boolean(msg.crossOriginIsolated ?? sharedCrossOriginIsolated);
         sharedProvider = msg.provider;
         sharedRecModel = slot.recModel;
+        sharedGpuStatus = slot.gpuStatus;
+        sharedGpuReason = slot.gpuReason;
+        sharedNumThreads = slot.numThreads;
+        sharedCrossOriginIsolated = slot.crossOriginIsolated;
         sharedFallbackReason = msg.fallbackReason ?? null;
         resolve({
           provider: msg.provider,
-          recModelUsed: slot.recModel,
+          recModel: slot.recModel,
           fallbackReason: msg.fallbackReason ?? null,
+          gpuStatus: slot.gpuStatus,
+          gpuReason: slot.gpuReason,
+          numThreads: slot.numThreads,
+          crossOriginIsolated: slot.crossOriginIsolated,
         });
       } else if (msg.type === 'error') {
         slot.worker.removeEventListener('message', onMsg);
@@ -260,6 +360,10 @@ async function ensureWorkerPool(
   provider: 'WebGPU' | 'WASM';
   recModelUsed: RecModelKind;
   fallbackReason: string | null;
+  gpuStatus: GpuStatus;
+  gpuReason: string | null;
+  numThreads: number;
+  crossOriginIsolated: boolean;
 }> {
   if (sharedSlots.length === 0) {
     sharedSlots.push(createWorkerSlot());
@@ -268,7 +372,7 @@ async function ensureWorkerPool(
     terminatePoolSlots();
     throw err;
   });
-  const effectiveModel = primary.recModelUsed;
+  const effectiveModel = primary.recModel;
   const nav = navigator as Navigator & { deviceMemory?: number };
   const targetCount = computeRecommendedWorkers({
     hardwareConcurrency: navigator.hardwareConcurrency,
@@ -287,11 +391,15 @@ async function ensureWorkerPool(
       // ignore
     }
   }
+  // Ensure existing retained slots match the requested speedProfile & GPU preference
+  for (let i = 1; i < sharedSlots.length; i++) {
+    await initSlot(sharedSlots[i], false, effectiveModel, speedProfile).catch(() => {});
+  }
   // Grow pool safely when CPU WASM + enough memory & cores
   while (sharedSlots.length < targetCount) {
     const slot = createWorkerSlot();
     try {
-      await initSlot(slot, false, effectiveModel);
+      await initSlot(slot, false, effectiveModel, speedProfile);
       sharedSlots.push(slot);
     } catch {
       try {
@@ -307,6 +415,10 @@ async function ensureWorkerPool(
     provider: primary.provider,
     recModelUsed: effectiveModel,
     fallbackReason: primary.fallbackReason ?? sharedFallbackReason,
+    gpuStatus: primary.gpuStatus,
+    gpuReason: primary.gpuReason,
+    numThreads: primary.numThreads,
+    crossOriginIsolated: primary.crossOriginIsolated,
   };
 }
 
@@ -584,9 +696,11 @@ export async function runBrowserFaceSort(
     highAccuracy?: boolean;
     crowdMode?: boolean;
     retryCloseup: boolean;
+    keepLocalCopy?: boolean;
     videoFps?: number;
     resumeCheckpoint?: SortCheckpointState | null;
     onCheckpoint?: (state: SortCheckpointState) => Promise<void> | void;
+    onPartialResult?: (partial: StoredBrowserRun) => void;
     onFallbackNotice?: (reason: string) => void;
     onProgress: (p: BrowserSortProgress) => void;
     controllerRef?: { current: BrowserSortController | null };
@@ -595,6 +709,22 @@ export async function runBrowserFaceSort(
   let paused = false;
   let cancelled = false;
   let resumeResolver: (() => void) | null = null;
+  let activeProvider: 'WebGPU' | 'WASM' | 'initializing' = 'initializing';
+  let activeGpuStatus: GpuStatus = options.preferWebGpu ? 'unavailable' : 'off';
+  let activeGpuReason: string | null = options.preferWebGpu ? 'Checking graphics acceleration...' : 'Off (using CPU mode).';
+  let activeNumThreads = 1;
+  let activeWorkerCount = 1;
+  let activeCrossOriginIsolated = sharedCrossOriginIsolated;
+  let gpuRecoveredCount = 0;
+
+  const runtimeMeta = () => ({
+    numThreads: activeNumThreads,
+    workerCount: activeWorkerCount,
+    crossOriginIsolated: activeCrossOriginIsolated,
+    gpuStatus: activeGpuStatus,
+    gpuReason: activeGpuReason,
+    gpuRecoveredCount,
+  });
 
   const controller: BrowserSortController = {
     pause: () => {
@@ -618,7 +748,7 @@ export async function runBrowserFaceSort(
     while (paused && !cancelled) {
       options.onProgress({
         status: 'paused',
-        provider: sharedProvider ?? 'WASM',
+        provider: activeProvider === 'initializing' ? (sharedProvider ?? 'WASM') : activeProvider,
         done: doneCount,
         total: items.length,
         percent: items.length ? (doneCount / items.length) * 100 : 0,
@@ -628,6 +758,7 @@ export async function runBrowserFaceSort(
         cacheHits,
         currentName: '',
         message: 'Paused. Tap Resume to continue sorting.',
+        ...runtimeMeta(),
       });
       await new Promise<void>((r) => {
         resumeResolver = r;
@@ -654,6 +785,9 @@ export async function runBrowserFaceSort(
   let lastCheckpointMs = performance.now();
   let lastCheckpointCount = doneCount;
   let lastProgressUiMs = 0;
+  let lastPartialMs = performance.now();
+  let lastPartialCount = doneCount;
+  let partialBusy = false;
   const currentIps = () => {
     const s = (baseElapsedMs + (performance.now() - startMs)) / 1000;
     return s > 0.05 ? doneCount / s : 0;
@@ -671,15 +805,20 @@ export async function runBrowserFaceSort(
     cacheHits,
     currentName: '',
     message: 'Preparing on-device face sorting...',
+    ...runtimeMeta(),
   });
 
   const speedProfile: SpeedProfile = options.speedProfile ?? (options.fastMode ? 'fast' : 'responsive');
   const preferWebGpu = Boolean(options.preferWebGpu);
-  const { slots, provider, recModelUsed: recModel, fallbackReason } = await ensureWorkerPool(
-    requestedModel,
-    preferWebGpu,
-    speedProfile
-  );
+  const poolInfo = await ensureWorkerPool(requestedModel, preferWebGpu, speedProfile);
+  const { slots, recModelUsed: recModel, fallbackReason } = poolInfo;
+  activeProvider = poolInfo.provider;
+  activeGpuStatus = poolInfo.gpuStatus;
+  activeGpuReason = poolInfo.gpuReason;
+  activeNumThreads = poolInfo.numThreads;
+  activeWorkerCount = slots.length;
+  activeCrossOriginIsolated = poolInfo.crossOriginIsolated;
+
   if (fallbackReason) {
     options.onFallbackNotice?.(fallbackReason);
   }
@@ -696,10 +835,76 @@ export async function runBrowserFaceSort(
   const unreadableFiles: Array<{ path: string; reason: string }> = cp ? [...cp.unreadableFiles] : [];
   const storedItems: StoredRunItem[] = cp ? [...cp.storedItems] : [];
   const thumbnails: string[] = cp ? [...cp.thumbnails] : [];
+  const keepLocalCopy = Boolean(options.keepLocalCopy);
   let faceSeq = cp?.faceSeq ?? 0;
 
   const pendingItems = items.filter((it) => !completedSet.has(it.id));
   let cursor = 0;
+
+  const maybeEmitPartialResult = async () => {
+    if (!options.onPartialResult || partialBusy || cancelled || allFaces.length === 0) return;
+    if (doneCount >= items.length) return;
+    const now = performance.now();
+    if (doneCount - lastPartialCount < 10 && now - lastPartialMs < 1500) return;
+    lastPartialMs = now;
+    lastPartialCount = doneCount;
+    partialBusy = true;
+    try {
+      const elapsedSec = Math.max(0.05, (baseElapsedMs + (now - startMs)) / 1000);
+      const partialRes = buildResultFromObservations(
+        runId,
+        options.sourceLabel,
+        allFaces,
+        noFacePaths,
+        unreadableFiles,
+        doneCount,
+        options.matchThreshold,
+        `${activeProvider === 'WebGPU' ? 'Fast graphics mode' : 'On-device'} (live)`,
+        cacheHits,
+        elapsedSec
+      );
+      const partialThumbs: Record<string, string> = {};
+      const faceById = new Map<string, EngineFaceObservation>();
+      for (const f of allFaces) faceById.set(f.face_id, f);
+      const itemById = new Map<string, StoredRunItem>();
+      for (const it of storedItems) itemById.set(it.id, it);
+      for (const cluster of partialRes.clusters.slice(0, 24)) {
+        const bestFace = cluster.face_ids
+          .map((fid) => faceById.get(fid))
+          .filter((f): f is EngineFaceObservation => Boolean(f))
+          .sort((a, b) => (b.det_score * Math.min(200, b.face_size_px)) - (a.det_score * Math.min(200, a.face_size_px)))[0];
+        if (!bestFace) continue;
+        const rec = itemById.get(bestFace.photo_path);
+        if (!rec || rec.isPreviewable === false || !rec.blob || rec.blob.size === 0) continue;
+        const crop = await makeFaceCropDataUrl(rec.blob, bestFace.bbox_norm, 128, 0.72);
+        if (crop) partialThumbs[cluster.cluster_id] = crop;
+      }
+      if (!cancelled) {
+        options.onPartialResult({
+          id: runId,
+          name: options.runName || options.sourceLabel,
+          runType: options.runType ?? 'photos',
+          sourceLabel: options.sourceLabel,
+          createdAt: Date.now(),
+          matchThreshold: options.matchThreshold,
+          provider: `${activeProvider === 'WebGPU' ? 'Fast graphics mode' : 'On-device'} (live)`,
+          elapsedSeconds: Number(elapsedSec.toFixed(2)),
+          imagesPerSec: Number((doneCount / elapsedSec).toFixed(2)),
+          cacheHits,
+          videoFps: options.videoFps,
+          result: partialRes,
+          undoStack: [],
+          items: [...storedItems],
+          thumbnails: Object.values(partialThumbs).slice(0, 4),
+          personThumbs: partialThumbs,
+        });
+      }
+    } catch {
+      // Partial UI updates must never interrupt sorting.
+    } finally {
+      partialBusy = false;
+    }
+  };
 
   const flushCheckpoint = async (force = false) => {
     if (!options.onCheckpoint) return;
@@ -761,6 +966,11 @@ export async function runBrowserFaceSort(
           provider: 'WebGPU' | 'WASM';
           faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
           elapsedMs: number;
+          gpuStatus: GpuStatus;
+          gpuReason: string | null;
+          gpuRecovered: boolean;
+          numThreads: number;
+          crossOriginIsolated: boolean;
         }>((resolve, reject) => {
           slot.pending.set(reqId, { resolve, reject });
           slot.worker.postMessage(
@@ -781,6 +991,14 @@ export async function runBrowserFaceSort(
             [decoded.rgba]
           );
         });
+        activeProvider = workerRes.provider;
+        activeGpuStatus = workerRes.gpuStatus;
+        activeGpuReason = workerRes.gpuReason;
+        activeNumThreads = workerRes.numThreads;
+        activeCrossOriginIsolated = workerRes.crossOriginIsolated;
+        if (workerRes.gpuRecovered) {
+          gpuRecoveredCount += 1;
+        }
         if (!isValidFaceCacheEntry(workerRes.faces)) {
           throw new Error('Scan returned invalid face data; result was not cached.');
         }
@@ -788,26 +1006,45 @@ export async function runBrowserFaceSort(
         await setCachedFaces({ key: cacheKey, faces: rawFaces, cachedAt: Date.now() });
       }
 
-      // Never store copies of original photos — persist only a compact preview thumbnail (360px JPEG).
-      const thumbRes = await makePreviewThumbnailBlob(previewBlob, item.name, 360, 0.76);
-      storedItems.push({
-        id: item.id,
-        name: item.name,
-        relPath: item.relPath,
-        sourceKind: item.sourceKind,
-        timestampSeconds: item.timestampSeconds,
-        sizeBytes: item.blob.size,
-        sha256: hash,
-        mimeType: thumbRes.isPreviewable ? thumbRes.blob.type || 'image/jpeg' : item.blob.type || 'application/octet-stream',
-        blob: thumbRes.blob,
-        isThumbnailOnly: true,
-        isPreviewable: thumbRes.isPreviewable,
-        previewError: thumbRes.previewError,
-      });
+      if (keepLocalCopy) {
+        // Optional private local copy: keep the original file blob (or HEIC-converted preview for display).
+        const isHeic = isHeicFileOrName({ name: item.name, mimeType: item.blob.type });
+        storedItems.push({
+          id: item.id,
+          name: item.name,
+          relPath: item.relPath,
+          sourceKind: item.sourceKind,
+          timestampSeconds: item.timestampSeconds,
+          sizeBytes: item.blob.size,
+          sha256: hash,
+          mimeType: isHeic ? previewBlob.type || 'image/jpeg' : item.blob.type || 'image/jpeg',
+          blob: isHeic ? previewBlob : item.blob,
+          isThumbnailOnly: false,
+          isPreviewable: true,
+        });
+      } else {
+        // Default: never store copies of original photos — persist only a compact preview thumbnail (360px JPEG).
+        const thumbRes = await makePreviewThumbnailBlob(previewBlob, item.name, 360, 0.76);
+        storedItems.push({
+          id: item.id,
+          name: item.name,
+          relPath: item.relPath,
+          sourceKind: item.sourceKind,
+          timestampSeconds: item.timestampSeconds,
+          sizeBytes: item.blob.size,
+          sha256: hash,
+          mimeType: thumbRes.isPreviewable ? thumbRes.blob.type || 'image/jpeg' : item.blob.type || 'application/octet-stream',
+          blob: thumbRes.blob,
+          isThumbnailOnly: true,
+          isPreviewable: thumbRes.isPreviewable,
+          previewError: thumbRes.previewError,
+        });
+      }
 
-      if (thumbnails.length < 4 && thumbRes.isPreviewable) {
+      const lastStored = storedItems[storedItems.length - 1];
+      if (thumbnails.length < 4 && lastStored && lastStored.isPreviewable !== false) {
         try {
-          const thumb = await makeThumbnailDataUrl(thumbRes.blob, 148);
+          const thumb = await makeThumbnailDataUrl(lastStored.blob, 148);
           if (thumb) thumbnails.push(thumb);
         } catch {
           // ignore thumbnail errors
@@ -847,7 +1084,7 @@ export async function runBrowserFaceSort(
       const eta = ips > 0 ? Math.max(0, (items.length - doneCount) / ips) : null;
       options.onProgress({
         status: 'running',
-        provider,
+        provider: activeProvider,
         done: doneCount,
         total: items.length,
         percent: items.length ? (doneCount / items.length) * 100 : 0,
@@ -856,10 +1093,12 @@ export async function runBrowserFaceSort(
         etaSeconds: eta,
         cacheHits,
         currentName: item.name,
-        message: `Scanning ${item.name} (${friendlyProvider(provider)}${slots.length > 1 ? ` · ${slots.length} workers` : ''})...`,
+        message: `Scanning ${item.name} (${friendlyProvider(activeProvider)} · ${activeWorkerCount}w / ${activeNumThreads}t)...`,
+        ...runtimeMeta(),
       });
     }
 
+    void maybeEmitPartialResult();
     await flushCheckpoint(false);
   };
 
@@ -880,7 +1119,7 @@ export async function runBrowserFaceSort(
     await flushCheckpoint(true);
     options.onProgress({
       status: 'cancelled',
-      provider,
+      provider: activeProvider,
       done: doneCount,
       total: items.length,
       percent: items.length ? (doneCount / items.length) * 100 : 0,
@@ -890,13 +1129,14 @@ export async function runBrowserFaceSort(
       cacheHits,
       currentName: '',
       message: `Stopped after ${doneCount} of ${items.length} items.`,
+      ...runtimeMeta(),
     });
     throw new Error('Sorting cancelled.');
   }
 
-  const baseProviderLabel = provider === 'WebGPU' ? 'Fast graphics mode' : 'On-device';
-  const providerLabel = `${baseProviderLabel}${recModel === 'r50' ? ' · ResNet-50' : ''}${
-    slots.length > 1 ? ` · ${slots.length} workers` : ''
+  const baseProviderLabel = activeProvider === 'WebGPU' ? 'Fast graphics mode' : 'On-device';
+  const providerLabel = `${baseProviderLabel}${recModel === 'r50' ? ' · ResNet-50' : ''} · ${activeWorkerCount}w/${activeNumThreads}t${
+    gpuRecoveredCount > 0 ? ` · ${gpuRecoveredCount} redone on CPU` : ''
   }`;
   const result = buildResultFromObservations(
     runId,
@@ -962,7 +1202,7 @@ export async function runBrowserFaceSort(
 
   options.onProgress({
     status: 'completed',
-    provider,
+    provider: activeProvider,
     done: doneCount,
     total: items.length,
     percent: 100,
@@ -971,7 +1211,10 @@ export async function runBrowserFaceSort(
     etaSeconds: 0,
     cacheHits,
     currentName: '',
-    message: `Done! Found ${result.clusters.length} people across ${items.length} items.`,
+    message: `Done! Found ${result.clusters.length} people across ${items.length} items${
+      gpuRecoveredCount > 0 ? ` (${gpuRecoveredCount} redone on CPU after GPU issue)` : ''
+    }.`,
+    ...runtimeMeta(),
   });
 
   return runRecord;

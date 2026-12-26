@@ -1,22 +1,38 @@
-# Cross-origin isolation headers for free hosts that support them (Cloudflare Pages, Netlify).
-# Enables SharedArrayBuffer and multi-threaded ONNX Runtime WASM sorting.
+# Cross-origin isolation headers for Netlify and Cloudflare Pages.
+# Uses `require-corp` + `Cross-Origin-Resource-Policy: same-origin` so SharedArrayBuffer
+# and multi-threaded ONNX Runtime WASM work in Safari (iOS 15.2+ & macOS), Chrome, Edge, and Firefox.
 # Note: GitHub Pages cannot send custom HTTP headers.
 /*
   Cross-Origin-Opener-Policy: same-origin
-  Cross-Origin-Embedder-Policy: credentialless
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Resource-Policy: same-origin
 
 /ort/*.wasm
   Content-Type: application/wasm
   Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
 
 /ort/*.mjs
   Content-Type: text/javascript; charset=utf-8
   Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
 
 /models/*.onnx
   Content-Type: application/octet-stream
   Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
 
 /ffmpeg/*.wasm
   Content-Type: application/wasm
   Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
+
+/ffmpeg/*.js
+  Content-Type: text/javascript; charset=utf-8
+  Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
+
+/audio/*.mp3
+  Content-Type: audio/mpeg
+  Cache-Control: public, max-age=31536000, immutable
+  Cross-Origin-Resource-Policy: same-origin
