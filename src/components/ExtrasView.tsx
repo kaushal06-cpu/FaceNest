@@ -46,6 +46,7 @@ import {
   type BrowserDuplicateGroup,
 } from '../utils/browserMedia';
 import { renderBrowserSlideshowMp4Ffmpeg } from '../utils/ffmpegWasmExtractor';
+import { renderBrowserSlideshowMp4WebCodecs } from '../utils/webCodecsSlideshowEncoder';
 import {
   computeBestShots,
   computeTogetherAlbums,
@@ -56,6 +57,7 @@ import {
   type BrowserBestShot,
   type BrowserPersonTimeline,
   type BrowserTogetherAlbum,
+  type SelfieSearchMatch,
 } from '../utils/scrfdMath';
 
 interface ExtrasViewProps {
@@ -68,6 +70,7 @@ interface ExtrasViewProps {
   onBrowserRunSelected?: (run: StoredBrowserRun) => void;
   onBrowserRunUpdated: (run: StoredBrowserRun) => void;
   onResultUpdated: (result: EngineImportResult, runId: string, undoDepth: number) => void;
+  onOpenVideoTab?: () => void;
 }
 
 export function ExtrasView({
@@ -80,21 +83,23 @@ export function ExtrasView({
   onBrowserRunSelected,
   onBrowserRunUpdated,
   onResultUpdated,
+  onOpenVideoTab,
 }: ExtrasViewProps) {
   const [selfieFile, setSelfieFile] = useState<File | null>(null);
   const [selfieThreshold, setSelfieThreshold] = useState(0.45);
   const [searchingSelfie, setSearchingSelfie] = useState(false);
-  const [selfieMatches, setSelfieMatches] = useState<
-    Array<{ photo_path: string; similarity: number; person_name?: string; source?: 'face' | 'centroid' }>
-  >([]);
+  const [selfieMatches, setSelfieMatches] = useState<SelfieSearchMatch[]>([]);
   const [selfieMatchedPeople, setSelfieMatchedPeople] = useState<
     Array<{ cluster_id: string; name: string; similarity: number }>
   >([]);
+  const [selfieNaturalDims, setSelfieNaturalDims] = useState<Record<string, { w: number; h: number }>>({});
   const draftLoadedRef = useRef(false);
 
   const [bestShots, setBestShots] = useState<BrowserBestShot[]>([]);
   const [browserDupGroups, setBrowserDupGroups] = useState<BrowserDuplicateGroup[]>([]);
   const [dupCountScanned, setDupCountScanned] = useState(0);
+  const [dupRunId, setDupRunId] = useState('');
+  const [dupScanNote, setDupScanNote] = useState<string | null>(null);
   const [blurThreshold, setBlurThreshold] = useState(75);
   const [blurry, setBlurry] = useState<Array<{ photo_path: string; blur_score: number }>>([]);
   const [hiddenBlurrySnapshot, setHiddenBlurrySnapshot] = useState<EngineImportResult | null>(null);
@@ -105,6 +110,7 @@ export function ExtrasView({
 
   const [togetherAlbums, setTogetherAlbums] = useState<BrowserTogetherAlbum[]>([]);
   const [timelineFps, setTimelineFps] = useState(activeBrowserRun?.videoFps ?? 1);
+  const [timelineRunId, setTimelineRunId] = useState('');
   const [timelines, setTimelines] = useState<BrowserPersonTimeline[]>([]);
 
   const [mergeTarget, setMergeTarget] = useState('');
@@ -135,7 +141,9 @@ export function ExtrasView({
   const isVideoRun = activeBrowserRun?.runType === 'video' || Boolean(
     activeResult?.all_faces?.some((f) => /frame_\d+/i.test(f.photo_path))
   );
-  const savedRunItemCount = activeBrowserRun?.items.length ?? 0;
+  const savedVideoRuns = useMemo(() => savedRuns.filter((r) => r.runType === 'video'), [savedRuns]);
+  const selectedDupRunId = dupRunId || activeBrowserRun?.id || savedRuns[0]?.id || '';
+  const selectedTimelineRunId = timelineRunId || (isVideoRun && activeBrowserRun ? activeBrowserRun.id : savedVideoRuns[0]?.id || '');
 
   // Restore saved Extras draft on mount so thresholds, PDF title/selection, and selfie persist across refresh
   useEffect(() => {
@@ -226,6 +234,7 @@ export function ExtrasView({
       lastRunIdRef.current = currentId;
       setSelfieMatches([]);
       setSelfieMatchedPeople([]);
+      setSelfieNaturalDims({});
       setBestShots([]);
       setBlurry([]);
       setHiddenBlurrySnapshot(null);
@@ -350,7 +359,14 @@ export function ExtrasView({
         );
       } else if (backendOnline && activeRunId) {
         const res = await backendApi.selfieSearch(activeRunId, selfieFile, selfieThreshold);
-        setSelfieMatches(res.matches);
+        setSelfieMatches(
+          res.matches.map((m) => ({
+            photo_path: m.photo_path,
+            similarity: m.similarity,
+            det_score: m.det_score,
+            source: 'face',
+          }))
+        );
         setSelfieMatchedPeople([]);
         setNotice(res.message ?? `Found ${res.matches.length} matching photo(s).`);
       }
@@ -380,13 +396,36 @@ export function ExtrasView({
     }
   };
 
-  const runSavedRunDuplicates = async () => {
-    if (!activeBrowserRun || activeBrowserRun.items.length === 0) return;
+  const runSavedRunDuplicates = async (targetId?: string) => {
     setError(null);
     setNotice(null);
+    setDupScanNote(null);
+    const desiredId = targetId || selectedDupRunId;
+    let targetRun: StoredBrowserRun | null =
+      activeBrowserRun && (!desiredId || activeBrowserRun.id === desiredId) ? activeBrowserRun : null;
+
+    if (!targetRun && desiredId) {
+      setLoadingRun(true);
+      try {
+        targetRun = await getBrowserRun(desiredId);
+        if (targetRun) onBrowserRunSelected?.(targetRun);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load that saved run.');
+        return;
+      } finally {
+        setLoadingRun(false);
+      }
+    }
+
+    if (!targetRun || targetRun.items.length === 0) {
+      setError('No saved run with stored images is selected. Choose a saved run or pick a folder/photos.');
+      return;
+    }
+
+    const thumbnailOnlyCount = targetRun.items.filter((it) => it.isThumbnailOnly).length;
     try {
       const buckets = new Map<string, Array<{ name: string; size: number }>>();
-      for (const it of activeBrowserRun.items) {
+      for (const it of targetRun.items) {
         const hash = it.sha256 || (await sha256Blob(it.blob));
         const list = buckets.get(hash) ?? [];
         list.push({ name: it.name, size: it.blob?.size ?? it.sizeBytes });
@@ -403,14 +442,51 @@ export function ExtrasView({
           });
         }
       }
-      setDupCountScanned(activeBrowserRun.items.length);
+      setDupCountScanned(targetRun.items.length);
       setBrowserDupGroups(groups);
+      if (thumbnailOnlyCount > 0) {
+        setDupScanNote(
+          `Scanned stored thumbnail hashes (${thumbnailOnlyCount} of ${targetRun.items.length} items are thumbnail-only). Use Choose folder or Choose photos to check exact original-file bytes.`
+        );
+      }
       setNotice(
-        `Scanned ${activeBrowserRun.items.length} item(s) in "${activeBrowserRun.name}": found ${groups.length} exact duplicate group(s).`
+        `Scanned ${targetRun.items.length} item(s) in "${targetRun.name}": found ${groups.length} duplicate group(s)${thumbnailOnlyCount > 0 ? ' (based on saved thumbnails)' : ''}.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Duplicate scan failed on saved run.');
     }
+  };
+
+  const handleComputeVideoTimeline = async () => {
+    setError(null);
+    setNotice(null);
+    let targetRun: StoredBrowserRun | null = activeBrowserRun && isVideoRun ? activeBrowserRun : null;
+    if ((!targetRun || (timelineRunId && targetRun.id !== timelineRunId)) && selectedTimelineRunId) {
+      setLoadingRun(true);
+      try {
+        const loaded = await getBrowserRun(selectedTimelineRunId);
+        if (!loaded) {
+          setError('Could not load that saved video run from device storage.');
+          return;
+        }
+        targetRun = loaded;
+        onBrowserRunSelected?.(loaded);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load saved video run.');
+        return;
+      } finally {
+        setLoadingRun(false);
+      }
+    }
+    const targetResult = targetRun?.result ?? (isVideoRun ? activeResult : null);
+    if (!targetResult) {
+      setError('Pick a saved video run first, or extract and sort a video in the Video tab.');
+      return;
+    }
+    const fpsToUse = targetRun?.videoFps && !timelineRunId ? targetRun.videoFps : timelineFps;
+    const res = computeVideoTimelines(targetResult, fpsToUse);
+    setTimelines(res);
+    setNotice(`Computed timestamp ranges for ${res.length} person(s)${targetRun ? ` from "${targetRun.name}"` : ''}.`);
   };
 
   const handleDownloadDuplicateReport = () => {
@@ -566,29 +642,42 @@ export function ExtrasView({
       }
       setExportingReel(true);
       try {
+        const renderStart = performance.now();
         let out: { blob: Blob; durationSeconds: number; mimeType: string; cancelled?: boolean };
-        let usedFallback = false;
+        let encoderLabel = 'Hardware MP4 (WebCodecs)';
+        let renderSec = 0;
         try {
-          out = await renderBrowserSlideshowMp4Ffmpeg(blobs.slice(0, 60), {
+          const hwOut = await renderBrowserSlideshowMp4WebCodecs(blobs.slice(0, 60), {
             secondsPerImage: 1.6,
             fadeSeconds: 0.35,
             resolution: '720p',
           });
+          out = hwOut;
+          renderSec = hwOut.renderSeconds;
         } catch {
-          usedFallback = true;
-          out = await renderBrowserSlideshowWebM(blobs.slice(0, 60), {
-            secondsPerImage: 1.6,
-            fadeSeconds: 0.35,
-            resolution: '720p',
-          });
+          try {
+            encoderLabel = 'FFmpeg MP4';
+            out = await renderBrowserSlideshowMp4Ffmpeg(blobs.slice(0, 60), {
+              secondsPerImage: 1.6,
+              fadeSeconds: 0.35,
+              resolution: '720p',
+            });
+            renderSec = Number(((performance.now() - renderStart) / 1000).toFixed(1));
+          } catch {
+            encoderLabel = 'Browser WebM';
+            out = await renderBrowserSlideshowWebM(blobs.slice(0, 60), {
+              secondsPerImage: 1.6,
+              fadeSeconds: 0.35,
+              resolution: '720p',
+            });
+            renderSec = Number(((performance.now() - renderStart) / 1000).toFixed(1));
+          }
         }
         const ext = out.mimeType.includes('mp4') ? 'mp4' : 'webm';
         const fname = `${sanitizeFilename(cluster.name)}_highlight.${ext}`;
         triggerBlobDownload(out.blob, fname);
         setNotice(
-          usedFallback
-            ? `Exported highlight reel: ${fname} (${out.durationSeconds}s, browser fallback).`
-            : `Exported seekable highlight MP4: ${fname} (${out.durationSeconds}s).`
+          `Exported highlight reel: ${fname} (${out.durationSeconds}s video · rendered in ${renderSec}s via ${encoderLabel}).`
         );
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Highlight reel export failed.');
@@ -834,21 +923,73 @@ export function ExtrasView({
             </div>
           )}
           {selfieMatches.length > 0 && (
-            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 pt-2">
               {selfieMatches.slice(0, 12).map((m) => {
                 const thumb = resolveThumbUrl(m.photo_path);
+                const nat = selfieNaturalDims[m.photo_path];
+                let boxStyle: { left: string; top: string; width: string; height: string } | null = null;
+                if (m.bbox_norm && m.bbox_norm.length === 4) {
+                  const [x1, y1, x2, y2] = m.bbox_norm;
+                  boxStyle = {
+                    left: `${Math.max(0, x1 * 100)}%`,
+                    top: `${Math.max(0, y1 * 100)}%`,
+                    width: `${Math.max(2, (x2 - x1) * 100)}%`,
+                    height: `${Math.max(2, (y2 - y1) * 100)}%`,
+                  };
+                } else if (m.bbox && m.bbox.length === 4 && nat && nat.w > 0 && nat.h > 0) {
+                  const [x1, y1, x2, y2] = m.bbox;
+                  boxStyle = {
+                    left: `${Math.max(0, (x1 / nat.w) * 100)}%`,
+                    top: `${Math.max(0, (y1 / nat.h) * 100)}%`,
+                    width: `${Math.max(2, ((x2 - x1) / nat.w) * 100)}%`,
+                    height: `${Math.max(2, ((y2 - y1) / nat.h) * 100)}%`,
+                  };
+                }
+                const totalFaces = m.total_faces_in_photo ?? 1;
                 return (
-                  <div key={m.photo_path} className="border border-[var(--fn-border)] p-1 bg-[var(--fn-surface)]">
+                  <div key={`${m.photo_path}:${m.matched_face_id ?? ''}`} className="border border-[var(--fn-border)] p-1.5 bg-[var(--fn-surface)] space-y-1">
                     {thumb ? (
-                      <img decoding="async" src={thumb} alt={m.person_name || m.photo_path} className="aspect-square object-cover w-full" />
+                      <div className="relative w-full aspect-square bg-black/5 overflow-hidden flex items-center justify-center">
+                        <div className="relative max-w-full max-h-full inline-flex items-center justify-center">
+                          <img
+                            decoding="async"
+                            src={thumb}
+                            alt={m.person_name || m.photo_path}
+                            onLoad={(e) => {
+                              const img = e.currentTarget;
+                              if (img.naturalWidth > 0 && img.naturalHeight > 0 && !selfieNaturalDims[m.photo_path]) {
+                                setSelfieNaturalDims((prev) => ({
+                                  ...prev,
+                                  [m.photo_path]: { w: img.naturalWidth, h: img.naturalHeight },
+                                }));
+                              }
+                            }}
+                            className="max-w-full max-h-full object-contain block"
+                          />
+                          {boxStyle && (
+                            <span
+                              aria-label="Matched face location"
+                              style={boxStyle}
+                              className="pointer-events-none absolute border-2 border-[var(--fn-accent)] shadow-[0_0_0_1px_rgba(255,255,255,0.85)]"
+                            />
+                          )}
+                        </div>
+                      </div>
                     ) : (
                       <div className="aspect-square flex items-center justify-center p-1 text-[10px] text-[var(--fn-muted)] text-center break-all">
                         {m.person_name || m.photo_path}
                       </div>
                     )}
-                    <p className="text-[10px] tabular-nums text-center mt-1 truncate">
-                      {m.person_name ? `${m.person_name} · ` : ''}{(m.similarity * 100).toFixed(0)}%
-                    </p>
+                    <div className="text-[10px] leading-tight text-center space-y-0.5">
+                      <p className="font-medium truncate tabular-nums">
+                        {m.person_name ? `${m.person_name} · ` : ''}{(m.similarity * 100).toFixed(0)}% match
+                      </p>
+                      {totalFaces >= 2 && (
+                        <p className="text-[var(--fn-muted)] tabular-nums">
+                          Matched 1 of {totalFaces} faces
+                        </p>
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -862,11 +1003,25 @@ export function ExtrasView({
             <Copy className="w-4 h-4 text-[var(--fn-accent)]" />
             <h2 className="fn-serif text-2xl font-medium">Duplicate &amp; blur finder</h2>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {savedRuns.length > 0 && (
+              <select
+                value={selectedDupRunId}
+                onChange={(e) => setDupRunId(e.target.value)}
+                aria-label="Choose saved run to scan for duplicates"
+                className="flex-1 min-w-[160px] max-w-full bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2 text-xs"
+              >
+                {savedRuns.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name} ({r.totalItems} items)
+                  </option>
+                ))}
+              </select>
+            )}
             <button
               type="button"
-              disabled={!activeBrowserRun || savedRunItemCount === 0}
-              onClick={() => void runSavedRunDuplicates()}
+              disabled={loadingRun || (!selectedDupRunId && !activeBrowserRun)}
+              onClick={() => void runSavedRunDuplicates(selectedDupRunId)}
               className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
             >
               <Copy className="w-3.5 h-3.5" /> Scan saved run
@@ -886,10 +1041,13 @@ export function ExtrasView({
               <Images className="w-3.5 h-3.5" /> Choose photos
             </button>
           </div>
-          {(!activeBrowserRun || savedRunItemCount === 0) && (
+          {savedRuns.length === 0 && !activeBrowserRun && (
             <p className="text-[11px] text-[var(--fn-muted)]">
               Scan saved run disabled: {noRunReason}
             </p>
+          )}
+          {dupScanNote && (
+            <p className="text-[11px] text-[var(--fn-accent)] leading-relaxed">{dupScanNote}</p>
           )}
           <div className="flex flex-wrap items-center gap-2 text-xs pt-1">
             <span className="text-[var(--fn-muted)]">Blur &lt;</span>
@@ -1119,12 +1277,26 @@ export function ExtrasView({
 
         {/* Video Person Timeline */}
         <section className="fn-card p-6 space-y-4">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <Clock className="w-4 h-4 text-[var(--fn-accent)]" />
               <h2 className="fn-serif text-2xl font-medium">Video person timeline</h2>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {savedVideoRuns.length > 0 && (
+                <select
+                  value={selectedTimelineRunId}
+                  onChange={(e) => setTimelineRunId(e.target.value)}
+                  aria-label="Choose saved video run for timeline"
+                  className="max-w-[200px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-1.5 text-xs"
+                >
+                  {savedVideoRuns.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} ({r.peopleCount} people)
+                    </option>
+                  ))}
+                </select>
+              )}
               <input
                 type="number"
                 value={timelineFps}
@@ -1132,31 +1304,34 @@ export function ExtrasView({
                 max={120}
                 step={0.1}
                 onChange={(e) => setTimelineFps(Math.max(0.1, Number(e.target.value) || 1))}
-                className="w-16 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1 text-xs tabular-nums"
+                className="w-16 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1.5 text-xs tabular-nums"
                 aria-label="Video FPS"
               />
-              <button
-                type="button"
-                disabled={!hasActiveFaces || !isVideoRun}
-                onClick={() => {
-                  if (!activeResult) return;
-                  const res = computeVideoTimelines(activeResult, timelineFps);
-                  setTimelines(res);
-                  setNotice(`Computed timestamp ranges for ${res.length} person(s).`);
-                }}
-                className="px-3.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
-              >
-                Compute
-              </button>
+              {savedVideoRuns.length > 0 || (hasActiveFaces && isVideoRun) ? (
+                <button
+                  type="button"
+                  disabled={loadingRun}
+                  onClick={() => void handleComputeVideoTimeline()}
+                  className="px-3.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
+                >
+                  Compute
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onOpenVideoTab?.()}
+                  className="px-3.5 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Film className="w-3.5 h-3.5" /> Open Video tab
+                </button>
+              )}
             </div>
           </div>
           {timelines.length === 0 ? (
             <p className="text-xs text-[var(--fn-muted)]">
-              {!hasActiveFaces
-                ? `Compute disabled: ${noRunReason}`
-                : !isVideoRun
-                  ? 'Compute disabled: the active run is a photo sort. Extract & sort a video in the Video tab (or reopen a video run from History).'
-                  : 'Shows timestamp ranges when each person appears in the sorted video run.'}
+              {savedVideoRuns.length === 0 && !isVideoRun
+                ? 'No sorted video run yet. Open the Video tab to extract and sort frames from a video.'
+                : 'Pick a saved video run above and tap Compute to see timestamp ranges for every person.'}
             </p>
           ) : (
             <div className="space-y-3 max-h-56 overflow-y-auto text-xs">

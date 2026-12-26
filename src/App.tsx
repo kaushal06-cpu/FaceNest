@@ -428,6 +428,15 @@ export default function App() {
               setActiveRunId(rid);
               setUndoDepth(depth);
             }}
+            onOpenVideoTab={() => {
+              setActiveTab('video');
+              try {
+                localStorage.setItem('facenest_tab', 'video');
+              } catch {
+                // ignore
+              }
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         </div>
       </main>

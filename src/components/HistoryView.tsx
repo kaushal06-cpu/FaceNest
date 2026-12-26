@@ -45,6 +45,7 @@ import {
 } from '../utils/browserMedia';
 import { formatDuration } from '../utils/scrfdMath';
 import type { BackendHealth, BackendRunSummary, EngineImportResult } from '../types/facenest';
+import { ProgressiveThumb } from './ProgressiveThumb';
 
 interface HistoryViewProps {
   health: BackendHealth | null;
@@ -686,17 +687,23 @@ export function HistoryView({
                 >
                   <div className="flex items-center gap-1.5 shrink-0">
                     {run.thumbnails.length > 0 ? (
-                      run.thumbnails.slice(0, 3).map((thumb, idx) => (
+                      run.thumbnails.slice(0, 4).map((thumb, idx) => (
                         <div
                           key={idx}
-                          className="w-14 h-16 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden"
+                          className="w-12 h-14 sm:w-14 sm:h-16 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden"
                         >
-                          <img decoding="async" src={thumb} alt="" className="w-full h-full object-cover" />
+                          <ProgressiveThumb
+                            src={thumb}
+                            name={`${run.name} preview ${idx + 1}`}
+                            mimeType="image/jpeg"
+                            compact
+                          />
                         </div>
                       ))
                     ) : (
-                      <div className="w-14 h-16 bg-[var(--fn-surface)] border border-[var(--fn-border)] flex items-center justify-center text-[10px] uppercase text-[var(--fn-muted)]">
-                        {run.runType}
+                      <div className="w-16 h-16 bg-[var(--fn-surface)] border border-[var(--fn-border)] flex flex-col items-center justify-center p-1 text-center text-[10px] text-[var(--fn-muted)]">
+                        <span className="uppercase font-medium">{run.runType}</span>
+                        <span className="text-[9px]">{run.totalItems} items</span>
                       </div>
                     )}
                   </div>
@@ -826,7 +833,12 @@ export function HistoryView({
                 >
                   <div className="w-20 h-14 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden shrink-0 flex items-center justify-center">
                     {item.thumbnail ? (
-                      <img decoding="async" src={item.thumbnail} alt="" className="w-full h-full object-cover" />
+                      <ProgressiveThumb
+                        src={item.thumbnail}
+                        name={item.title}
+                        mimeType="image/jpeg"
+                        compact
+                      />
                     ) : isVideoExtract ? (
                       <Film className="w-5 h-5 text-[var(--fn-muted)]" />
                     ) : (

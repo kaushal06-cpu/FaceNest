@@ -10,6 +10,7 @@ export interface EngineFaceObservation {
   face_id: string;
   photo_path: string;
   bbox?: number[];
+  bbox_norm?: [number, number, number, number];
   landmarks_5?: number[][];
   det_score: number;
   blur_score: number;

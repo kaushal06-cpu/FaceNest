@@ -445,6 +445,125 @@ export function clusterByAverageLink(
 }
 
 /**
+ * Joins split person clusters ONLY when highly confident:
+ * - centroid cosine similarity >= max(0.66, similarityThreshold + 0.14)
+ * - median cross-cluster pairwise similarity >= max(0.58, similarityThreshold + 0.08)
+ * - ZERO photo overlap (never places two faces from the same photo in one person)
+ * - ZERO cannot-link user constraints between members
+ */
+export function autoMergeConfidentSplits(
+  clusters: EnginePersonCluster[],
+  allFaces: EngineFaceObservation[],
+  similarityThreshold = 0.45,
+  constraints?: ClusteringConstraints
+): { clusters: EnginePersonCluster[]; mergedCount: number } {
+  if (clusters.length < 2 || allFaces.length === 0) {
+    return { clusters, mergedCount: 0 };
+  }
+  const faceById = new Map<string, EngineFaceObservation>();
+  for (const f of allFaces) faceById.set(f.face_id, f);
+
+  const cannotSet = new Set<string>();
+  if (constraints) {
+    for (const [a, b] of constraints.cannotLink) {
+      if (a && b && a !== b) cannotSet.add(pairKey(a, b));
+    }
+  }
+
+  const minCentroidSim = Math.max(0.66, similarityThreshold + 0.14);
+  const minMedianPairSim = Math.max(0.58, similarityThreshold + 0.08);
+  const work = clusters.map((c) => {
+    const vecs = c.face_ids
+      .map((id) => faceById.get(id)?.embedding)
+      .filter((e): e is number[] => Boolean(e && e.length > 0));
+    const centroid = c.centroid?.length ? l2Normalize(c.centroid) : meanEmbedding(vecs);
+    return { ...c, face_ids: [...c.face_ids], centroid };
+  });
+
+  const canMerge = (a: EnginePersonCluster, b: EnginePersonCluster): boolean => {
+    const photosA = new Set<string>();
+    const facesA: EngineFaceObservation[] = [];
+    for (const fid of a.face_ids) {
+      const f = faceById.get(fid);
+      if (!f) continue;
+      facesA.push(f);
+      if (f.photo_path) photosA.add(f.photo_path);
+    }
+    const facesB: EngineFaceObservation[] = [];
+    for (const fid of b.face_ids) {
+      const f = faceById.get(fid);
+      if (!f) continue;
+      if (f.photo_path && photosA.has(f.photo_path)) return false;
+      facesB.push(f);
+    }
+    if (facesA.length === 0 || facesB.length === 0) return false;
+    if (cannotSet.size > 0) {
+      for (const fa of facesA) {
+        const ka = faceConstraintKey(fa);
+        for (const fb of facesB) {
+          if (cannotSet.has(pairKey(ka, faceConstraintKey(fb)))) return false;
+        }
+      }
+    }
+    const pairSims: number[] = [];
+    for (const fa of facesA) {
+      const na = l2Normalize(fa.embedding);
+      for (const fb of facesB) {
+        pairSims.push(cosineSimilarity(na, l2Normalize(fb.embedding)));
+      }
+    }
+    pairSims.sort((x, y) => x - y);
+    const mid = Math.floor(pairSims.length / 2);
+    const medianSim =
+      pairSims.length % 2 === 0
+        ? (pairSims[mid - 1] + pairSims[mid]) / 2
+        : pairSims[mid];
+    return medianSim >= minMedianPairSim;
+  };
+
+  let mergedCount = 0;
+  let changed = true;
+  while (changed && work.length >= 2) {
+    changed = false;
+    let bestI = -1;
+    let bestJ = -1;
+    let bestSim = minCentroidSim;
+    for (let i = 0; i < work.length; i++) {
+      for (let j = i + 1; j < work.length; j++) {
+        const sim = cosineSimilarity(work[i].centroid, work[j].centroid);
+        if (sim >= bestSim && canMerge(work[i], work[j])) {
+          bestSim = sim;
+          bestI = i;
+          bestJ = j;
+        }
+      }
+    }
+    if (bestI >= 0 && bestJ >= 0) {
+      const keep = work[bestI];
+      const drop = work[bestJ];
+      const keepNamed = keep.is_named && !drop.is_named;
+      const dropNamed = drop.is_named && !keep.is_named;
+      const target = dropNamed ? drop : keepNamed ? keep : keep.face_ids.length >= drop.face_ids.length ? keep : drop;
+      const other = target === keep ? drop : keep;
+      const mergedIds = Array.from(new Set([...target.face_ids, ...other.face_ids]));
+      const mergedVecs = mergedIds
+        .map((id) => faceById.get(id)?.embedding)
+        .filter((e): e is number[] => Boolean(e && e.length > 0));
+      work[bestI] = {
+        ...target,
+        face_ids: mergedIds,
+        centroid: meanEmbedding(mergedVecs),
+      };
+      work.splice(bestJ, 1);
+      mergedCount += 1;
+      changed = true;
+    }
+  }
+
+  return { clusters: work, mergedCount };
+}
+
+/**
  * Backwards-compatible alias delegating to order-independent average-link clustering.
  */
 export function clusterByCosine(

@@ -790,6 +790,12 @@ export interface SelfieSearchMatch {
   person_name?: string;
   cluster_id?: string;
   source: 'face' | 'centroid';
+  matched_face_id?: string;
+  bbox?: number[];
+  bbox_norm?: [number, number, number, number];
+  det_score?: number;
+  face_size_px?: number;
+  total_faces_in_photo?: number;
 }
 
 function dotCosine(a: number[], b: number[]): number {
@@ -840,6 +846,10 @@ export function matchSelfieEmbedding(
 
   const allFaces = result.all_faces ?? [];
   if (allFaces.length > 0) {
+    const faceCountByPhoto = new Map<string, number>();
+    for (const f of allFaces) {
+      faceCountByPhoto.set(f.photo_path, (faceCountByPhoto.get(f.photo_path) ?? 0) + 1);
+    }
     const bestByPhoto = new Map<string, SelfieSearchMatch>();
     for (const f of allFaces) {
       if (!f.embedding || f.embedding.length === 0) continue;
@@ -854,6 +864,12 @@ export function matchSelfieEmbedding(
           person_name: cluster?.name,
           cluster_id: cluster?.cluster_id,
           source: 'face',
+          matched_face_id: f.face_id,
+          bbox: f.bbox ? [...f.bbox] : undefined,
+          bbox_norm: f.bbox_norm ? [...f.bbox_norm] as [number, number, number, number] : undefined,
+          det_score: f.det_score,
+          face_size_px: f.face_size_px,
+          total_faces_in_photo: faceCountByPhoto.get(f.photo_path) ?? 1,
         });
       }
       if (cluster) {

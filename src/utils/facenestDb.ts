@@ -7,6 +7,11 @@
  * - history_entries: unified log of video extractions and Studio exports so History keeps everything
  */
 import type { EngineFaceObservation, EngineImportResult } from '../types/facenest';
+import {
+  convertHeicBlobToJpeg,
+  getUnpreviewableReason,
+  isHeicFileOrName,
+} from './previewUtils';
 
 const DB_NAME = 'facenest_browser_db';
 const DB_VERSION = 2;
@@ -27,6 +32,12 @@ export interface StoredRunItem {
   sha256: string;
   mimeType: string;
   blob: Blob;
+  /** True when only a small preview thumbnail is stored (never an original copy). */
+  isThumbnailOnly?: boolean;
+  /** False when the browser could not decode/convert this format for preview. */
+  isPreviewable?: boolean;
+  /** Human-readable reason when isPreviewable is false. */
+  previewError?: string;
 }
 
 export interface StoredBrowserRun {
@@ -45,6 +56,8 @@ export interface StoredBrowserRun {
   undoStack: Array<{ action: string; result: EngineImportResult }>;
   items: StoredRunItem[];
   thumbnails: string[];
+  /** Compact cropped face JPEG data URLs keyed by cluster_id for instant person cards on reload. */
+  personThumbs?: Record<string, string>;
 }
 
 export interface StoredBrowserRunSummary {
@@ -532,23 +545,126 @@ export async function clearAllBrowserData(): Promise<void> {
   });
 }
 
+export interface PreviewThumbnailResult {
+  blob: Blob;
+  isPreviewable: boolean;
+  previewError?: string;
+}
+
+export async function makePreviewThumbnailBlob(
+  blob: Blob,
+  name: string,
+  maxEdge = 360,
+  quality = 0.76
+): Promise<PreviewThumbnailResult> {
+  const tryEncode = async (srcBlob: Blob): Promise<Blob | null> => {
+    const c = document.createElement('canvas');
+    try {
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(srcBlob, { imageOrientation: 'from-image' }).catch(() =>
+          createImageBitmap(srcBlob)
+        );
+        try {
+          const scale = Math.min(1, maxEdge / Math.max(bmp.width || 1, bmp.height || 1));
+          const w = Math.max(1, Math.round((bmp.width || 1) * scale));
+          const h = Math.max(1, Math.round((bmp.height || 1) * scale));
+          c.width = w;
+          c.height = h;
+          const ctx = c.getContext('2d');
+          if (!ctx) return null;
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(bmp, 0, 0, w, h);
+        } finally {
+          bmp.close();
+        }
+        return await new Promise<Blob | null>((r) => c.toBlob(r, 'image/jpeg', quality));
+      }
+      const url = URL.createObjectURL(srcBlob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('Could not decode image for thumbnail.'));
+          el.src = url;
+        });
+        const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+        const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext('2d');
+        if (!ctx) return null;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        return await new Promise<Blob | null>((r) => c.toBlob(r, 'image/jpeg', quality));
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      return null;
+    } finally {
+      c.width = 0;
+      c.height = 0;
+    }
+  };
+
+  const first = await tryEncode(blob);
+  if (first) return { blob: first, isPreviewable: true };
+
+  if (isHeicFileOrName({ name, mimeType: blob.type })) {
+    const converted = await convertHeicBlobToJpeg(blob, 0.8);
+    if (converted) {
+      const encoded = await tryEncode(converted);
+      if (encoded) return { blob: encoded, isPreviewable: true };
+      return { blob: converted, isPreviewable: true };
+    }
+    return {
+      blob: new Blob([], { type: 'application/octet-stream' }),
+      isPreviewable: false,
+      previewError: getUnpreviewableReason(name, blob.type, true),
+    };
+  }
+
+  return {
+    blob: new Blob([], { type: 'application/octet-stream' }),
+    isPreviewable: false,
+    previewError: getUnpreviewableReason(name, blob.type, false),
+  };
+}
+
+export async function makeThumbnailBlob(
+  blob: Blob,
+  maxEdge = 360,
+  quality = 0.76
+): Promise<Blob> {
+  const res = await makePreviewThumbnailBlob(blob, 'photo.jpg', maxEdge, quality);
+  return res.isPreviewable ? res.blob : blob;
+}
+
 export async function makeThumbnailDataUrl(blob: Blob, maxEdge = 128): Promise<string> {
   if (typeof createImageBitmap === 'function') {
-    const bmp = await createImageBitmap(blob);
-    const scale = Math.min(1, maxEdge / Math.max(bmp.width || 1, bmp.height || 1));
-    const w = Math.max(1, Math.round((bmp.width || 1) * scale));
-    const h = Math.max(1, Math.round((bmp.height || 1) * scale));
     const c = document.createElement('canvas');
-    c.width = w;
-    c.height = h;
-    const ctx = c.getContext('2d');
-    if (!ctx) {
-      bmp.close();
-      return '';
+    try {
+      const bmp = await createImageBitmap(blob);
+      try {
+        const scale = Math.min(1, maxEdge / Math.max(bmp.width || 1, bmp.height || 1));
+        const w = Math.max(1, Math.round((bmp.width || 1) * scale));
+        const h = Math.max(1, Math.round((bmp.height || 1) * scale));
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext('2d');
+        if (!ctx) return '';
+        ctx.drawImage(bmp, 0, 0, w, h);
+        return c.toDataURL('image/jpeg', 0.72);
+      } finally {
+        bmp.close();
+      }
+    } finally {
+      c.width = 0;
+      c.height = 0;
     }
-    ctx.drawImage(bmp, 0, 0, w, h);
-    bmp.close();
-    return c.toDataURL('image/jpeg', 0.72);
   }
   return '';
 }

@@ -25,10 +25,11 @@ const REC_R50_MANIFEST_URL = publicAssetUrl('models/w600k_r50/manifest.json');
 const REC_R50_CACHE_KEY = publicAssetUrl('models/w600k_r50/w600k_r50.onnx');
 
 ort.env.wasm.wasmPaths = new URL(publicAssetUrl('ort/'), self.location.origin).href;
-ort.env.wasm.numThreads = 1; // safe without COOP/COEP headers across all PC & phone browsers
+const isCrossOrigin = typeof self !== 'undefined' && Boolean((self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated);
+const hwThreads = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2;
+ort.env.wasm.numThreads = isCrossOrigin ? Math.min(4, Math.max(2, hwThreads - 1)) : 1;
 ort.env.wasm.proxy = false;
 
-const WEBGPU_DISABLED = true;
 const INV_128 = 1 / 128.0;
 const INV_1275 = 1 / 127.5;
 const DET_PAD_VAL = -127.5 * INV_128;
@@ -69,6 +70,8 @@ function getSxLut(srcW: number, newW: number, scale: number): Int32Array {
 
 let detSession: ort.InferenceSession | null = null;
 let recSession: ort.InferenceSession | null = null;
+let detCpuFallbackSession: ort.InferenceSession | null = null;
+let recCpuFallbackSession: ort.InferenceSession | null = null;
 let activeRecModel: RecModelKind | null = null;
 let activeProvider: 'WebGPU' | 'WASM' = 'WASM';
 let lastFallbackReason: string | null = null;
@@ -279,10 +282,15 @@ async function runGpuVsCpuSelfTest(
 }
 
 async function ensureInitialized(
-  preferWebGpu = true,
-  recModel: RecModelKind = 'mbf'
+  preferWebGpu = false,
+  recModel: RecModelKind = 'mbf',
+  speedProfile: 'fast' | 'responsive' = 'responsive'
 ): Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> {
-  preferWebGpu = false; // Never use WebGPU: it returned empty results on real devices.
+  if (isCrossOrigin) {
+    ort.env.wasm.numThreads = speedProfile === 'fast' ? Math.min(4, Math.max(2, hwThreads - 1)) : 1;
+  } else {
+    ort.env.wasm.numThreads = 1;
+  }
   if (detSession && recSession && activeRecModel === recModel) {
     return { provider: activeProvider, recModelUsed: activeRecModel, fallbackReason: null };
   }
@@ -300,7 +308,7 @@ async function ensureInitialized(
   }
 
   initPromise = (async () => {
-    const effectivePreferWebGpu = !WEBGPU_DISABLED && Boolean(preferWebGpu);
+    const effectivePreferWebGpu = Boolean(preferWebGpu);
     const needDetCpu = !(detSession && activeProvider === 'WASM');
     const needDetGpu = effectivePreferWebGpu;
     const detBytes = needDetCpu || needDetGpu ? await fetchModelBytes(DET_MODEL_URL) : null;
@@ -372,8 +380,9 @@ async function ensureInitialized(
         });
         const parity = await runGpuVsCpuSelfTest(detGpu, recGpu, detCpu, recCpu);
         if (parity.ok) {
-          await releaseSessionSafe(detCpu);
-          await releaseSessionSafe(recCpu);
+          // Keep CPU WASM sessions on standby so runtime errors or empty detections auto-fallback cleanly.
+          detCpuFallbackSession = detCpu;
+          recCpuFallbackSession = recCpu;
           detSession = detGpu;
           recSession = recGpu;
           activeRecModel = actualModel;
@@ -567,7 +576,7 @@ async function detectCrowdTiled(
 
 self.onmessage = async (event: MessageEvent) => {
   const msg = event.data as
-    | { type: 'init'; preferWebGpu?: boolean; recModel?: RecModelKind }
+    | { type: 'init'; preferWebGpu?: boolean; recModel?: RecModelKind; speedProfile?: 'fast' | 'responsive' }
     | {
         type: 'analyze';
         id: string;
@@ -579,11 +588,34 @@ self.onmessage = async (event: MessageEvent) => {
         crowdMode?: boolean;
         detScoreThreshold?: number;
         recModel?: RecModelKind;
+        preferWebGpu?: boolean;
+        speedProfile?: 'fast' | 'responsive';
       };
+
+  const switchToCpuFallback = async (reason: string) => {
+    const oldDet = detSession;
+    const oldRec = recSession;
+    if (detCpuFallbackSession && recCpuFallbackSession) {
+      detSession = detCpuFallbackSession;
+      recSession = recCpuFallbackSession;
+      detCpuFallbackSession = null;
+      recCpuFallbackSession = null;
+      activeProvider = 'WASM';
+      lastFallbackReason = reason;
+      if (oldDet !== detSession) await releaseSessionSafe(oldDet);
+      if (oldRec !== recSession) await releaseSessionSafe(oldRec);
+      return true;
+    }
+    return false;
+  };
 
   try {
     if (msg.type === 'init') {
-      const info = await ensureInitialized(false /* WebGPU failed on real devices; CPU is reliable */, msg.recModel ?? 'mbf');
+      const info = await ensureInitialized(
+        Boolean(msg.preferWebGpu),
+        msg.recModel ?? 'mbf',
+        msg.speedProfile ?? 'responsive'
+      );
       self.postMessage({
         type: 'ready',
         provider: info.provider,
@@ -595,7 +627,11 @@ self.onmessage = async (event: MessageEvent) => {
 
     if (msg.type === 'analyze') {
       const t0 = performance.now();
-      const info = await ensureInitialized(false /* WebGPU kept disabled */, msg.recModel ?? 'mbf');
+      let info = await ensureInitialized(
+        Boolean(msg.preferWebGpu),
+        msg.recModel ?? 'mbf',
+        msg.speedProfile ?? 'responsive'
+      );
       const rgba = new Uint8ClampedArray(msg.rgba);
       const inputSize = msg.inputSize || 640;
       const scoreThresh = msg.detScoreThreshold ?? 0.45;
@@ -603,7 +639,35 @@ self.onmessage = async (event: MessageEvent) => {
       let workRgba: Uint8ClampedArray<ArrayBufferLike> = rgba;
       let workW = msg.width;
       let workH = msg.height;
-      let dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+      let dets: ScrfdDetection[] = [];
+      try {
+        dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+      } catch (detErr) {
+        if (activeProvider === 'WebGPU' && (await switchToCpuFallback(`Graphics acceleration error (${detErr instanceof Error ? detErr.message : String(detErr)}). Switched to CPU mode.`))) {
+          info = { ...info, provider: 'WASM', fallbackReason: lastFallbackReason };
+          dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+        } else {
+          throw detErr;
+        }
+      }
+
+      // If WebGPU returned 0 faces, double-check once on CPU WASM and fall back permanently if CPU finds faces.
+      if (dets.length === 0 && activeProvider === 'WebGPU' && detCpuFallbackSession) {
+        const savedDet = detSession;
+        detSession = detCpuFallbackSession;
+        try {
+          const cpuDets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+          if (cpuDets.length > 0) {
+            await switchToCpuFallback('Graphics acceleration returned no faces where CPU did. Switched to CPU mode.');
+            info = { ...info, provider: 'WASM', fallbackReason: lastFallbackReason };
+            dets = cpuDets;
+          } else {
+            detSession = savedDet;
+          }
+        } catch {
+          detSession = savedDet;
+        }
+      }
 
       // Multi-scale tiled pass for explicit crowd mode OR dense high-res group photos
       const shouldTile =

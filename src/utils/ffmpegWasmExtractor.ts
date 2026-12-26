@@ -493,7 +493,7 @@ export interface BrowserSlideshowMp4Result {
   cancelled: boolean;
 }
 
-function getSlideshowDimensions(resolution: string): { width: number; height: number } {
+export function getSlideshowDimensions(resolution: string): { width: number; height: number } {
   if (resolution === '1080p') return { width: 1920, height: 1080 };
   if (resolution === 'vertical') return { width: 720, height: 1280 };
   return { width: 1280, height: 720 };

@@ -4,6 +4,7 @@
  * SHA-256 IndexedDB caching, pause/resume/cancel, speed, and ETA.
  */
 import {
+  autoMergeConfidentSplits,
   clusterByAverageLink,
   resolveUniqueFilename,
   sanitizeFolderName,
@@ -14,6 +15,7 @@ import { loadClusteringConstraints } from './clusteringConstraints';
 import { applyKnownPeopleNames, loadKnownPeople } from './knownPeople';
 import {
   getCachedFaces,
+  makePreviewThumbnailBlob,
   makeThumbnailDataUrl,
   saveBrowserRun,
   setCachedFaces,
@@ -21,6 +23,12 @@ import {
   type StoredBrowserRun,
   type StoredRunItem,
 } from './facenestDb';
+import {
+  convertHeicBlobToJpeg,
+  isHeicFileOrName,
+  makeFaceCropDataUrl,
+  normalizeBbox,
+} from './previewUtils';
 import { hydrateClusterPhotoPaths, isValidFaceCacheEntry } from './scrfdMath';
 
 export type RecModelKind = 'mbf' | 'r50';
@@ -29,11 +37,14 @@ export type RecModelKind = 'mbf' | 'r50';
  * Picks a safe worker count based on GPU availability, CPU cores, device RAM,
  * and model size (w600k_r50 uses ~167 MB per worker, so we stay conservative).
  */
+export type SpeedProfile = 'fast' | 'responsive';
+
 export function computeRecommendedWorkers(options: {
   hardwareConcurrency?: number;
   deviceMemoryGb?: number;
   hasWebGpu: boolean;
   highAccuracy: boolean;
+  speedProfile?: SpeedProfile;
 }): number {
   if (options.hasWebGpu) return 1; // GPU already parallelizes and avoids duplicating VRAM
   const cores = Math.max(1, Math.floor(options.hardwareConcurrency ?? 2));
@@ -42,7 +53,13 @@ export function computeRecommendedWorkers(options: {
     if (ramGb < 6 || cores < 4) return 1;
     return 2;
   }
-  // Leave most cores free so the computer stays usable while sorting.
+  if (options.speedProfile === 'fast') {
+    if (ramGb < 4) return 1;
+    if (cores >= 8 && ramGb >= 8) return 4;
+    if (cores >= 4) return 2;
+    return 1;
+  }
+  // Responsive mode leaves most cores free so the device stays smooth while sorting.
   if (ramGb < 6 || cores <= 4) return 1;
   return 2;
 }
@@ -177,7 +194,8 @@ function terminatePoolSlots(): void {
 async function initSlot(
   slot: WorkerSlot,
   preferWebGpu: boolean,
-  recModel: RecModelKind
+  recModel: RecModelKind,
+  speedProfile: SpeedProfile = 'responsive'
 ): Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> {
   if (slot.provider && slot.recModel === recModel) {
     return { provider: slot.provider, recModelUsed: slot.recModel, fallbackReason: null };
@@ -210,7 +228,7 @@ async function initSlot(
       }
     };
     slot.worker.addEventListener('message', onMsg);
-    slot.worker.postMessage({ type: 'init', preferWebGpu, recModel });
+    slot.worker.postMessage({ type: 'init', preferWebGpu, recModel, speedProfile });
   });
 }
 
@@ -225,7 +243,7 @@ export async function ensureBrowserFaceEngine(
     sharedSlots.push(createWorkerSlot());
   }
   try {
-    const info = await initSlot(sharedSlots[0], preferWebGpu, recModel);
+    const info = await initSlot(sharedSlots[0], preferWebGpu, recModel, 'responsive');
     return info.provider;
   } catch (err) {
     terminatePoolSlots();
@@ -235,7 +253,8 @@ export async function ensureBrowserFaceEngine(
 
 async function ensureWorkerPool(
   recModel: RecModelKind,
-  preferWebGpu = false
+  preferWebGpu = false,
+  speedProfile: SpeedProfile = 'responsive'
 ): Promise<{
   slots: WorkerSlot[];
   provider: 'WebGPU' | 'WASM';
@@ -245,7 +264,7 @@ async function ensureWorkerPool(
   if (sharedSlots.length === 0) {
     sharedSlots.push(createWorkerSlot());
   }
-  const primary = await initSlot(sharedSlots[0], preferWebGpu, recModel).catch((err) => {
+  const primary = await initSlot(sharedSlots[0], preferWebGpu, recModel, speedProfile).catch((err) => {
     terminatePoolSlots();
     throw err;
   });
@@ -256,6 +275,7 @@ async function ensureWorkerPool(
     deviceMemoryGb: nav.deviceMemory,
     hasWebGpu: primary.provider === 'WebGPU',
     highAccuracy: effectiveModel === 'r50',
+    speedProfile,
   });
 
   // Shrink extra workers if switching to WebGPU or high-accuracy on low-RAM device
@@ -292,43 +312,45 @@ async function ensureWorkerPool(
 
 async function decodeBlobToRgba(
   blob: Blob,
-  maxSide = 1280
+  maxSide = 1280,
+  fileName = ''
 ): Promise<{ rgba: ArrayBuffer; width: number; height: number; previewBlob: Blob }> {
   const canvas = document.createElement('canvas');
   let srcW = 0;
   let srcH = 0;
   let drawn = false;
+  let sourceBlob = blob;
 
-  if (typeof createImageBitmap === 'function') {
-    let bmp: ImageBitmap | null = null;
-    try {
-      bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
-    } catch {
+  const tryDecode = async (input: Blob): Promise<boolean> => {
+    if (typeof createImageBitmap === 'function') {
+      let bmp: ImageBitmap | null = null;
       try {
-        bmp = await createImageBitmap(blob);
+        bmp = await createImageBitmap(input, { imageOrientation: 'from-image' });
       } catch {
-        bmp = null;
+        try {
+          bmp = await createImageBitmap(input);
+        } catch {
+          bmp = null;
+        }
+      }
+      if (bmp) {
+        try {
+          srcW = bmp.width;
+          srcH = bmp.height;
+          const scale = Math.min(1, maxSide / Math.max(1, srcW, srcH));
+          canvas.width = Math.max(1, Math.round(srcW * scale));
+          canvas.height = Math.max(1, Math.round(srcH * scale));
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) throw new Error('Canvas 2D unavailable.');
+          ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+          return true;
+        } finally {
+          bmp.close();
+        }
       }
     }
-    if (bmp) {
-      try {
-        srcW = bmp.width;
-        srcH = bmp.height;
-        const scale = Math.min(1, maxSide / Math.max(1, srcW, srcH));
-        canvas.width = Math.max(1, Math.round(srcW * scale));
-        canvas.height = Math.max(1, Math.round(srcH * scale));
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) throw new Error('Canvas 2D unavailable.');
-        ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-        drawn = true;
-      } finally {
-        bmp.close();
-      }
-    }
-  }
 
-  if (!drawn) {
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(input);
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
         const el = new Image();
@@ -344,15 +366,36 @@ async function decodeBlobToRgba(
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) throw new Error('Canvas 2D unavailable.');
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      return true;
+    } catch {
+      return false;
     } finally {
       URL.revokeObjectURL(url);
     }
+  };
+
+  drawn = await tryDecode(sourceBlob);
+  if (!drawn && isHeicFileOrName({ name: fileName, mimeType: blob.type })) {
+    const converted = await convertHeicBlobToJpeg(blob, 0.88);
+    if (converted) {
+      sourceBlob = converted;
+      drawn = await tryDecode(sourceBlob);
+    }
+  }
+  if (!drawn) {
+    canvas.width = 0;
+    canvas.height = 0;
+    throw new Error(
+      isHeicFileOrName({ name: fileName, mimeType: blob.type })
+        ? 'HEIC photo could not be decoded on this browser. Convert to JPG or open on iPhone/Safari.'
+        : 'Image format could not be decoded by this browser.'
+    );
   }
 
   const canvasW = canvas.width;
   const canvasH = canvas.height;
   let rgbaBuffer: ArrayBuffer;
-  let previewBlob: Blob = blob;
+  let previewBlob: Blob = sourceBlob;
   try {
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas 2D unavailable.');
@@ -439,12 +482,18 @@ export function buildResultFromObservations(
   applyKnownNames = true
 ): EngineImportResult {
   const effectiveConstraints = constraints ?? loadClusteringConstraints();
-  const { clusters: rawClusters, review } = clusterByAverageLink(
+  const { clusters: baseClusters, review } = clusterByAverageLink(
     allFaces,
     matchThreshold,
     0.58,
     45.0,
     40.0,
+    effectiveConstraints
+  );
+  const { clusters: rawClusters } = autoMergeConfidentSplits(
+    baseClusters,
+    allFaces,
+    matchThreshold,
     effectiveConstraints
   );
   const known = applyKnownNames ? loadKnownPeople() : [];
@@ -530,6 +579,8 @@ export async function runBrowserFaceSort(
     runName?: string;
     matchThreshold: number;
     fastMode: boolean;
+    speedProfile?: SpeedProfile;
+    preferWebGpu?: boolean;
     highAccuracy?: boolean;
     crowdMode?: boolean;
     retryCloseup: boolean;
@@ -622,7 +673,13 @@ export async function runBrowserFaceSort(
     message: 'Preparing on-device face sorting...',
   });
 
-  const { slots, provider, recModelUsed: recModel, fallbackReason } = await ensureWorkerPool(requestedModel, false);
+  const speedProfile: SpeedProfile = options.speedProfile ?? (options.fastMode ? 'fast' : 'responsive');
+  const preferWebGpu = Boolean(options.preferWebGpu);
+  const { slots, provider, recModelUsed: recModel, fallbackReason } = await ensureWorkerPool(
+    requestedModel,
+    preferWebGpu,
+    speedProfile
+  );
   if (fallbackReason) {
     options.onFallbackNotice?.(fallbackReason);
   }
@@ -678,17 +735,27 @@ export async function runBrowserFaceSort(
       const validCached = cached && isValidFaceCacheEntry(cached.faces) ? cached : null;
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
+      let decodedW = 0;
+      let decodedH = 0;
 
       if (validCached) {
         cacheHits += 1;
         rawFaces = validCached.faces;
-        if (previewBlob.size > 480 * 1024) {
-          const dec = await decodeBlobToRgba(item.blob, Math.min(960, decodeMaxSide));
-          previewBlob = dec.previewBlob;
+        if (previewBlob.size > 480 * 1024 || isHeicFileOrName({ name: item.name, mimeType: previewBlob.type })) {
+          try {
+            const dec = await decodeBlobToRgba(item.blob, Math.min(960, decodeMaxSide), item.name);
+            previewBlob = dec.previewBlob;
+            decodedW = dec.width;
+            decodedH = dec.height;
+          } catch {
+            // keep original blob; preview thumbnail helper will record readable reason
+          }
         }
       } else {
-        const decoded = await decodeBlobToRgba(item.blob, decodeMaxSide);
+        const decoded = await decodeBlobToRgba(item.blob, decodeMaxSide, item.name);
         previewBlob = decoded.previewBlob;
+        decodedW = decoded.width;
+        decodedH = decoded.height;
         const reqId = `job_${++reqSeq}`;
         const workerRes = await new Promise<{
           provider: 'WebGPU' | 'WASM';
@@ -708,6 +775,8 @@ export async function runBrowserFaceSort(
               crowdMode: options.crowdMode,
               detScoreThreshold: 0.5,
               recModel,
+              preferWebGpu,
+              speedProfile,
             },
             [decoded.rgba]
           );
@@ -719,6 +788,8 @@ export async function runBrowserFaceSort(
         await setCachedFaces({ key: cacheKey, faces: rawFaces, cachedAt: Date.now() });
       }
 
+      // Never store copies of original photos — persist only a compact preview thumbnail (360px JPEG).
+      const thumbRes = await makePreviewThumbnailBlob(previewBlob, item.name, 360, 0.76);
       storedItems.push({
         id: item.id,
         name: item.name,
@@ -727,13 +798,16 @@ export async function runBrowserFaceSort(
         timestampSeconds: item.timestampSeconds,
         sizeBytes: item.blob.size,
         sha256: hash,
-        mimeType: previewBlob.type || 'image/jpeg',
-        blob: previewBlob,
+        mimeType: thumbRes.isPreviewable ? thumbRes.blob.type || 'image/jpeg' : item.blob.type || 'application/octet-stream',
+        blob: thumbRes.blob,
+        isThumbnailOnly: true,
+        isPreviewable: thumbRes.isPreviewable,
+        previewError: thumbRes.previewError,
       });
 
-      if (thumbnails.length < 3) {
+      if (thumbnails.length < 4 && thumbRes.isPreviewable) {
         try {
-          const thumb = await makeThumbnailDataUrl(previewBlob, 140);
+          const thumb = await makeThumbnailDataUrl(thumbRes.blob, 148);
           if (thumb) thumbnails.push(thumb);
         } catch {
           // ignore thumbnail errors
@@ -747,8 +821,10 @@ export async function runBrowserFaceSort(
           const bbox = f.bbox;
           const cx = bbox ? Math.round(((bbox[0] + bbox[2]) / 2) / 20) : 0;
           const cy = bbox ? Math.round(((bbox[1] + bbox[3]) / 2) / 20) : 0;
+          const bbox_norm = f.bbox_norm ?? (decodedW > 0 && decodedH > 0 ? normalizeBbox(bbox, decodedW, decodedH) : undefined);
           allFaces.push({
             ...f,
+            bbox_norm,
             face_id: `f-${++faceSeq}`,
             photo_path: item.id,
             constraint_key: `${hash.slice(0, 16)}:${cx}_${cy}`,
@@ -835,6 +911,34 @@ export async function runBrowserFaceSort(
     elapsedSeconds
   );
 
+  // Build crisp cropped face thumbnails for every person card so they remain instant after reload & in History.
+  const personThumbs: Record<string, string> = {};
+  const faceById = new Map<string, EngineFaceObservation>();
+  for (const f of allFaces) faceById.set(f.face_id, f);
+  const storedItemById = new Map<string, StoredRunItem>();
+  for (const it of storedItems) storedItemById.set(it.id, it);
+
+  for (const cluster of result.clusters.slice(0, 80)) {
+    const candidateFaces = cluster.face_ids
+      .map((fid) => faceById.get(fid))
+      .filter((f): f is EngineFaceObservation => Boolean(f))
+      .sort((a, b) => (b.det_score * Math.min(200, b.face_size_px)) - (a.det_score * Math.min(200, a.face_size_px)));
+
+    for (const best of candidateFaces.slice(0, 3)) {
+      const rec = storedItemById.get(best.photo_path);
+      if (!rec || rec.isPreviewable === false || !rec.blob || rec.blob.size === 0) continue;
+      const crop = await makeFaceCropDataUrl(rec.blob, best.bbox_norm, 160, 0.78);
+      if (crop) {
+        personThumbs[cluster.cluster_id] = crop;
+        break;
+      }
+    }
+  }
+
+  // Prefer real face crops in History preview strips when available.
+  const faceStripThumbs = Object.values(personThumbs).slice(0, 4);
+  const finalThumbnails = faceStripThumbs.length > 0 ? faceStripThumbs : thumbnails;
+
   const runRecord: StoredBrowserRun = {
     id: runId,
     name: options.runName || options.sourceLabel,
@@ -850,7 +954,8 @@ export async function runBrowserFaceSort(
     result,
     undoStack: [],
     items: storedItems,
-    thumbnails,
+    thumbnails: finalThumbnails,
+    personThumbs,
   };
 
   await saveBrowserRun(runRecord);

@@ -252,3 +252,75 @@ test('findSuggestedClusterMerges detects close split groups and prefers named ta
   assert.ok(suggestions[0].similarity > 0.9);
 });
 
+test('autoMergeConfidentSplits merges confident split groups while blocking same-photo overlap and cannotLink', async () => {
+  const { autoMergeConfidentSplits } = await import('./facenestEngine');
+  const vec = (a: number, b: number) => {
+    const n = Math.hypot(a, b);
+    return [a / n, b / n, 0, 0];
+  };
+
+  const allFaces: EngineFaceObservation[] = [
+    { face_id: 'f1', constraint_key: 'k1', photo_path: '/p1.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: vec(0.99, 0.14) },
+    { face_id: 'f2', constraint_key: 'k2', photo_path: '/p2.jpg', bbox: [0, 0, 100, 100], det_score: 0.94, blur_score: 190, face_size_px: 118, embedding: vec(0.98, 0.2) },
+    // Same photo as f1 -> must NOT auto-merge with c1 even if identical embedding
+    { face_id: 'f3', constraint_key: 'k3', photo_path: '/p1.jpg', bbox: [120, 0, 220, 100], det_score: 0.93, blur_score: 185, face_size_px: 115, embedding: vec(0.99, 0.14) },
+    // Distinct photo & high similarity, blocked only when cannotLink is provided
+    { face_id: 'f4', constraint_key: 'k4', photo_path: '/p4.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: vec(0.99, 0.12) },
+    // Completely different person -> must stay separate
+    { face_id: 'f5', constraint_key: 'k5', photo_path: '/p5.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [0, 0, 1, 0] },
+  ];
+
+  // Confident split groups merge when photos are disjoint
+  const basic = autoMergeConfidentSplits(
+    [
+      { cluster_id: 'c1', name: 'Person 1', is_named: false, face_ids: ['f1'], centroid: vec(0.99, 0.14) },
+      { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['f2'], centroid: vec(0.98, 0.2) },
+      { cluster_id: 'c4', name: 'Person 4', is_named: false, face_ids: ['f4'], centroid: vec(0.99, 0.12) },
+      { cluster_id: 'c5', name: 'Person 5', is_named: false, face_ids: ['f5'], centroid: [0, 0, 1, 0] },
+    ],
+    allFaces,
+    0.45
+  );
+  assert.equal(basic.mergedCount, 2);
+  assert.equal(basic.clusters.length, 2);
+  const big = basic.clusters.find((c) => c.face_ids.includes('f1'))!;
+  assert.deepEqual([...big.face_ids].sort(), ['f1', 'f2', 'f4']);
+  assert.ok(basic.clusters.some((c) => c.face_ids.includes('f5')));
+
+  // Same-photo overlap (f1 & f3 both on /p1.jpg) must NEVER merge into one cluster
+  const samePhoto = autoMergeConfidentSplits(
+    [
+      { cluster_id: 'c1', name: 'Person 1', is_named: false, face_ids: ['f1'], centroid: vec(0.99, 0.14) },
+      { cluster_id: 'c3', name: 'Person 3', is_named: false, face_ids: ['f3'], centroid: vec(0.99, 0.14) },
+    ],
+    allFaces,
+    0.45
+  );
+  assert.equal(samePhoto.mergedCount, 0);
+  assert.equal(samePhoto.clusters.length, 2);
+
+  // User cannotLink constraint blocks auto-merge even for nearly identical faces
+  const constrained = autoMergeConfidentSplits(
+    [
+      { cluster_id: 'c1', name: 'Person 1', is_named: false, face_ids: ['f1'], centroid: vec(0.99, 0.14) },
+      { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['f2'], centroid: vec(0.98, 0.2) },
+      { cluster_id: 'c4', name: 'Person 4', is_named: false, face_ids: ['f4'], centroid: vec(0.99, 0.12) },
+    ],
+    allFaces,
+    0.45,
+    { mustLink: [], cannotLink: [['k1', 'k4']] }
+  );
+  assert.equal(constrained.mergedCount, 1);
+  assert.ok(constrained.clusters.some((c) => c.face_ids.includes('f1') && !c.face_ids.includes('f4')));
+});
+
+test('computeRecommendedWorkers supports fast and responsive speed profiles', async () => {
+  const { computeRecommendedWorkers } = await import('../utils/browserFaceClient');
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 8, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: false, speedProfile: 'fast' }), 4);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 4, hasWebGpu: false, highAccuracy: false, speedProfile: 'fast' }), 2);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 8, deviceMemoryGb: 2, hasWebGpu: false, highAccuracy: false, speedProfile: 'fast' }), 1);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 8, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: false, speedProfile: 'responsive' }), 2);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 4, hasWebGpu: false, highAccuracy: false, speedProfile: 'responsive' }), 1);
+});
+
+

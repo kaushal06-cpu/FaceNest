@@ -50,6 +50,7 @@ import {
   triggerUrlDownload,
 } from '../utils/browserMedia';
 import { renderBrowserSlideshowMp4Ffmpeg } from '../utils/ffmpegWasmExtractor';
+import { renderBrowserSlideshowMp4WebCodecs } from '../utils/webCodecsSlideshowEncoder';
 import { extractAudioFromVideoFile } from '../utils/webCodecsExtractor';
 
 interface StudioPhoto {
@@ -654,15 +655,18 @@ export function StudioView({
     setBusy(true);
     setPausedState(false);
     cancelExportRef.current = false;
-    setExportLabel('Exporting seekable MP4');
+    setExportLabel('Exporting hardware MP4 (WebCodecs)');
     setExportProgress({ pct: 0, done: 0, total: selectedPhotos.length, etaSec: null });
 
     try {
+      const renderStart = performance.now();
       let out: { blob: Blob; durationSeconds: number; mimeType: string; cancelled?: boolean };
+      let encoderLabel = 'Hardware MP4 (WebCodecs)';
+      let renderSeconds = 0;
       let usedFallbackNotice: string | null = null;
 
       try {
-        out = await renderBrowserSlideshowMp4Ffmpeg(
+        const hwOut = await renderBrowserSlideshowMp4WebCodecs(
           selectedPhotos.map((p) => p.blob),
           {
             secondsPerImage,
@@ -683,36 +687,74 @@ export function StudioView({
               }),
           }
         );
-      } catch (mp4Err) {
+        out = hwOut;
+        renderSeconds = hwOut.renderSeconds;
+      } catch (hwErr) {
         if (cancelExportRef.current) {
           setNotice('Export cancelled.');
           return;
         }
-        const reason = mp4Err instanceof Error ? mp4Err.message : String(mp4Err);
-        usedFallbackNotice = `Fast MP4 encoder unavailable (${reason}). Switched to real-time browser recording.`;
-        setExportLabel('Exporting video (fallback)');
+        const hwReason = hwErr instanceof Error ? hwErr.message : String(hwErr);
+        setExportLabel('Exporting seekable MP4 (FFmpeg backup)');
         setExportProgress({ pct: 0, done: 0, total: selectedPhotos.length, etaSec: null });
-        out = await renderBrowserSlideshowWebM(
-          selectedPhotos.map((p) => p.blob),
-          {
-            secondsPerImage,
-            fadeSeconds,
-            resolution,
-            musicFile,
-            musicVolume,
-            musicStartSec,
-            musicEndSec: musicFile && musicEndSec > musicStartSec ? musicEndSec : null,
-            waitIfPaused,
-            shouldCancel: () => cancelExportRef.current,
-            onProgress: (pct, done, total, etaSeconds) =>
-              setExportProgress({
-                pct,
-                done: done ?? 0,
-                total: total ?? selectedPhotos.length,
-                etaSec: etaSeconds ?? null,
-              }),
+        try {
+          encoderLabel = 'FFmpeg MP4';
+          out = await renderBrowserSlideshowMp4Ffmpeg(
+            selectedPhotos.map((p) => p.blob),
+            {
+              secondsPerImage,
+              fadeSeconds,
+              resolution,
+              musicFile,
+              musicVolume,
+              musicStartSec,
+              musicEndSec: musicFile && musicEndSec > musicStartSec ? musicEndSec : null,
+              waitIfPaused,
+              shouldCancel: () => cancelExportRef.current,
+              onProgress: (pct, done, total, etaSeconds) =>
+                setExportProgress({
+                  pct,
+                  done: done ?? 0,
+                  total: total ?? selectedPhotos.length,
+                  etaSec: etaSeconds ?? null,
+                }),
+            }
+          );
+          renderSeconds = Number(((performance.now() - renderStart) / 1000).toFixed(1));
+          usedFallbackNotice = `Hardware encoder unavailable (${hwReason}); rendered with FFmpeg MP4.`;
+        } catch (mp4Err) {
+          if (cancelExportRef.current) {
+            setNotice('Export cancelled.');
+            return;
           }
-        );
+          const reason = mp4Err instanceof Error ? mp4Err.message : String(mp4Err);
+          encoderLabel = 'Browser WebM';
+          usedFallbackNotice = `MP4 encoders unavailable (${reason}). Switched to real-time browser recording.`;
+          setExportLabel('Exporting video (WebM fallback)');
+          setExportProgress({ pct: 0, done: 0, total: selectedPhotos.length, etaSec: null });
+          out = await renderBrowserSlideshowWebM(
+            selectedPhotos.map((p) => p.blob),
+            {
+              secondsPerImage,
+              fadeSeconds,
+              resolution,
+              musicFile,
+              musicVolume,
+              musicStartSec,
+              musicEndSec: musicFile && musicEndSec > musicStartSec ? musicEndSec : null,
+              waitIfPaused,
+              shouldCancel: () => cancelExportRef.current,
+              onProgress: (pct, done, total, etaSeconds) =>
+                setExportProgress({
+                  pct,
+                  done: done ?? 0,
+                  total: total ?? selectedPhotos.length,
+                  etaSec: etaSeconds ?? null,
+                }),
+            }
+          );
+          renderSeconds = Number(((performance.now() - renderStart) / 1000).toFixed(1));
+        }
       }
 
       if (out.cancelled) {
@@ -760,8 +802,8 @@ export function StudioView({
       triggerBlobDownload(out.blob, filename);
       setNotice(
         usedFallbackNotice
-          ? `${usedFallbackNotice} Exported ${filename} and saved to History.`
-          : `Exported seekable ${filename}${musicFile ? ' with sound' : ''}, saved to History, and started download.`
+          ? `${usedFallbackNotice} Exported ${filename} (${out.durationSeconds}s video · rendered in ${renderSeconds}s via ${encoderLabel}) and saved to History.`
+          : `Exported seekable ${filename}${musicFile ? ' with sound' : ''} (${out.durationSeconds}s video · rendered in ${renderSeconds}s via ${encoderLabel}), saved to History, and started download.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Browser video export failed.');

@@ -9,16 +9,14 @@ import {
   GitMerge,
   HardDrive,
   Images,
-  Pencil,
   Play,
   RotateCcw,
-  Scissors,
   SlidersHorizontal,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
+import { backendApi, runZipUrl } from '../api/backendClient';
 import {
   faceConstraintKey,
   mergeEngineClusters,
@@ -48,6 +46,7 @@ import {
   type BrowserSortInputItem,
   type BrowserSortProgress,
   type SortCheckpointState,
+  type SpeedProfile,
 } from '../utils/browserFaceClient';
 import {
   clearAllBrowserData,
@@ -88,6 +87,8 @@ import {
   checkOfflineReady,
 } from './PWAControls';
 import { ProgressPanel } from './ProgressPanel';
+import { ProgressiveThumb } from './ProgressiveThumb';
+import { SortedResultsBrowser } from './SortedResultsBrowser';
 
 interface PickedSortItem {
   id: string;
@@ -95,7 +96,6 @@ interface PickedSortItem {
   relPath: string;
   sourceKind: 'image' | 'pdf-page';
   blob: Blob;
-  previewUrl: string;
   sourcePdfName?: string;
 }
 
@@ -184,15 +184,9 @@ export function SortView({
   const [showSuggestedMerges, setShowSuggestedMerges] = useState(false);
   const [showReviewScreen, setShowReviewScreen] = useState(false);
   const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(true);
-  const [keepLocalCopy, setKeepLocalCopy] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('facenest_sort_keep_copy');
-      return saved === null ? true : saved === '1';
-    } catch {
-      return true;
-    }
-  });
-  const [brokenPreviewUrls, setBrokenPreviewUrls] = useState<Set<string>>(() => new Set());
+  const [speedProfile, setSpeedProfile] = useState<SpeedProfile>('responsive');
+  const [preferWebGpu, setPreferWebGpu] = useState(false);
+  const [pickedVisibleCount, setPickedVisibleCount] = useState(36);
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -232,7 +226,6 @@ export function SortView({
     }
   });
   const [renameDraft, setRenameDraft] = useState('');
-  const [showMergePicker, setShowMergePicker] = useState(false);
   const [suspiciousFlags, setSuspiciousFlags] = useState<SuspiciousMatchFlag[] | null>(null);
   const [storageInfo, setStorageInfo] = useState<StorageEstimateInfo | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -240,7 +233,6 @@ export function SortView({
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const photosInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
-  const previewUrlsRef = useRef<string[]>([]);
   const controllerRef = useRef<BrowserSortController | null>(null);
   const autoPausedByBgRef = useRef(false);
   const wasRunningRef = useRef(false);
@@ -263,25 +255,14 @@ export function SortView({
       getDraftRecord<SortDraftRecord>('sort_draft'),
       getDraftRecord<SortJobCheckpointRecord>('sort_job_checkpoint'),
     ]).then(([draft, jobCp]) => {
-      if (draft && draft.items.length > 0) {
+      if (draft) {
         const mergedDraft: SortDraftRecord = {
           ...draft,
           pendingJob: jobCp?.pendingJob ?? draft.pendingJob ?? null,
         };
-        setSavedDraft(mergedDraft);
-        // Restore settings & items silently so work is never lost after reload
-        const restored: PickedSortItem[] = draft.items.map((it) => ({
-          id: it.id,
-          name: it.name,
-          relPath: it.relPath,
-          sourceKind: it.sourceKind,
-          sourcePdfName: it.sourcePdfName,
-          blob: it.blob,
-          previewUrl: URL.createObjectURL(it.blob),
-        }));
-        previewUrlsRef.current = restored.map((r) => r.previewUrl);
-        setPickedItems(restored);
-        setCheckedIds(new Set(draft.checkedIds));
+        if (mergedDraft.pendingJob) {
+          setSavedDraft(mergedDraft);
+        }
         setSourceLabel(draft.sourceLabel);
         setMatchThreshold(draft.matchThreshold);
         setFastMode(draft.fastMode);
@@ -290,15 +271,8 @@ export function SortView({
         setIncludeGroupInPersonZip(
           typeof draft.includeGroupInPersonZip === 'boolean' ? draft.includeGroupInPersonZip : true
         );
-        if (typeof draft.keepLocalCopy === 'boolean') {
-          setKeepLocalCopy(draft.keepLocalCopy);
-        }
       }
     }).catch(() => {});
-
-    return () => {
-      for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
-    };
   }, []);
 
   // Automatically continue if the browser paused/throttled while tab was in background
@@ -315,9 +289,8 @@ export function SortView({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Persist settings updates (and optional local photo copies) to draft whenever items exist
+  // Persist settings metadata only (never store original photo copies in drafts).
   useEffect(() => {
-    if (pickedItems.length === 0) return;
     const t = window.setTimeout(() => {
       void saveDraftRecord({
         id: 'sort_draft',
@@ -328,23 +301,13 @@ export function SortView({
         crowdMode,
         retryCloseup,
         includeGroupInPersonZip,
-        keepLocalCopy,
         checkedIds: Array.from(checkedIds),
-        items: keepLocalCopy
-          ? pickedItems.map((p) => ({
-              id: p.id,
-              name: p.name,
-              relPath: p.relPath,
-              sourceKind: p.sourceKind,
-              sourcePdfName: p.sourcePdfName,
-              blob: p.blob,
-            }))
-          : [],
+        items: [],
         pendingJob: savedDraft?.pendingJob ?? null,
       }).catch(() => {});
     }, 500);
     return () => window.clearTimeout(t);
-  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, crowdMode, retryCloseup, includeGroupInPersonZip, keepLocalCopy, savedDraft?.pendingJob]);
+  }, [checkedIds, sourceLabel, matchThreshold, fastMode, crowdMode, retryCloseup, includeGroupInPersonZip, savedDraft?.pendingJob]);
 
   useEffect(() => {
     try {
@@ -362,41 +325,32 @@ export function SortView({
     setSuspiciousFlags(null);
   }, [activeRunId]);
 
-  // StrictMode-safe Object URLs for reopened runs — only rebuild when the run or its item list changes,
-  // NOT on rename/merge/split/regroup mutations (prevents blank flashing previews on phones).
-  const [runItemUrlMap, setRunItemUrlMap] = useState<Map<string, string>>(() => new Map());
-  const runItemsRef = useRef<StoredBrowserRun['items']>([]);
-  const runItemsSignature = activeBrowserRun
-    ? `${activeBrowserRun.id}:${activeBrowserRun.items.length}:${activeBrowserRun.items[0]?.id ?? ''}:${activeBrowserRun.items[activeBrowserRun.items.length - 1]?.id ?? ''}`
-    : '';
-  runItemsRef.current = activeBrowserRun?.items ?? [];
-
-  useEffect(() => {
-    if (!runItemsSignature) {
-      setRunItemUrlMap(new Map());
-      return;
+  // Map full-res picked originals (when still in memory) for sharp lightbox zoom & ZIP downloads.
+  const originalBlobById = useMemo(() => {
+    const map = new Map<string, Blob>();
+    for (const p of pickedItems) {
+      map.set(p.id, p.blob);
     }
-    const map = new Map<string, string>();
-    for (const item of runItemsRef.current) {
-      map.set(item.id, URL.createObjectURL(item.blob));
-    }
-    setRunItemUrlMap(map);
-    setBrokenPreviewUrls(new Set());
-    return () => {
-      for (const u of map.values()) URL.revokeObjectURL(u);
-    };
-  }, [runItemsSignature]);
+    return map;
+  }, [pickedItems]);
 
   const itemById = useMemo(() => {
-    const map = new Map<string, { name: string; relPath: string; blob: Blob; previewUrl: string }>();
+    const map = new Map<string, { name: string; relPath: string; blob: Blob; isThumbnailOnly?: boolean; isPreviewable?: boolean; previewError?: string }>();
     if (activeBrowserRun) {
       for (const it of activeBrowserRun.items) {
-        const u = runItemUrlMap.get(it.id) ?? '';
-        map.set(it.id, { name: it.name, relPath: it.relPath, blob: it.blob, previewUrl: u });
+        const live = originalBlobById.get(it.id);
+        map.set(it.id, {
+          name: it.name,
+          relPath: it.relPath,
+          blob: live ?? it.blob,
+          isThumbnailOnly: Boolean(it.isThumbnailOnly && !live),
+          isPreviewable: live ? true : it.isPreviewable,
+          previewError: it.previewError,
+        });
       }
     }
     return map;
-  }, [activeBrowserRun, runItemUrlMap]);
+  }, [activeBrowserRun, originalBlobById]);
 
   const groupPhotoIds = useMemo(
     () => (activeResult ? getGroupPhotoIds(activeResult) : new Set<string>()),
@@ -412,11 +366,6 @@ export function SortView({
     () => (activeResult && showReviewScreen ? findSuspiciousMatches(activeResult, matchThreshold) : []),
     [activeResult, matchThreshold, showReviewScreen]
   );
-
-  const revokePickedPreviews = (next: PickedSortItem[]) => {
-    for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
-    previewUrlsRef.current = next.map((p) => p.previewUrl);
-  };
 
   const ingestFiles = async (rawFiles: File[], fromFolder: boolean) => {
     setError(null);
@@ -445,7 +394,6 @@ export function SortView({
         relPath: rel,
         sourceKind: 'image',
         blob: file,
-        previewUrl: URL.createObjectURL(file),
       };
     });
 
@@ -478,7 +426,6 @@ export function SortView({
               relPath: `${pdfFile.name}/${page.name}`,
               sourceKind: 'pdf-page',
               blob: page.blob,
-              previewUrl: URL.createObjectURL(page.blob),
               sourcePdfName: pdfFile.name,
             });
           }
@@ -499,8 +446,8 @@ export function SortView({
       return;
     }
 
-    revokePickedPreviews(nextItems);
     setPickedItems(nextItems);
+    setPickedVisibleCount(36);
     setCheckedIds(new Set(nextItems.map((p) => p.id)));
     setSavedDraft(null);
 
@@ -650,6 +597,8 @@ export function SortView({
         sourceLabel: sourceLabel ?? `${inputItems.length} items`,
         matchThreshold,
         fastMode,
+        speedProfile,
+        preferWebGpu,
         crowdMode,
         retryCloseup,
         resumeCheckpoint: checkpoint,
@@ -942,13 +891,11 @@ export function SortView({
       }
       const next = mergeEngineClusters(activeBrowserRun.result, activeCluster.cluster_id, sourceId);
       applyBrowserMutation('Merge people', next);
-      setShowMergePicker(false);
       setNotice('Merged people together and remembered this correction.');
     } else if (activeRunId && health?.ok) {
       try {
         const res = await backendApi.mergeClusters(activeRunId, activeCluster.cluster_id, sourceId);
         onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
-        setShowMergePicker(false);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Merge failed.');
       }
@@ -984,9 +931,11 @@ export function SortView({
       : allPaths.filter((p) => !groupPhotoIds.has(p));
     const entries: Array<{ name: string; data: Uint8Array }> = [];
     const used = new Set<string>();
+    let usedThumbOnly = false;
     for (const pid of paths) {
       const rec = itemById.get(pid);
-      if (!rec) continue;
+      if (!rec || !rec.blob || rec.blob.size === 0) continue;
+      if (rec.isThumbnailOnly) usedThumbOnly = true;
       let nm = rec.name;
       let n = 1;
       while (used.has(nm.toLowerCase())) {
@@ -998,23 +947,28 @@ export function SortView({
       entries.push({ name: nm, data: new Uint8Array(await rec.blob.arrayBuffer()) });
     }
     if (entries.length === 0) {
-      setNotice(`No solo photos for ${cluster.name}. Enable "Also copy group photos to each person" to include group shots.`);
+      setNotice(`No previewable photos for ${cluster.name}. Enable "Also copy group photos to each person" or reselect originals.`);
       return;
     }
     triggerBlobDownload(createZipBlob(entries), `${sanitizeFilename(cluster.name)}.zip`);
-    setNotice(`Downloaded ${entries.length} photo(s) for ${cluster.name}.`);
+    setNotice(
+      `Downloaded ${entries.length} ${usedThumbOnly ? 'thumbnail preview(s)' : 'photo(s)'} for ${cluster.name}.` +
+        (usedThumbOnly ? ' Reselect original files above for full-resolution ZIPs.' : '')
+    );
   };
 
   const handleDownloadAllSortedZip = async (only?: unknown) => {
     if (activeBrowserRun && activeResult) {
       const entries: Array<{ name: string; data: Uint8Array }> = [];
+      let usedThumbOnly = false;
       const addFromList = async (folder: string, ids: string[]) => {
         const clean = sanitizeFolderName(folder);
         const used = new Set<string>();
         for (const pid of ids) {
           if (only instanceof Set && !only.has(pid)) continue;
           const rec = itemById.get(pid);
-          if (!rec) continue;
+          if (!rec || !rec.blob || rec.blob.size === 0) continue;
+          if (rec.isThumbnailOnly) usedThumbOnly = true;
           let nm = rec.name;
           let n = 1;
           while (used.has(nm.toLowerCase())) {
@@ -1050,13 +1004,14 @@ export function SortView({
       }
       triggerBlobDownload(createZipBlob(entries), `${sanitizeFilename(activeBrowserRun.name)}_sorted.zip`);
       setNotice(
-        `Downloaded sorted ZIP (${entries.length} files` +
+        `Downloaded sorted ZIP (${entries.length} ${usedThumbOnly ? 'thumbnail previews' : 'files'}` +
           (groupPhotoIds.size > 0
             ? includeGroupInPersonZip
               ? `, ${groupPhotoIds.size} group photo(s) in "Group photos" & each person`
               : `, ${groupPhotoIds.size} group photo(s) placed in "Group photos"`
             : '') +
-          ').'
+          ').' +
+          (usedThumbOnly ? ' Reselect original files above to export full-resolution photos.' : '')
       );
       return;
     }
@@ -1477,35 +1432,49 @@ export function SortView({
                   </span>
                 </span>
               </label>
-              <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2 border border-[var(--fn-border)] bg-[var(--fn-surface)] px-3 py-2.5 min-h-[44px]">
-                <input
-                  type="checkbox"
-                  checked={keepLocalCopy}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setKeepLocalCopy(next);
-                    try {
-                      localStorage.setItem('facenest_sort_keep_copy', next ? '1' : '0');
-                    } catch {
-                      // ignore
-                    }
-                  }}
-                  className="mt-0.5 w-4 h-4 accent-[var(--fn-accent)] shrink-0"
-                />
-                <span className="flex-1 min-w-0">
-                  <span className="font-medium flex flex-wrap items-center justify-between gap-2">
-                    <span>Keep a private local copy for refresh resume (optional)</span>
-                    <span className="text-[10px] uppercase tracking-[0.1em] text-[var(--fn-accent)]">
-                      {keepLocalCopy ? 'ON · Instant resume' : 'OFF · Saves phone storage'}
-                    </span>
+              <div className="sm:col-span-2 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium">Sorting speed</span>
+                  <div className="inline-flex border border-[var(--fn-border)] bg-[var(--fn-card)] p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setSpeedProfile('responsive')}
+                      className={`px-3 py-1.5 min-h-[34px] font-medium cursor-pointer fn-transition ${
+                        speedProfile === 'responsive'
+                          ? 'bg-[var(--fn-ink)] text-[var(--fn-bg)]'
+                          : 'text-[var(--fn-muted)] hover:text-[var(--fn-ink)]'
+                      }`}
+                    >
+                      Keep my device responsive
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSpeedProfile('fast')}
+                      className={`px-3 py-1.5 min-h-[34px] font-medium cursor-pointer fn-transition ${
+                        speedProfile === 'fast'
+                          ? 'bg-[var(--fn-accent)] text-[var(--fn-accent-ink)]'
+                          : 'text-[var(--fn-muted)] hover:text-[var(--fn-ink)]'
+                      }`}
+                    >
+                      Fast
+                    </button>
+                  </div>
+                </div>
+                <label className="flex items-start gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={preferWebGpu}
+                    onChange={(e) => setPreferWebGpu(e.target.checked)}
+                    className="mt-0.5 accent-[var(--fn-accent)]"
+                  />
+                  <span className="text-[var(--fn-muted)]">
+                    <span className="text-[var(--fn-ink)] font-medium">Try graphics acceleration</span> — falls back automatically to CPU if it errors or finds no faces.
                   </span>
-                  <span className="text-xs text-[var(--fn-muted)] block mt-0.5">
-                    {keepLocalCopy
-                      ? 'Saves selected photos privately in browser storage so refreshing resumes immediately.'
-                      : 'Saves only your progress & settings; turn off on low-storage phones and reselect photos after refresh.'}
-                  </span>
-                </span>
-              </label>
+                </label>
+                <p className="text-[11px] text-[var(--fn-muted)] pt-1 border-t border-[var(--fn-border)]">
+                  FaceNest never stores copies of original photos — only your results and small preview thumbnails are kept so previews stay visible after reload and in History.
+                </p>
+              </div>
               {acceleratorReady && (
                 <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
                   <input
@@ -1613,8 +1582,8 @@ export function SortView({
                   </button>
                 </div>
               </div>
-              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 max-h-64 overflow-y-auto">
-                {pickedItems.slice(0, 120).map((p) => {
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 max-h-72 overflow-y-auto">
+                {pickedItems.slice(0, pickedVisibleCount).map((p) => {
                   const isChecked = checkedIds.has(p.id);
                   return (
                     <button
@@ -1625,25 +1594,14 @@ export function SortView({
                         isChecked ? 'border-[var(--fn-accent)]' : 'border-[var(--fn-border)] opacity-55'
                       }`}
                     >
-                      {brokenPreviewUrls.has(p.previewUrl) ? (
-                        <div className="aspect-square w-full bg-[var(--fn-surface)] flex items-center justify-center p-1 text-[9px] text-[var(--fn-muted)] text-center break-all">
-                          {p.name}
-                        </div>
-                      ) : (
-                        <img
-                          src={p.previewUrl}
-                          alt={p.name}
-                          decoding="async"
-                          onError={() =>
-                            setBrokenPreviewUrls((prev) => {
-                              const next = new Set(prev);
-                              next.add(p.previewUrl);
-                              return next;
-                            })
-                          }
-                          className="aspect-square w-full object-cover"
+                      <div className="aspect-square w-full overflow-hidden">
+                        <ProgressiveThumb
+                          blob={p.blob}
+                          name={p.name}
+                          mimeType={p.blob.type}
+                          compact
                         />
-                      )}
+                      </div>
                       {p.sourceKind === 'pdf-page' && (
                         <span className="absolute bottom-1 left-1 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[9px] px-1 uppercase tracking-wider">
                           PDF
@@ -1658,6 +1616,17 @@ export function SortView({
                   );
                 })}
               </div>
+              {pickedItems.length > pickedVisibleCount && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setPickedVisibleCount((c) => Math.min(pickedItems.length, c + 36))}
+                    className="px-3.5 py-2 min-h-[38px] border border-[var(--fn-border)] text-xs font-medium cursor-pointer"
+                  >
+                    Show more ({pickedItems.length - pickedVisibleCount} remaining)
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -2007,141 +1976,6 @@ export function SortView({
             </div>
           )}
 
-          {/* Dedicated Review Uncertain Matches & Unclear Faces Screen */}
-          {showReviewScreen && activeBrowserRun && (
-            <div className="fn-card p-5 space-y-5 border-l-2 border-[var(--fn-accent)]">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fn-border)] pb-3">
-                <div>
-                  <h3 className="fn-serif text-2xl font-medium">Review uncertain matches &amp; blurry faces</h3>
-                  <p className="text-xs text-[var(--fn-muted)]">
-                    Blurry, tiny, low-confidence, or ambiguous faces stay in Review instead of guessing. Assign them once and FaceNest remembers.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowReviewScreen(false)}
-                  className="px-3 py-1.5 border border-[var(--fn-border)] text-xs cursor-pointer"
-                >
-                  Close review
-                </button>
-              </div>
-
-              <div className="space-y-3">
-                <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)]">
-                  Review faces ({activeResult.review_faces.length})
-                </p>
-                {activeResult.review_faces.length === 0 ? (
-                  <p className="text-xs text-[var(--fn-muted)]">No blurry or unclear faces left to review.</p>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {activeResult.review_faces.map((face) => {
-                      const rec = itemById.get(face.photo_path);
-                      const src = rec?.previewUrl || '';
-                      const label = rec?.name || face.photo_path;
-                      return (
-                        <div key={face.face_id} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 text-xs space-y-2">
-                          <div className="flex items-center gap-2.5">
-                            {src && (
-                              <img decoding="async" src={src} alt={label} className="w-14 h-14 object-cover shrink-0 border border-[var(--fn-border)]" />
-                            )}
-                            <div className="min-w-0">
-                              <p className="font-medium truncate">{label}</p>
-                              <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
-                                Sharpness {face.blur_score.toFixed(0)} · Confidence {(face.det_score * 100).toFixed(0)}%
-                              </p>
-                              <p className="text-[10px] text-[var(--fn-accent)]">
-                                {face.blur_score < 45
-                                  ? 'Blurry face — kept in Review'
-                                  : face.det_score < 0.55
-                                    ? 'Low confidence — kept in Review'
-                                    : face.face_size_px < 40
-                                      ? 'Very small face — kept in Review'
-                                      : 'Ambiguous match — kept in Review'}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {activeResult.clusters.slice(0, 4).map((c) => (
-                              <button
-                                key={c.cluster_id}
-                                type="button"
-                                onClick={() => handleAssignUnclearFace(face.face_id, c.cluster_id)}
-                                className="px-2 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-[10px] cursor-pointer"
-                              >
-                                Assign: {c.name}
-                              </button>
-                            ))}
-                            <button
-                              type="button"
-                              onClick={() => handleAssignUnclearFace(face.face_id, '__new__')}
-                              className="px-2 py-1 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[10px] cursor-pointer"
-                            >
-                              New person
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-3 pt-3 border-t border-[var(--fn-border)]">
-                <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)]">
-                  Uncertain assigned matches ({reviewUncertainFlags.length})
-                </p>
-                {reviewUncertainFlags.length === 0 ? (
-                  <p className="text-xs text-[var(--fn-muted)]">No uncertain matches detected among assigned people.</p>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    {reviewUncertainFlags.map((flag) => {
-                      const src = itemById.get(flag.photoPath)?.previewUrl || '';
-                      const label = itemById.get(flag.photoPath)?.name || flag.photoPath;
-                      return (
-                        <div key={`rv-${flag.faceId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
-                          {src && <img decoding="async" src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <p className="font-medium truncate">{label}</p>
-                            <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
-                            <div className="flex flex-wrap gap-1.5">
-                              {flag.closestOtherClusterId && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const next = moveFaceToCluster(
-                                      activeBrowserRun.result,
-                                      flag.clusterId,
-                                      flag.closestOtherClusterId!,
-                                      flag.faceId
-                                    );
-                                    applyBrowserMutation(`Move face to ${flag.closestOtherClusterName}`, next);
-                                  }}
-                                  className="px-2 py-0.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium cursor-pointer"
-                                >
-                                  Move to {flag.closestOtherClusterName}
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const next = splitFaceToNewCluster(activeBrowserRun.result, flag.clusterId, flag.faceId);
-                                  applyBrowserMutation('Split uncertain face', next);
-                                }}
-                                className="px-2 py-0.5 border border-[var(--fn-border)] bg-[var(--fn-card)] text-[10px] cursor-pointer"
-                              >
-                                Split out
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
           {/* Wrong-Match Check Report */}
           {suspiciousFlags && (
             <div className="fn-card p-4 space-y-3 border-l-2 border-[var(--fn-accent)]">
@@ -2171,11 +2005,18 @@ export function SortView({
               {suspiciousFlags.length > 0 && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                   {suspiciousFlags.map((flag) => {
-                    const src = itemById.get(flag.photoPath)?.previewUrl || '';
-                    const label = itemById.get(flag.photoPath)?.name || flag.photoPath;
+                    const rec = itemById.get(flag.photoPath);
+                    const label = rec?.name || flag.photoPath;
                     return (
                       <div key={`${flag.faceId}-${flag.clusterId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
-                        {src && <img decoding="async" src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
+                        <div className="w-12 h-12 shrink-0 border border-[var(--fn-border)] overflow-hidden">
+                          <ProgressiveThumb
+                            blob={rec?.isPreviewable === false ? null : rec?.blob}
+                            name={label}
+                            knownError={rec?.isPreviewable === false ? rec.previewError : null}
+                            compact
+                          />
+                        </div>
                         <div className="min-w-0 flex-1 space-y-1">
                           <p className="font-medium truncate">{label}</p>
                           <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
@@ -2254,250 +2095,82 @@ export function SortView({
             </div>
           )}
 
-          {/* People Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3 sm:gap-4">
-            {activeResult.clusters.map((cluster) => {
-              const firstPath = cluster.photo_paths?.[0];
-              const thumbSrc = firstPath
-                ? itemById.get(firstPath)?.previewUrl || (health?.ok ? mediaUrl(firstPath) : '')
-                : '';
-              const canShowImg = Boolean(thumbSrc && !brokenPreviewUrls.has(thumbSrc));
-              const isSelected = activeCluster?.cluster_id === cluster.cluster_id;
-              return (
-                <button
-                  key={cluster.cluster_id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedClusterId(cluster.cluster_id);
-                    setShowMergePicker(false);
-                  }}
-                  className={`text-left border p-2 fn-transition cursor-pointer min-w-0 ${
-                    isSelected
-                      ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
-                      : 'border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-ink)]'
-                  }`}
-                >
-                  <div className="aspect-[4/5] bg-[var(--fn-surface)] overflow-hidden mb-2 flex items-center justify-center">
-                    {canShowImg ? (
-                      <img
-                        src={thumbSrc}
-                        alt={cluster.name}
-                        decoding="async"
-                        className="w-full h-full object-cover"
-                        onError={() =>
-                          setBrokenPreviewUrls((prev) => {
-                            const next = new Set(prev);
-                            next.add(thumbSrc);
-                            return next;
-                          })
-                        }
-                      />
-                    ) : (
-                      <span className="fn-serif text-xl text-[var(--fn-muted)]">
-                        {cluster.name.slice(0, 2).toUpperCase()}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs font-medium truncate">{cluster.name}</p>
-                  <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
-                    {cluster.photo_count ?? cluster.photo_paths?.length ?? cluster.face_ids.length} item(s)
-                  </p>
-                </button>
-              );
-            })}
-          </div>
+          {/* Sorted Results Browser: People cards + Group/Review/No Face cards + Progressive Grids + Full-screen Lightbox */}
+          <SortedResultsBrowser
+            activeResult={activeResult}
+            activeBrowserRun={activeBrowserRun}
+            backendOnline={Boolean(health?.ok)}
+            groupPhotoIds={groupPhotoIds}
+            originalBlobById={originalBlobById}
+            selectedClusterId={selectedClusterId}
+            onSelectClusterId={setSelectedClusterId}
+            renameDraft={renameDraft}
+            onChangeRenameDraft={setRenameDraft}
+            onRenameSelected={() => void handleRenameSelected()}
+            onMergeIntoSelected={(sourceId) => void handleMergeIntoSelected(sourceId)}
+            onDownloadPersonZip={(clusterId) => void handleDownloadPersonZip(clusterId)}
+            onSplitPhoto={handleSplitPhoto}
+            onAssignReviewFace={handleAssignUnclearFace}
+            forceReviewOpen={showReviewScreen}
+            onReviewClose={() => setShowReviewScreen(false)}
+          />
 
-          {/* Selected Person Detail — Always-visible list of ALL people beside Rename & Merge */}
-          {activeCluster && (
-            <div className="fn-card p-4 sm:p-5">
-              <div className="flex flex-col lg:flex-row gap-5">
-                {/* All People Sidebar (always visible beside Rename and Merge) */}
-                <div className="lg:w-64 xl:w-72 shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--fn-border)] pb-4 lg:pb-0 lg:pr-4 space-y-2">
-                  <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
-                    <span>All people ({activeResult.clusters.length})</span>
-                  </div>
-                  <div className="max-h-56 lg:max-h-[420px] overflow-y-auto space-y-1 pr-1">
-                    {activeResult.clusters.map((c) => {
-                      const cFirst = c.photo_paths?.[0];
-                      const cThumb = cFirst
-                        ? itemById.get(cFirst)?.previewUrl || (health?.ok ? mediaUrl(cFirst) : '')
-                        : '';
-                      const cOk = Boolean(cThumb && !brokenPreviewUrls.has(cThumb));
-                      const selected = c.cluster_id === activeCluster.cluster_id;
-                      const count = c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length;
-                      return (
-                        <button
-                          key={c.cluster_id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedClusterId(c.cluster_id);
-                            setShowMergePicker(false);
-                          }}
-                          className={`w-full min-h-[44px] flex items-center gap-2.5 p-2 text-left border fn-transition cursor-pointer ${
-                            selected
-                              ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
-                              : 'border-transparent hover:border-[var(--fn-border)] bg-transparent'
-                          }`}
-                        >
-                          <div className="w-9 h-9 shrink-0 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden flex items-center justify-center">
-                            {cOk ? (
-                              <img
-                                src={cThumb}
-                                alt=""
-                                decoding="async"
-                                className="w-full h-full object-cover"
-                                onError={() =>
-                                  setBrokenPreviewUrls((prev) => {
-                                    const next = new Set(prev);
-                                    next.add(cThumb);
-                                    return next;
-                                  })
-                                }
-                              />
-                            ) : (
-                              <span className="text-[10px] font-medium text-[var(--fn-muted)]">
-                                {c.name.slice(0, 2).toUpperCase()}
-                              </span>
-                            )}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-medium truncate">{c.name}</p>
-                            <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
-                              {count} item(s)
-                            </p>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Right Pane: Rename, Merge (with visible inline list), ZIP, and Photos */}
-                <div className="flex-1 min-w-0 space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[var(--fn-border)]">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="text"
-                        value={renameDraft}
-                        onChange={(e) => setRenameDraft(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && handleRenameSelected()}
-                        aria-label="Person name"
-                        className="bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-2 text-sm font-medium min-w-[160px] flex-1 sm:flex-none min-h-[42px]"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleRenameSelected}
-                        className="px-3.5 py-2 min-h-[42px] bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Pencil className="w-3.5 h-3.5" /> Rename
-                      </button>
-                      {activeResult.clusters.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => setShowMergePicker((s) => !s)}
-                          className={`px-3.5 py-2 min-h-[42px] border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
-                            showMergePicker
-                              ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)]'
-                              : 'border-[var(--fn-border)] hover:border-[var(--fn-ink)]'
-                          }`}
-                        >
-                          <GitMerge className="w-3.5 h-3.5" /> Merge
-                        </button>
-                      )}
-                    </div>
-
-                    {activeBrowserRun && (
-                      <button
-                        type="button"
-                        onClick={() => handleDownloadPersonZip(activeCluster.cluster_id)}
-                        className="px-3.5 py-2 min-h-[42px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
-                      >
-                        <Download className="w-3.5 h-3.5" /> ZIP for {activeCluster.name}
-                      </button>
-                    )}
-                  </div>
-
-                  {showMergePicker && activeResult.clusters.length > 1 && (
-                    <div className="bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 space-y-2">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium">Tap a person to merge into {activeCluster.name}:</span>
-                        <button
-                          type="button"
-                          onClick={() => setShowMergePicker(false)}
-                          className="text-[var(--fn-muted)] cursor-pointer p-1"
-                          aria-label="Close merge picker"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
+          {/* Uncertain assigned matches panel (when Review is toggled open) */}
+          {showReviewScreen && activeBrowserRun && reviewUncertainFlags.length > 0 && (
+            <div className="fn-card p-4 space-y-3 border-l-2 border-[var(--fn-accent)]">
+              <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)]">
+                Uncertain assigned matches ({reviewUncertainFlags.length})
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {reviewUncertainFlags.map((flag) => {
+                  const rec = itemById.get(flag.photoPath);
+                  const label = rec?.name || flag.photoPath;
+                  return (
+                    <div key={`rv-${flag.faceId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
+                      <div className="w-12 h-12 shrink-0 border border-[var(--fn-border)] overflow-hidden">
+                        <ProgressiveThumb
+                          blob={rec?.isPreviewable === false ? null : rec?.blob}
+                          name={label}
+                          knownError={rec?.isPreviewable === false ? rec.previewError : null}
+                          compact
+                        />
                       </div>
-                      <div className="flex flex-wrap gap-2">
-                        {activeResult.clusters
-                          .filter((c) => c.cluster_id !== activeCluster.cluster_id)
-                          .map((c) => (
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="font-medium truncate">{label}</p>
+                        <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {flag.closestOtherClusterId && (
                             <button
-                              key={c.cluster_id}
                               type="button"
-                              onClick={() => handleMergeIntoSelected(c.cluster_id)}
-                              className="px-3 py-2 min-h-[38px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-xs font-medium cursor-pointer"
+                              onClick={() => {
+                                const next = moveFaceToCluster(
+                                  activeBrowserRun.result,
+                                  flag.clusterId,
+                                  flag.closestOtherClusterId!,
+                                  flag.faceId
+                                );
+                                applyBrowserMutation(`Move face to ${flag.closestOtherClusterName}`, next);
+                              }}
+                              className="px-2 py-0.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium cursor-pointer"
                             >
-                              {c.name} ({c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length})
+                              Move to {flag.closestOtherClusterName}
                             </button>
-                          ))}
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = splitFaceToNewCluster(activeBrowserRun.result, flag.clusterId, flag.faceId);
+                              applyBrowserMutation('Split uncertain face', next);
+                            }}
+                            className="px-2 py-0.5 border border-[var(--fn-border)] bg-[var(--fn-card)] text-[10px] cursor-pointer"
+                          >
+                            Split out
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  )}
-
-                  {(activeCluster.photo_paths?.length ?? 0) > 0 && (
-                    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2.5">
-                      {(activeCluster.photo_paths ?? []).slice(0, 48).map((pid) => {
-                        const src = itemById.get(pid)?.previewUrl || (health?.ok ? mediaUrl(pid) : '');
-                        const ok = Boolean(src && !brokenPreviewUrls.has(src));
-                        const label = itemById.get(pid)?.name || pid;
-                        const isGroup = groupPhotoIds.has(pid);
-                        return (
-                          <div key={pid} className="group relative border border-[var(--fn-border)] bg-[var(--fn-surface)] min-w-0">
-                            <div className="aspect-square overflow-hidden relative flex items-center justify-center">
-                              {ok ? (
-                                <img
-                                  src={src}
-                                  alt={label}
-                                  decoding="async"
-                                  className="w-full h-full object-cover"
-                                  onError={() =>
-                                    setBrokenPreviewUrls((prev) => {
-                                      const next = new Set(prev);
-                                      next.add(src);
-                                      return next;
-                                    })
-                                  }
-                                />
-                              ) : (
-                                <span className="text-[10px] p-2 block text-center break-all text-[var(--fn-muted)]">
-                                  {label}
-                                </span>
-                              )}
-                              {isGroup && (
-                                <span className="absolute bottom-1 left-1 bg-[var(--fn-ink)]/85 text-[var(--fn-bg)] text-[9px] px-1 uppercase tracking-wider">
-                                  Group
-                                </span>
-                              )}
-                            </div>
-                            {activeBrowserRun && (activeCluster.photo_paths?.length ?? 0) > 1 && (
-                              <button
-                                type="button"
-                                onClick={() => handleSplitPhoto(activeCluster.cluster_id, pid)}
-                                title="Split this photo into a new person"
-                                className="w-full py-1.5 min-h-[34px] text-[10px] border-t border-[var(--fn-border)] bg-[var(--fn-card)] hover:text-[var(--fn-accent)] inline-flex items-center justify-center gap-1 cursor-pointer"
-                              >
-                                <Scissors className="w-2.5 h-2.5" /> Split
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                  );
+                })}
               </div>
             </div>
           )}

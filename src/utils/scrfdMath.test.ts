@@ -33,6 +33,12 @@ import {
   renameEngineCluster,
   splitFaceToNewCluster,
 } from '../engine/facenestEngine';
+import {
+  getUnpreviewableReason,
+  isHeicFileOrName,
+  isRawOrTiffName,
+  normalizeBbox,
+} from './previewUtils';
 import type { EngineImportResult } from '../types/facenest';
 
 test('estimateSimilarityTransform recovers exact translation and scale', () => {
@@ -648,6 +654,108 @@ test('Extras analytics work consistently after both photo sorting and video fram
     }
   }
 });
+
+test('previewUtils detects HEIC/RAW formats, explains failures clearly, and normalizes face bboxes', () => {
+  assert.equal(isHeicFileOrName({ name: 'IMG_1024.HEIC' }), true);
+  assert.equal(isHeicFileOrName({ name: 'photo.heif' }), true);
+  assert.equal(isHeicFileOrName({ name: 'photo.bin', mimeType: 'image/heic' }), true);
+  assert.equal(isHeicFileOrName({ name: 'photo.jpg', mimeType: 'image/jpeg' }), false);
+
+  assert.equal(isRawOrTiffName({ name: 'DSC_0001.CR2' }), true);
+  assert.equal(isRawOrTiffName({ name: 'scan.tiff' }), true);
+  assert.equal(isRawOrTiffName({ name: 'photo.webp' }), false);
+
+  const heicMsg = getUnpreviewableReason('IMG_1024.HEIC', 'image/heic', true);
+  assert.match(heicMsg, /HEIC/i);
+  assert.match(heicMsg, /JPG/i);
+
+  const rawMsg = getUnpreviewableReason('DSC_0001.DNG', 'application/octet-stream', false);
+  assert.match(rawMsg, /RAW|TIFF/i);
+
+  const norm = normalizeBbox([100, 50, 300, 250], 1000, 500);
+  assert.deepEqual(norm, [0.1, 0.1, 0.3, 0.5]);
+
+  const clamped = normalizeBbox([-20, 0, 1200, 600], 1000, 500);
+  assert.deepEqual(clamped, [0, 0, 1, 1]);
+
+  assert.equal(normalizeBbox([10, 10, 5, 50], 1000, 500), undefined);
+  assert.equal(normalizeBbox(undefined, 1000, 500), undefined);
+});
+
+test('matchSelfieEmbedding matches against every face in a group photo and returns bbox metadata', () => {
+  const run: EngineImportResult = {
+    run_id: 'r_selfie_group',
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 2,
+    clusters: [
+      { cluster_id: 'c1', name: 'Neha', is_named: true, face_ids: ['f_left', 'f_solo'], centroid: [0.5, 0.5, 0] },
+      { cluster_id: 'c2', name: 'Vikram', is_named: true, face_ids: ['f_right'], centroid: [0, 1, 0] },
+    ],
+    all_faces: [
+      // Group photo with 3 faces: target person is the 2nd face (middle)
+      {
+        face_id: 'f_left',
+        photo_path: 'group.jpg',
+        bbox: [20, 40, 120, 140],
+        bbox_norm: [0.02, 0.08, 0.12, 0.28],
+        det_score: 0.95,
+        blur_score: 180,
+        face_size_px: 100,
+        embedding: [0, 1, 0],
+      },
+      {
+        face_id: 'f_mid',
+        photo_path: 'group.jpg',
+        bbox: [400, 60, 520, 180],
+        bbox_norm: [0.4, 0.12, 0.52, 0.36],
+        det_score: 0.94,
+        blur_score: 175,
+        face_size_px: 120,
+        embedding: [0.99, 0.1, 0],
+      },
+      {
+        face_id: 'f_right',
+        photo_path: 'group.jpg',
+        bbox: [780, 50, 880, 150],
+        bbox_norm: [0.78, 0.1, 0.88, 0.3],
+        det_score: 0.93,
+        blur_score: 160,
+        face_size_px: 100,
+        embedding: [0, 0, 1],
+      },
+      // Solo photo with 1 face
+      {
+        face_id: 'f_solo',
+        photo_path: 'solo.jpg',
+        bbox: [100, 100, 300, 300],
+        bbox_norm: [0.1, 0.1, 0.3, 0.3],
+        det_score: 0.96,
+        blur_score: 210,
+        face_size_px: 200,
+        embedding: [0.95, 0.31, 0],
+      },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+
+  const out = matchSelfieEmbedding([1, 0, 0], run, 0.45);
+  assert.equal(out.usedFallback, false);
+  assert.equal(out.matches.length, 2);
+  assert.equal(out.matches[0].photo_path, 'group.jpg');
+  assert.equal(out.matches[0].matched_face_id, 'f_mid');
+  assert.deepEqual(out.matches[0].bbox, [400, 60, 520, 180]);
+  assert.deepEqual(out.matches[0].bbox_norm, [0.4, 0.12, 0.52, 0.36]);
+  assert.equal(out.matches[0].total_faces_in_photo, 3);
+  assert.ok(out.matches[0].similarity > 0.98);
+  assert.equal(out.matches[1].photo_path, 'solo.jpg');
+  assert.equal(out.matches[1].total_faces_in_photo, 1);
+});
+
 
 
 
