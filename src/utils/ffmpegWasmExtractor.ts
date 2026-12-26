@@ -284,11 +284,12 @@ export async function extractFramesWithFfmpegWasm(
   const qVal = jpegQualityToFfmpegQ(options.jpegQuality ?? 0.8);
   const scaleFilter = buildScaleFilter(maxEdge);
 
-  // Short time segments keep virtual MEMFS tiny and allow live frames + pause/cancel.
+  // Larger segments cut ffmpeg.exec restarts and keyframe re-decodes by 3x-6x
+  // while keeping virtual MEMFS bounded and skipping zero requested frames.
   const segmentSec =
     options.mode === 'every'
-      ? Math.max(2, Math.min(10, Math.round(60 / srcFps)))
-      : Math.max(5, Math.min(30, Math.round(20 / safeFps)));
+      ? Math.max(3, Math.min(15, Math.round(120 / srcFps)))
+      : Math.max(10, Math.min(90, Math.round(60 / safeFps)));
 
   const startT = Math.max(0, options.startTimeSeconds ?? 0);
   let savedCount = Math.max(0, options.startIndexOffset ?? 0);

@@ -17,6 +17,7 @@ import {
   formatDuration,
   generateCrowdTiles,
   groupUnreadableFiles,
+  hydrateClusterPhotoPaths,
   invertAffine2x3,
   isPlausibleHumanFaceDetection,
   isValidFaceCacheEntry,
@@ -25,6 +26,7 @@ import {
   remapDetectionToImage,
   type ScrfdDetection,
 } from './scrfdMath';
+import { findSuspiciousMatches, moveAllFlaggedFaces } from './suspiciousMatches';
 import {
   clusterByAverageLink,
   mergeEngineClusters,
@@ -544,6 +546,107 @@ test('groupUnreadableFiles collapses many identical errors into one summary entr
   assert.equal(grouped[1].count, 2);
   assert.equal(grouped[0].paths.length, 200);
   assert.deepEqual(grouped[1].paths, ['bad_a.jpg', 'bad_b.jpg']);
+});
+
+test('moveAllFlaggedFaces moves valid matches atomically, blocks same-photo collisions, and supports single Undo', () => {
+  const original: EngineImportResult = {
+    run_id: 'r_move_all',
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 4,
+    clusters: [
+      { cluster_id: 'p1', name: 'Aarav', is_named: true, face_ids: ['f1', 'f2', 'f3'], centroid: [1, 0, 0] },
+      { cluster_id: 'p2', name: 'Meera', is_named: true, face_ids: ['f4', 'f5'], centroid: [0, 1, 0] },
+    ],
+    all_faces: [
+      { face_id: 'f1', photo_path: 'img1.jpg', det_score: 0.95, blur_score: 140, face_size_px: 120, embedding: [1, 0, 0] },
+      { face_id: 'f2', photo_path: 'img2.jpg', det_score: 0.94, blur_score: 135, face_size_px: 115, embedding: [0.99, 0.14, 0] },
+      // Misplaced Meera face on img3.jpg (safe to move to Meera)
+      { face_id: 'f3', photo_path: 'img3.jpg', det_score: 0.92, blur_score: 120, face_size_px: 110, embedding: [0.05, 0.99, 0] },
+      { face_id: 'f4', photo_path: 'img4.jpg', det_score: 0.93, blur_score: 125, face_size_px: 112, embedding: [0, 1, 0] },
+      // Same photo as f1, mistakenly in Meera and closer to Aarav -> MUST be skipped to preserve same-photo rule
+      { face_id: 'f5', photo_path: 'img1.jpg', det_score: 0.9, blur_score: 118, face_size_px: 108, embedding: [0.98, 0.19, 0] },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+
+  const snapshot = structuredClone(original);
+  const flags = findSuspiciousMatches(original, 0.45);
+  assert.ok(flags.some((f) => f.faceId === 'f3' && f.closestOtherClusterId === 'p2'));
+  assert.ok(flags.some((f) => f.faceId === 'f5' && f.closestOtherClusterId === 'p1'));
+
+  const batch = moveAllFlaggedFaces(original, flags);
+  assert.equal(batch.movedCount, 1);
+  assert.equal(batch.skippedSamePhotoCount, 1);
+
+  const hydrated = hydrateClusterPhotoPaths(batch.result.clusters, batch.result.all_faces ?? []);
+  const p1 = hydrated.find((c) => c.cluster_id === 'p1')!;
+  const p2 = hydrated.find((c) => c.cluster_id === 'p2')!;
+  assert.deepEqual(p1.face_ids.sort(), ['f1', 'f2']);
+  assert.deepEqual(p2.face_ids.sort(), ['f3', 'f4', 'f5']);
+  assert.equal(p1.photo_count, 2);
+  assert.equal(p2.photo_count, 3);
+
+  // Single Undo restores original unmodified snapshot identically
+  assert.deepEqual(snapshot.clusters, original.clusters);
+});
+
+test('Extras analytics work consistently after both photo sorting and video frame sorting', () => {
+  const buildRun = (prefix: string): EngineImportResult => {
+    const raw: EngineImportResult = {
+      run_id: `r_${prefix}`,
+      input_dir: prefix,
+      output_dir: 'out',
+      similarity_threshold: 0.45,
+      total_images_scanned: 3,
+      clusters: [
+        { cluster_id: 'c1', name: 'Person 1', is_named: false, face_ids: ['f1', 'f2'], centroid: [1, 0] },
+        { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['f3', 'f4'], centroid: [0, 1] },
+      ],
+      all_faces: [
+        { face_id: 'f1', photo_path: `${prefix}_00001.jpg`, det_score: 0.96, blur_score: 180, face_size_px: 120, embedding: [1, 0] },
+        { face_id: 'f2', photo_path: `${prefix}_00002.jpg`, det_score: 0.86, blur_score: 35, face_size_px: 95, embedding: [0.99, 0.14] },
+        { face_id: 'f3', photo_path: `${prefix}_00001.jpg`, det_score: 0.93, blur_score: 150, face_size_px: 110, embedding: [0, 1] },
+        { face_id: 'f4', photo_path: `${prefix}_00003.jpg`, det_score: 0.91, blur_score: 130, face_size_px: 105, embedding: [0.1, 0.99] },
+      ],
+      review_faces: [],
+      no_face_paths: [],
+      unreadable_files: [],
+      copy_actions: [],
+    };
+    return { ...raw, clusters: hydrateClusterPhotoPaths(raw.clusters, raw.all_faces ?? []) };
+  };
+
+  for (const kind of ['photo', 'frame'] as const) {
+    const run = buildRun(kind);
+    // Selfie search
+    const selfie = matchSelfieEmbedding([1, 0], run, 0.45);
+    assert.equal(selfie.matchedClusters.length, 1);
+    assert.equal(selfie.matches.length, 2);
+    // Best shots, together albums, blur
+    assert.ok(computeBestShots(run).length >= 2);
+    assert.equal(computeTogetherAlbums(run).length, 1);
+    assert.equal(findBlurryPhotosInResult(run, 75).length, 1);
+    // Rename & merge preserve photo_count / photo_paths
+    const renamed = renameEngineCluster(run, 'c1', 'Kiran');
+    assert.equal(renamed.clusters.find((c) => c.cluster_id === 'c1')?.name, 'Kiran');
+    const mergedRaw = mergeEngineClusters(renamed, 'c1', 'c2');
+    const merged = hydrateClusterPhotoPaths(mergedRaw.clusters, mergedRaw.all_faces ?? []);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].face_ids.length, 4);
+    assert.equal(merged[0].photo_count, 3);
+    // Timeline works for video frames
+    if (kind === 'frame') {
+      const tl = computeVideoTimelines(run, 1);
+      assert.equal(tl.length, 2);
+      assert.equal(tl[0].total_frames_present, 2);
+      assert.equal(tl[1].total_frames_present, 2);
+    }
+  }
 });
 
 

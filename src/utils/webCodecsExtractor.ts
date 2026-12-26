@@ -422,8 +422,9 @@ export async function extractMp4FramesWithWebCodecs(
     readyReject = rej;
   });
 
-  let canvas: HTMLCanvasElement | null = null;
-  let ctx: CanvasRenderingContext2D | null = null;
+  const canvasPool: HTMLCanvasElement[] = [];
+  let frameWidth = 0;
+  let frameHeight = 0;
   let decoder: VideoDecoder | null = null;
   const startT = Math.max(0, options.startTimeSeconds ?? 0);
   let savedCount = Math.max(0, options.startIndexOffset ?? 0);
@@ -433,9 +434,31 @@ export async function extractMp4FramesWithWebCodecs(
   let frameWriteChain = Promise.resolve();
   let pendingWriteCount = 0;
 
+  const acquireCanvas = (w: number, h: number): HTMLCanvasElement => {
+    const reused = canvasPool.pop();
+    if (reused) {
+      if (reused.width !== w) reused.width = w;
+      if (reused.height !== h) reused.height = h;
+      return reused;
+    }
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    return c;
+  };
+
+  const releaseCanvas = (c: HTMLCanvasElement) => {
+    if (canvasPool.length < 4 && !cancelled) {
+      canvasPool.push(c);
+    } else {
+      c.width = 0;
+      c.height = 0;
+    }
+  };
+
   const waitBackpressure = async () => {
-    while (pendingWriteCount >= 8 && !cancelled && !decodeError) {
-      await new Promise((r) => window.setTimeout(r, 10));
+    while (pendingWriteCount >= 4 && !cancelled && !decodeError) {
+      await new Promise((r) => window.setTimeout(r, 8));
     }
   };
 
@@ -492,31 +515,33 @@ export async function extractMp4FramesWithWebCodecs(
             while (nextTargetTime <= tSec + 0.0005) nextTargetTime += targetStepSec;
           }
 
-          if (!canvas) {
+          if (!frameWidth || !frameHeight) {
             const w = videoFrame.displayWidth || videoFrame.codedWidth || 640;
             const h = videoFrame.displayHeight || videoFrame.codedHeight || 360;
             const scale = maxEdge > 0 ? Math.min(1, maxEdge / Math.max(w, h)) : 1;
-            canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(w * scale));
-            canvas.height = Math.max(1, Math.round(h * scale));
-            ctx = canvas.getContext('2d');
+            frameWidth = Math.max(1, Math.round(w * scale));
+            frameHeight = Math.max(1, Math.round(h * scale));
           }
 
-          if (!ctx || !canvas) {
+          // Snapshot each kept frame into its own canvas so subsequent VideoDecoder
+          // callbacks cannot overwrite pixels before async toBlob() finishes.
+          const frameCanvas = acquireCanvas(frameWidth, frameHeight);
+          const frameCtx = frameCanvas.getContext('2d');
+          if (!frameCtx) {
+            releaseCanvas(frameCanvas);
             videoFrame.close();
             return;
           }
-          ctx.drawImage(videoFrame, 0, 0, canvas.width, canvas.height);
+          frameCtx.drawImage(videoFrame, 0, 0, frameWidth, frameHeight);
           videoFrame.close();
 
-          const localCanvas = canvas;
           const idx = ++savedCount;
           pendingWriteCount += 1;
           frameWriteChain = frameWriteChain
             .then(async () => {
               if (cancelled) return;
               const blob = await new Promise<Blob | null>((resolve) =>
-                localCanvas.toBlob(resolve, 'image/jpeg', jpegQuality)
+                frameCanvas.toBlob(resolve, 'image/jpeg', jpegQuality)
               );
               if (blob && !cancelled) {
                 const expTotal =
@@ -537,6 +562,7 @@ export async function extractMp4FramesWithWebCodecs(
               }
             })
             .finally(() => {
+              releaseCanvas(frameCanvas);
               pendingWriteCount -= 1;
             });
         },
@@ -546,7 +572,7 @@ export async function extractMp4FramesWithWebCodecs(
       });
 
       decoder.configure(codecConfig);
-      mp4file.setExtractionOptions(vt.id, null, { nbSamples: 64 });
+      mp4file.setExtractionOptions(vt.id, null, { nbSamples: 128 });
       mp4file.start();
       readyResolve?.();
     } catch (err) {
@@ -559,8 +585,8 @@ export async function extractMp4FramesWithWebCodecs(
     sampleQueue.push(...samples);
   };
 
-  // Feed file in 2MB chunks, draining decoder queue as we go
-  const CHUNK_SIZE = 2 * 1024 * 1024;
+  // Feed file in 4MB chunks, draining decoder queue as we go
+  const CHUNK_SIZE = 4 * 1024 * 1024;
   const drainSamples = async () => {
     while (sampleQueue.length > 0 && decoder && !decodeError) {
       if (options.shouldCancel?.()) {
@@ -634,6 +660,11 @@ export async function extractMp4FramesWithWebCodecs(
     if (decodeError) throw decodeError;
     if (!cancelled && savedCount === 0) throw new Error('The fast decoder returned no frames.');
   } finally {
+    while (canvasPool.length > 0) {
+      const c = canvasPool.pop()!;
+      c.width = 0;
+      c.height = 0;
+    }
     try {
       const activeDecoder = decoder as VideoDecoder | null;
       if (activeDecoder && activeDecoder.state !== 'closed') activeDecoder.close();

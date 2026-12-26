@@ -333,6 +333,7 @@ export async function streamBrowserVideoFrames(
   video.setAttribute('playsinline', '');
   video.setAttribute('webkit-playsinline', '');
   video.preload = 'auto';
+  let frameCanvas: HTMLCanvasElement | null = null;
 
   try {
     await new Promise<void>((resolve, reject) => {
@@ -361,6 +362,7 @@ export async function streamBrowserVideoFrames(
     const height = video.videoHeight || 360;
     const scale = maxEdge > 0 ? Math.min(1, maxEdge / Math.max(width, height)) : 1;
     const canvas = document.createElement('canvas');
+    frameCanvas = canvas;
     canvas.width = Math.max(1, Math.round(width * scale));
     canvas.height = Math.max(1, Math.round(height * scale));
     const ctx = canvas.getContext('2d');
@@ -517,6 +519,11 @@ export async function streamBrowserVideoFrames(
 
     return { extractedCount: count, durationSeconds: duration, cancelled };
   } finally {
+    if (frameCanvas) {
+      frameCanvas.width = 0;
+      frameCanvas.height = 0;
+      frameCanvas = null;
+    }
     video.src = '';
     URL.revokeObjectURL(url);
   }

@@ -231,8 +231,10 @@ export function ExtrasView({
       setHiddenBlurrySnapshot(null);
       setTogetherAlbums([]);
       setTimelines([]);
+      setBrokenThumbs(new Set());
       if (!wasInitial) {
         setSelectedPersonId('');
+        setRenameText('');
         setMergeTarget('');
         setMergeSource('');
       }
@@ -260,26 +262,28 @@ export function ExtrasView({
     }
   };
 
-  // Build Object URL map keyed on stable run identity + item count so rename/merge never flicker thumbnails
+  // Build Object URL map keyed on stable run identity + item count + edge IDs so rename/merge never flicker thumbnails
   const [itemUrlMap, setItemUrlMap] = useState<Map<string, string>>(() => new Map());
+  const runItemsRef = useRef<StoredBrowserRun['items']>([]);
   const runItemsSignature = activeBrowserRun
-    ? `${activeBrowserRun.id}:${activeBrowserRun.items.length}:${activeBrowserRun.items[0]?.id ?? ''}`
+    ? `${activeBrowserRun.id}:${activeBrowserRun.items.length}:${activeBrowserRun.items[0]?.id ?? ''}:${activeBrowserRun.items[activeBrowserRun.items.length - 1]?.id ?? ''}`
     : '';
+  runItemsRef.current = activeBrowserRun?.items ?? [];
 
   useEffect(() => {
-    if (!activeBrowserRun || !runItemsSignature) {
+    if (!runItemsSignature) {
       setItemUrlMap(new Map());
       return;
     }
     const map = new Map<string, string>();
-    for (const it of activeBrowserRun.items) {
+    for (const it of runItemsRef.current) {
       map.set(it.id, URL.createObjectURL(it.blob));
     }
     setItemUrlMap(map);
+    setBrokenThumbs(new Set());
     return () => {
       for (const u of map.values()) URL.revokeObjectURL(u);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runItemsSignature]);
 
   const itemById = useMemo(() => {
@@ -494,8 +498,11 @@ export function ExtrasView({
     }
 
     if (activeBrowserRun) {
-      const targetIds = selectedPersonId
-        ? activeBrowserRun.result.clusters.find((c) => c.cluster_id === selectedPersonId)?.photo_paths ?? []
+      const selectedCluster = selectedPersonId
+        ? activeBrowserRun.result.clusters.find((c) => c.cluster_id === selectedPersonId)
+        : undefined;
+      const targetIds = selectedCluster
+        ? selectedCluster.photo_paths ?? []
         : activeBrowserRun.items.map((it) => it.id);
       const items = targetIds
         .slice(0, 120)
@@ -546,9 +553,8 @@ export function ExtrasView({
     if (!activeResult || clusters.length === 0) return;
     setError(null);
     setNotice(null);
-    const targetId = selectedPersonId || clusters[0].cluster_id;
-    const cluster = clusters.find((c) => c.cluster_id === targetId);
-    if (!cluster) return;
+    const cluster = clusters.find((c) => c.cluster_id === selectedPersonId) ?? clusters[0];
+    const targetId = cluster.cluster_id;
 
     if (activeBrowserRun) {
       const blobs = (cluster.photo_paths ?? [])

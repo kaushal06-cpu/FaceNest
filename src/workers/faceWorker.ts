@@ -28,6 +28,45 @@ ort.env.wasm.wasmPaths = new URL(publicAssetUrl('ort/'), self.location.origin).h
 ort.env.wasm.numThreads = 1; // safe without COOP/COEP headers across all PC & phone browsers
 ort.env.wasm.proxy = false;
 
+const WEBGPU_DISABLED = true;
+const INV_128 = 1 / 128.0;
+const INV_1275 = 1 / 127.5;
+const DET_PAD_VAL = -127.5 * INV_128;
+
+let detScratchBuf: Float32Array | null = null;
+let detScratchSize = 0;
+let recScratchBuf: Float32Array | null = null;
+const sxLutCache = new Map<string, Int32Array>();
+
+function getDetScratch(inputSize: number): Float32Array {
+  const needed = 3 * inputSize * inputSize;
+  if (!detScratchBuf || detScratchSize !== needed) {
+    detScratchBuf = new Float32Array(needed);
+    detScratchSize = needed;
+  }
+  return detScratchBuf;
+}
+
+function getRecScratch(): Float32Array {
+  if (!recScratchBuf) recScratchBuf = new Float32Array(3 * 112 * 112);
+  return recScratchBuf;
+}
+
+function getSxLut(srcW: number, newW: number, scale: number): Int32Array {
+  const key = `${srcW}:${newW}:${scale.toFixed(6)}`;
+  const hit = sxLutCache.get(key);
+  if (hit) return hit;
+  if (sxLutCache.size > 32) sxLutCache.clear();
+  const lut = new Int32Array(newW);
+  const maxX = Math.max(0, srcW - 1);
+  for (let dx = 0; dx < newW; dx++) {
+    const sx = Math.floor((dx + 0.5) / scale);
+    lut[dx] = sx < maxX ? sx : maxX;
+  }
+  sxLutCache.set(key, lut);
+  return lut;
+}
+
 let detSession: ort.InferenceSession | null = null;
 let recSession: ort.InferenceSession | null = null;
 let activeRecModel: RecModelKind | null = null;
@@ -261,8 +300,9 @@ async function ensureInitialized(
   }
 
   initPromise = (async () => {
+    const effectivePreferWebGpu = !WEBGPU_DISABLED && Boolean(preferWebGpu);
     const needDetCpu = !(detSession && activeProvider === 'WASM');
-    const needDetGpu = Boolean(preferWebGpu);
+    const needDetGpu = effectivePreferWebGpu;
     const detBytes = needDetCpu || needDetGpu ? await fetchModelBytes(DET_MODEL_URL) : null;
 
     let actualModel: RecModelKind = recModel;
@@ -293,11 +333,13 @@ async function ensureInitialized(
         : await ort.InferenceSession.create(detBytes!, {
             executionProviders: ['wasm'],
             graphOptimizationLevel: 'all',
+            logSeverityLevel: 3,
           });
     try {
       recCpu = await ort.InferenceSession.create(recBytes, {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all',
+        logSeverityLevel: 3,
       });
     } catch (recErr) {
       if (actualModel === 'r50') {
@@ -308,14 +350,15 @@ async function ensureInitialized(
         recCpu = await ort.InferenceSession.create(recBytes, {
           executionProviders: ['wasm'],
           graphOptimizationLevel: 'all',
+          logSeverityLevel: 3,
         });
       } else {
         throw recErr;
       }
     }
 
-    // Attempt WebGPU only if requested, supported, and verified against CPU outputs.
-    if (preferWebGpu && detBytes && (await hasWebGpuAdapter())) {
+    // Attempt WebGPU only if enabled, requested, supported, and verified against CPU outputs.
+    if (effectivePreferWebGpu && detBytes && (await hasWebGpuAdapter())) {
       let detGpu: ort.InferenceSession | null = null;
       let recGpu: ort.InferenceSession | null = null;
       try {
@@ -386,20 +429,22 @@ function buildDetTensor(
   const padY = Math.floor((inputSize - newH) / 2);
 
   const plane = inputSize * inputSize;
-  const chw = new Float32Array(3 * plane);
-  chw.fill((0 - 127.5) / 128.0);
+  const chw = getDetScratch(inputSize);
+  chw.fill(DET_PAD_VAL);
+  const sxLut = getSxLut(srcW, newW, scale);
+  const maxY = Math.max(0, srcH - 1);
 
   for (let dy = 0; dy < newH; dy++) {
-    const sy = Math.min(srcH - 1, Math.floor((dy + 0.5) / scale));
-    const outRow = dy + padY;
+    const syRaw = Math.floor((dy + 0.5) / scale);
+    const sy = syRaw < maxY ? syRaw : maxY;
+    const srcRowOff = sy * srcW;
+    const outRowBase = (dy + padY) * inputSize + padX;
     for (let dx = 0; dx < newW; dx++) {
-      const sx = Math.min(srcW - 1, Math.floor((dx + 0.5) / scale));
-      const sIdx = (sy * srcW + sx) * 4;
-      const outCol = dx + padX;
-      const pIdx = outRow * inputSize + outCol;
-      chw[pIdx] = (rgba[sIdx] - 127.5) / 128.0;
-      chw[plane + pIdx] = (rgba[sIdx + 1] - 127.5) / 128.0;
-      chw[2 * plane + pIdx] = (rgba[sIdx + 2] - 127.5) / 128.0;
+      const sIdx = (srcRowOff + sxLut[dx]) << 2;
+      const pIdx = outRowBase + dx;
+      chw[pIdx] = (rgba[sIdx] - 127.5) * INV_128;
+      chw[plane + pIdx] = (rgba[sIdx + 1] - 127.5) * INV_128;
+      chw[2 * plane + pIdx] = (rgba[sIdx + 2] - 127.5) * INV_128;
     }
   }
 
@@ -413,12 +458,12 @@ function buildDetTensor(
 
 function buildRecTensor(alignedRgba112: Uint8ClampedArray): ort.Tensor {
   const plane = 112 * 112;
-  const chw = new Float32Array(3 * plane);
+  const chw = getRecScratch();
   for (let i = 0; i < plane; i++) {
-    const s = i * 4;
-    chw[i] = (alignedRgba112[s] - 127.5) / 127.5;
-    chw[plane + i] = (alignedRgba112[s + 1] - 127.5) / 127.5;
-    chw[2 * plane + i] = (alignedRgba112[s + 2] - 127.5) / 127.5;
+    const s = i << 2;
+    chw[i] = (alignedRgba112[s] - 127.5) * INV_1275;
+    chw[plane + i] = (alignedRgba112[s + 1] - 127.5) * INV_1275;
+    chw[2 * plane + i] = (alignedRgba112[s + 2] - 127.5) * INV_1275;
   }
   return new ort.Tensor('float32', chw, [1, 3, 112, 112]);
 }
@@ -550,7 +595,7 @@ self.onmessage = async (event: MessageEvent) => {
 
     if (msg.type === 'analyze') {
       const t0 = performance.now();
-      const info = await ensureInitialized(true, msg.recModel ?? 'mbf');
+      const info = await ensureInitialized(false /* WebGPU kept disabled */, msg.recModel ?? 'mbf');
       const rgba = new Uint8ClampedArray(msg.rgba);
       const inputSize = msg.inputSize || 640;
       const scoreThresh = msg.detScoreThreshold ?? 0.45;
