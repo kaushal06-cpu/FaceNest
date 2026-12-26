@@ -745,7 +745,7 @@ export function StudioView({
                 </span>
               </div>
               <div className="aspect-video bg-[#0A0A0B] border border-[var(--fn-border)] overflow-hidden flex items-center justify-center">
-                <img
+                <img loading="lazy" decoding="async"
                   key={activePreviewPhoto.id}
                   src={activePreviewPhoto.previewUrl}
                   alt={activePreviewPhoto.name}
@@ -801,7 +801,7 @@ export function StudioView({
                       {idx + 1}.
                     </span>
                     <div className="w-12 h-9 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden shrink-0">
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={photo.previewUrl}
                         alt={photo.name}
                         className="w-full h-full object-cover"
