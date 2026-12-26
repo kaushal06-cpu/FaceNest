@@ -42,8 +42,9 @@ export function computeRecommendedWorkers(options: {
     if (ramGb < 6 || cores < 4) return 1;
     return 2;
   }
-  if (ramGb < 4 || cores <= 2) return 1;
-  return Math.min(3, Math.max(1, cores - 1));
+  // Leave most cores free so the computer stays usable while sorting.
+  if (ramGb < 6 || cores <= 4) return 1;
+  return 2;
 }
 
 export interface BrowserSortProgress {
@@ -672,7 +673,7 @@ export async function runBrowserFaceSort(
   const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
       const hash = await sha256Blob(item.blob);
-      const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:cpu2`;
+      const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:cpu3`;
       const cached = await getCachedFaces(cacheKey);
       const validCached = cached && isValidFaceCacheEntry(cached.faces) ? cached : null;
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
