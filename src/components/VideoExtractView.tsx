@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Film, FolderOpen, HardDrive } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Film, HardDrive } from 'lucide-react';
 import { backendApi, mediaUrl } from '../api/backendClient';
 import type { BackendHealth, BackendJobSnapshot } from '../types/facenest';
 
@@ -8,7 +8,7 @@ interface VideoExtractViewProps {
 }
 
 export function VideoExtractView({ health }: VideoExtractViewProps) {
-  const [videoPath, setVideoPath] = useState('');
+  const [videoPath, setVideoPath] = useState<string | null>(null);
   const [classifyPeople, setClassifyPeople] = useState(true);
   const [matchThreshold, setMatchThreshold] = useState(0.45);
   const [probe, setProbe] = useState<{
@@ -29,6 +29,7 @@ export function VideoExtractView({ health }: VideoExtractViewProps) {
   const pollRef = useRef<number | null>(null);
 
   const backendOnline = Boolean(health?.ok);
+  const ffmpegReady = Boolean(health?.ffmpeg_installed);
 
   const loadPage = async (dir: string, page: number) => {
     try {
@@ -44,29 +45,33 @@ export function VideoExtractView({ health }: VideoExtractViewProps) {
     }
   };
 
-  const handleProbe = async () => {
-    if (!videoPath.trim()) return;
+  const handleChooseVideo = async () => {
     setError(null);
-    setLoadingProbe(true);
+    setProbe(null);
     try {
-      const info = await backendApi.probeVideo(videoPath.trim());
-      setProbe(info);
+      const { path } = await backendApi.pickFile('video');
+      if (!path) return;
+      setVideoPath(path);
+      setLoadingProbe(true);
+      try {
+        const info = await backendApi.probeVideo(path);
+        setProbe(info);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not probe selected video.');
+      } finally {
+        setLoadingProbe(false);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not inspect video.');
-    } finally {
-      setLoadingProbe(false);
+      setError(err instanceof Error ? err.message : 'Could not open OS video picker.');
     }
   };
 
   const handleExtract = async () => {
+    if (!videoPath) return;
     setError(null);
-    if (!videoPath.trim()) {
-      setError('Select or enter a video file path.');
-      return;
-    }
     try {
       const snap = await backendApi.extractVideo({
-        video_path: videoPath.trim(),
+        video_path: videoPath,
         classify_people: classifyPeople,
         match_threshold: matchThreshold,
         jpeg_quality: 3,
@@ -111,51 +116,28 @@ export function VideoExtractView({ health }: VideoExtractViewProps) {
           Extract every frame to disk, with no cap.
         </h1>
         <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-          Checks free disk space first via ffprobe, writes every decoded frame straight to disk through FFmpeg (never browser memory), optionally groups them by person, and displays paged thumbnails.
+          Checks free disk space via ffprobe, writes every decoded frame straight to disk through FFmpeg, then sorts frames by person and pages thumbnails.
         </p>
       </section>
 
       <section className="fn-card p-6 space-y-5">
-        <div>
-          <label
-            htmlFor="video-path-input"
-            className="block text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium mb-2"
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={!backendOnline}
+            onClick={handleChooseVideo}
+            className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-sm font-medium inline-flex items-center gap-2 cursor-pointer disabled:cursor-not-allowed"
           >
-            Local video path
-          </label>
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <input
-              id="video-path-input"
-              type="text"
-              value={videoPath}
-              onChange={(e) => setVideoPath(e.target.value)}
-              placeholder="/path/to/video.mp4"
-              className="flex-1 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3.5 py-2.5 text-sm text-[var(--fn-ink)] placeholder:text-[var(--fn-muted)] focus:outline-none focus:border-[var(--fn-accent)]"
-            />
-            {backendOnline && (
-              <>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const { path } = await backendApi.pickFile('video');
-                    if (path) setVideoPath(path);
-                  }}
-                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <FolderOpen className="w-4 h-4" /> Browse
-                </button>
-                <button
-                  type="button"
-                  onClick={handleProbe}
-                  disabled={loadingProbe || !videoPath.trim()}
-                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium cursor-pointer disabled:opacity-45"
-                >
-                  {loadingProbe ? 'Checking...' : 'Check disk & length'}
-                </button>
-              </>
-            )}
-          </div>
+            <Film className="w-4 h-4" /> Choose video
+          </button>
+          {loadingProbe && <span className="text-xs text-[var(--fn-muted)]">Inspecting video with ffprobe...</span>}
         </div>
+
+        {videoPath && (
+          <div className="bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 text-xs break-all">
+            {videoPath}
+          </div>
+        )}
 
         <div className="flex flex-col sm:flex-row sm:items-center gap-6 pt-3 border-t border-[var(--fn-border)]">
           <label className="flex items-center gap-2.5 text-sm cursor-pointer">
@@ -163,9 +145,9 @@ export function VideoExtractView({ health }: VideoExtractViewProps) {
               type="checkbox"
               checked={classifyPeople}
               onChange={(e) => setClassifyPeople(e.target.checked)}
-              className="accent-[#C8462B]"
+              className="accent-[var(--fn-accent)]"
             />
-            <span>Also group extracted frames by person</span>
+            <span>Sort extracted frames by person</span>
           </label>
           {classifyPeople && (
             <div className="flex items-center gap-3 text-xs">
@@ -218,16 +200,15 @@ export function VideoExtractView({ health }: VideoExtractViewProps) {
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={!backendOnline || job?.status === 'running'}
+            disabled={!backendOnline || !ffmpegReady || !videoPath || job?.status === 'running'}
             onClick={handleExtract}
-            className="px-5 py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-45 text-[#F6F3EE] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+            className="px-5 py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer disabled:cursor-not-allowed"
           >
-            <Film className="w-4 h-4" />
             Extract all frames to disk
           </button>
-          {!backendOnline && (
+          {!ffmpegReady && (
             <span className="text-xs text-[var(--fn-muted)]">
-              Run <code className="font-mono text-[var(--fn-accent)]">python3 start_facenest.py</code> locally to enable unlimited FFmpeg disk extraction.
+              Requires the local backend and FFmpeg (<code className="font-mono text-[11px]">python3 start_facenest.py</code>).
             </span>
           )}
         </div>

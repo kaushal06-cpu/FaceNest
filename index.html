@@ -4,17 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>FaceNest — Offline Photo Archive</title>
-    <meta name="description" content="Editorial offline photo and video organizer. Sort by person, extract every video frame, build slideshows, and browse run history locally." />
+    <meta name="description" content="Offline PC photo and video organizer. Sort by person, extract every video frame, build slideshows, and browse run history locally." />
     <meta property="og:title" content="FaceNest — Offline Photo Archive" />
-    <meta property="og:description" content="Editorial offline photo and video organizer. Sort by person, extract every video frame, build slideshows, and browse run history locally." />
+    <meta property="og:description" content="Offline PC photo and video organizer. Sort by person, extract every video frame, build slideshows, and browse run history locally." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <script>
       (function () {
         try {
-          var t = localStorage.getItem('facenest.theme') || 'system';
-          var dark = t === 'dark' || (t === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-          if (dark) document.documentElement.classList.add('dark');
+          // Light is the default theme
+          var t = localStorage.getItem('facenest.theme') || 'light';
+          if (t === 'dark') document.documentElement.classList.add('dark');
           else document.documentElement.classList.remove('dark');
         } catch (e) {}
       })();

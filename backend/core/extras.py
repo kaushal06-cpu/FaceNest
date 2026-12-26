@@ -257,3 +257,158 @@ def export_person_appearances_video(
         db=db,
         title=f"{cluster['name']} — Appearances",
     )
+
+
+def build_together_albums(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Groups photos where two or more distinct people appear together."""
+    import itertools
+
+    clusters = payload.get("clusters", [])
+    photo_to_people: dict[str, set[str]] = {}
+    name_by_id: dict[str, str] = {}
+    for c in clusters:
+        cid = str(c["cluster_id"])
+        name_by_id[cid] = str(c["name"])
+        for p in c.get("photo_paths", []):
+            photo_to_people.setdefault(str(p), set()).add(cid)
+
+    pair_to_photos: dict[tuple[str, str], list[str]] = {}
+    for photo_path, people_set in photo_to_people.items():
+        if len(people_set) < 2:
+            continue
+        for a, b in itertools.combinations(sorted(people_set), 2):
+            pair_to_photos.setdefault((a, b), []).append(photo_path)
+
+    albums = []
+    for (a, b), paths in pair_to_photos.items():
+        unique_paths = list(dict.fromkeys(paths))
+        albums.append(
+            {
+                "album_id": f"{a}__{b}",
+                "people_ids": [a, b],
+                "title": f"{name_by_id.get(a, a)} & {name_by_id.get(b, b)}",
+                "photo_count": len(unique_paths),
+                "photo_paths": unique_paths,
+            }
+        )
+    albums.sort(key=lambda x: (-x["photo_count"], x["title"]))
+    return albums
+
+
+def build_video_person_timeline(
+    payload: dict[str, Any],
+    fps: float = 25.0,
+    max_gap_frames: int = 12,
+) -> list[dict[str, Any]]:
+    """Computes contiguous appearance intervals per person across extracted video frames."""
+    import re
+
+    safe_fps = max(0.1, float(fps))
+    frame_re = re.compile(r"(\d+)")
+
+    def extract_frame_index(photo_path: str) -> int | None:
+        name = Path(photo_path).stem
+        matches = frame_re.findall(name)
+        return int(matches[-1]) if matches else None
+
+    timelines: list[dict[str, Any]] = []
+    for c in payload.get("clusters", []):
+        indices = sorted(
+            {idx for p in c.get("photo_paths", []) if (idx := extract_frame_index(p)) is not None}
+        )
+        if not indices:
+            continue
+        segments: list[dict[str, Any]] = []
+        seg_start = indices[0]
+        seg_end = indices[0]
+        seg_frames = 1
+        for idx in indices[1:]:
+            if idx - seg_end <= max_gap_frames:
+                seg_end = idx
+                seg_frames += 1
+            else:
+                segments.append(
+                    {
+                        "start_frame": seg_start,
+                        "end_frame": seg_end,
+                        "start_seconds": round((seg_start - 1) / safe_fps, 2),
+                        "end_seconds": round(seg_end / safe_fps, 2),
+                        "frame_count": seg_frames,
+                    }
+                )
+                seg_start = idx
+                seg_end = idx
+                seg_frames = 1
+        segments.append(
+            {
+                "start_frame": seg_start,
+                "end_frame": seg_end,
+                "start_seconds": round((seg_start - 1) / safe_fps, 2),
+                "end_seconds": round(seg_end / safe_fps, 2),
+                "frame_count": seg_frames,
+            }
+        )
+        total_sec = round(sum(s["end_seconds"] - s["start_seconds"] for s in segments), 2)
+        timelines.append(
+            {
+                "cluster_id": c["cluster_id"],
+                "name": c["name"],
+                "total_frames_present": len(indices),
+                "total_duration_seconds": total_sec,
+                "segments": segments,
+            }
+        )
+    timelines.sort(key=lambda t: -t["total_frames_present"])
+    return timelines
+
+
+def move_to_cleanup_trash(
+    file_paths: Sequence[str | Path],
+    trash_dir: str | Path,
+) -> dict[str, Any]:
+    """Reversibly moves flagged duplicate or blurry files into a reviewable trash folder."""
+    import json
+    import shutil
+    import time
+
+    tdir = Path(trash_dir).resolve()
+    tdir.mkdir(parents=True, exist_ok=True)
+    moved: list[dict[str, str]] = []
+    for raw in file_paths:
+        src = Path(raw).resolve()
+        if not src.exists() or not src.is_file():
+            continue
+        dst = tdir / src.name
+        if dst.exists():
+            stem, suffix = dst.stem, dst.suffix
+            idx = 1
+            while dst.exists():
+                dst = tdir / f"{stem} ({idx}){suffix}"
+                idx += 1
+        shutil.move(str(src), str(dst))
+        moved.append({"original_path": str(src), "trash_path": str(dst)})
+
+    manifest_path = tdir / f"restore_manifest_{time.strftime('%Y%m%d_%H%M%S')}.json"
+    manifest_path.write_text(json.dumps({"moved": moved}, indent=2))
+    return {"moved_count": len(moved), "trash_dir": str(tdir), "manifest_path": str(manifest_path), "moved": moved}
+
+
+def restore_from_cleanup_trash(manifest_path: str | Path) -> dict[str, Any]:
+    """Restores files moved by move_to_cleanup_trash back to their original paths."""
+    import json
+    import shutil
+
+    mp = Path(manifest_path).resolve()
+    if not mp.exists() or not mp.is_file():
+        raise FileNotFoundError(f"Restore manifest not found: {mp}")
+    data = json.loads(mp.read_text())
+    restored = 0
+    for entry in data.get("moved", []):
+        trash_p = Path(entry["trash_path"])
+        orig_p = Path(entry["original_path"])
+        if trash_p.exists() and not orig_p.exists():
+            orig_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(trash_p), str(orig_p))
+            restored += 1
+    return {"restored_count": restored}
+

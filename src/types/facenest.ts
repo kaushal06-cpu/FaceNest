@@ -1,27 +1,10 @@
 export type SupportedExt = 'jpg' | 'jpeg' | 'png' | 'webp' | 'heic' | 'heif';
 
-export type ThemeMode = 'light' | 'dark' | 'system';
+export type ThemeMode = 'light' | 'dark';
 
 export type LogoVariant = 'woven' | 'brush' | 'etched';
 
 export type AppTab = 'sort' | 'video' | 'studio' | 'history' | 'extras';
-
-export interface ScannedLocalFile {
-  id: string;
-  relativePath: string;
-  filename: string;
-  ext: SupportedExt;
-  sizeBytes: number;
-  previewUrl?: string;
-  width?: number;
-  height?: number;
-  exifOrientation: number;
-  blurScore?: number;
-  status: 'ok' | 'unreadable' | 'needs-native-heic';
-  errorReason?: string;
-  plannedCopyName: string;
-  isDuplicateFilename: boolean;
-}
 
 export interface EngineFaceObservation {
   face_id: string;
@@ -78,11 +61,6 @@ export interface EngineImportResult {
   all_faces?: EngineFaceObservation[];
 }
 
-export interface HistoryEntry {
-  label: string;
-  result: EngineImportResult;
-}
-
 export interface BackendHealth {
   ok: boolean;
   offline: boolean;
@@ -92,6 +70,8 @@ export interface BackendHealth {
   active_provider: string;
   ffmpeg_installed: boolean;
   ffprobe_installed: boolean;
+  missing: string[];
+  os?: string;
   cache: { cached_files: number };
   runs_count: number;
   resolutions: string[];

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowDown, ArrowUp, FolderOpen, Music, Trash2, Video } from 'lucide-react';
+import { ArrowDown, ArrowUp, FolderOpen, Images, Music, Save, Trash2, Video } from 'lucide-react';
 import { backendApi, mediaUrl } from '../api/backendClient';
 import type { BackendHealth } from '../types/facenest';
 
@@ -8,14 +8,13 @@ interface StudioViewProps {
 }
 
 export function StudioView({ health }: StudioViewProps) {
-  const [folderPath, setFolderPath] = useState('');
   const [available, setAvailable] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [secondsPerImage, setSecondsPerImage] = useState(2.5);
   const [resolution, setResolution] = useState('1080p');
   const [fadeSeconds, setFadeSeconds] = useState(0.5);
-  const [musicPath, setMusicPath] = useState('');
-  const [outputPath, setOutputPath] = useState('');
+  const [musicPath, setMusicPath] = useState<string | null>(null);
+  const [outputPath, setOutputPath] = useState<string | null>(null);
   const [title, setTitle] = useState('FaceNest Reel');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -27,16 +26,51 @@ export function StudioView({ health }: StudioViewProps) {
   } | null>(null);
 
   const backendOnline = Boolean(health?.ok);
+  const ffmpegReady = Boolean(health?.ffmpeg_installed);
 
-  const loadFolder = async (targetPath: string) => {
+  const handleChooseFolder = async () => {
     setError(null);
     try {
-      const res = await backendApi.listFolderPhotos(targetPath);
+      const { path } = await backendApi.pickFolder('Choose folder for slideshow');
+      if (!path) return;
+      const res = await backendApi.listFolderPhotos(path);
       setAvailable(res.photos);
       setSelected(res.photos);
-      if (!outputPath) setOutputPath(`${res.folder}/facenest_slideshow.mp4`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not list photos in folder.');
+      setError(err instanceof Error ? err.message : 'Could not load photos from folder.');
+    }
+  };
+
+  const handleChoosePhotos = async () => {
+    setError(null);
+    try {
+      const { paths } = await backendApi.pickFiles('image');
+      if (paths.length === 0) return;
+      setAvailable(paths);
+      setSelected(paths);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open OS photo picker.');
+    }
+  };
+
+  const handleChooseMusic = async () => {
+    setError(null);
+    try {
+      const { path } = await backendApi.pickFile('audio');
+      if (path) setMusicPath(path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not pick music file.');
+    }
+  };
+
+  const handleChooseOutput = async () => {
+    setError(null);
+    try {
+      const safeName = `${(title.trim() || 'facenest_slideshow').replace(/\s+/g, '_').toLowerCase()}.mp4`;
+      const { path } = await backendApi.saveFile(safeName, '.mp4');
+      if (path) setOutputPath(path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open save dialog.');
     }
   };
 
@@ -58,22 +92,26 @@ export function StudioView({ health }: StudioViewProps) {
     setError(null);
     setResult(null);
     if (selected.length === 0) {
-      setError('Select at least one image first.');
+      setError('Choose photos or a folder first.');
       return;
     }
-    if (!outputPath.trim()) {
-      setError('Specify an output .mp4 path.');
-      return;
+    let targetOut = outputPath;
+    if (!targetOut) {
+      const saved = await backendApi.saveFile('facenest_slideshow.mp4', '.mp4');
+      targetOut = saved.path;
+      if (targetOut) setOutputPath(targetOut);
     }
+    if (!targetOut) return;
+
     setBusy(true);
     try {
       const res = await backendApi.makeVideo({
         image_paths: selected,
-        output_path: outputPath.trim(),
+        output_path: targetOut,
         seconds_per_image: secondsPerImage,
         resolution,
         fade_seconds: fadeSeconds,
-        music_path: musicPath.trim() || undefined,
+        music_path: musicPath || undefined,
         title: title.trim() || 'FaceNest Slideshow',
       });
       setResult(res);
@@ -86,7 +124,8 @@ export function StudioView({ health }: StudioViewProps) {
 
   const estDuration = Math.max(
     0,
-    selected.length * secondsPerImage - Math.max(0, selected.length - 1) * Math.min(fadeSeconds, secondsPerImage * 0.45)
+    selected.length * secondsPerImage -
+      Math.max(0, selected.length - 1) * Math.min(fadeSeconds, secondsPerImage * 0.45)
   );
 
   return (
@@ -96,55 +135,36 @@ export function StudioView({ health }: StudioViewProps) {
           03 / Make Video
         </p>
         <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
-          Cut a folder into an H.264 film.
+          Cut photos into an H.264 film.
         </h1>
         <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-          Pick a whole folder with Select All, reorder shots, set pacing, resolution, and crossfade duration, add an optional music track, and render locally with FFmpeg.
+          Choose photos or a whole folder with Select All, reorder shots, adjust pacing, resolution, and crossfades, add optional music, and export MP4 with FFmpeg.
         </p>
       </section>
 
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         <div className="lg:col-span-7 space-y-5">
           <div className="fn-card p-6 space-y-4">
-            <label
-              htmlFor="studio-folder-input"
-              className="block text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium"
-            >
-              Load photos from folder
-            </label>
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              <input
-                id="studio-folder-input"
-                type="text"
-                value={folderPath}
-                onChange={(e) => setFolderPath(e.target.value)}
-                placeholder="/path/to/Person 1"
-                className="flex-1 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3.5 py-2.5 text-sm focus:outline-none focus:border-[var(--fn-accent)]"
-              />
-              {backendOnline && (
-                <>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const { path } = await backendApi.pickFolder();
-                      if (path) {
-                        setFolderPath(path);
-                        await loadFolder(path);
-                      }
-                    }}
-                    className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    <FolderOpen className="w-4 h-4" /> Browse
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => folderPath.trim() && loadFolder(folderPath.trim())}
-                    className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium cursor-pointer"
-                  >
-                    Load
-                  </button>
-                </>
-              )}
+            <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
+              Source photos
+            </p>
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                disabled={!backendOnline}
+                onClick={handleChooseFolder}
+                className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+              >
+                <FolderOpen className="w-4 h-4" /> Choose folder
+              </button>
+              <button
+                type="button"
+                disabled={!backendOnline}
+                onClick={handleChoosePhotos}
+                className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Images className="w-4 h-4" /> Choose photos
+              </button>
             </div>
 
             {available.length > 0 && (
@@ -287,47 +307,26 @@ export function StudioView({ health }: StudioViewProps) {
             </select>
           </div>
 
-          <div>
-            <label htmlFor="studio-music" className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5">
-              Optional music track
-            </label>
-            <div className="flex gap-2">
-              <input
-                id="studio-music"
-                type="text"
-                value={musicPath}
-                onChange={(e) => setMusicPath(e.target.value)}
-                placeholder="/path/to/track.mp3"
-                className="flex-1 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-2 text-sm"
-              />
-              {backendOnline && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const { path } = await backendApi.pickFile('audio');
-                    if (path) setMusicPath(path);
-                  }}
-                  className="px-3 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] cursor-pointer"
-                  aria-label="Pick music file"
-                >
-                  <Music className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          </div>
+          <div className="space-y-2">
+            <button
+              type="button"
+              disabled={!backendOnline}
+              onClick={handleChooseMusic}
+              className="w-full py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Music className="w-3.5 h-3.5" />
+              {musicPath ? `Music: ${musicPath.split(/[\\/]/).pop()}` : 'Choose optional music'}
+            </button>
 
-          <div>
-            <label htmlFor="studio-out" className="block text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] mb-1.5">
-              Output MP4 path
-            </label>
-            <input
-              id="studio-out"
-              type="text"
-              value={outputPath}
-              onChange={(e) => setOutputPath(e.target.value)}
-              placeholder="/path/to/output.mp4"
-              className="w-full bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-2 text-sm"
-            />
+            <button
+              type="button"
+              disabled={!backendOnline}
+              onClick={handleChooseOutput}
+              className="w-full py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {outputPath ? `Save as: ${outputPath.split(/[\\/]/).pop()}` : 'Choose output MP4 location'}
+            </button>
           </div>
 
           <div className="pt-3 border-t border-[var(--fn-border)] flex items-center justify-between text-xs text-[var(--fn-muted)] tabular-nums">
@@ -337,19 +336,13 @@ export function StudioView({ health }: StudioViewProps) {
 
           <button
             type="button"
-            disabled={!backendOnline || busy || selected.length === 0}
+            disabled={!backendOnline || !ffmpegReady || busy || selected.length === 0}
             onClick={handleExport}
-            className="w-full py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-45 text-[#F6F3EE] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
+            className="w-full py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
           >
             <Video className="w-4 h-4" />
             {busy ? 'Rendering with FFmpeg...' : 'Export MP4'}
           </button>
-
-          {!backendOnline && (
-            <p className="text-xs text-[var(--fn-muted)]">
-              Connect the local Python backend (<code className="font-mono text-[var(--fn-accent)]">python3 start_facenest.py</code>) to export MP4 files with FFmpeg.
-            </p>
-          )}
 
           {error && (
             <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-3 py-2 text-xs">
@@ -359,7 +352,9 @@ export function StudioView({ health }: StudioViewProps) {
 
           {result && (
             <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-3 py-2.5 text-xs space-y-1">
-              <p className="font-medium">Exported {result.resolution} MP4 ({result.duration_seconds}s)</p>
+              <p className="font-medium">
+                Exported {result.resolution} MP4 ({result.duration_seconds}s)
+              </p>
               <p className="text-[var(--fn-muted)] break-all">{result.output_path}</p>
             </div>
           )}

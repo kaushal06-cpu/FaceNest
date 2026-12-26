@@ -58,7 +58,7 @@ export function LogoOptionsPanel({ selected, onSelect, onClose }: LogoOptionsPan
                     <FaceNestLogo variant={opt.id} size={48} />
                     <FaceNestLogo variant={opt.id} size={24} />
                   </div>
-                  <div className="bg-[#0B0B0C] text-[#F2EFE9] flex flex-col items-center justify-center gap-3 py-6">
+                  <div className="bg-[#0A0A0B] text-[#F2EFE9] flex flex-col items-center justify-center gap-3 py-6">
                     <FaceNestLogo variant={opt.id} size={48} />
                     <FaceNestLogo variant={opt.id} size={24} />
                   </div>

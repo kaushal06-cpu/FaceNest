@@ -1,37 +1,26 @@
 import { useRef, useState } from 'react';
 import {
+  AlertCircle,
+  ArrowUpRight,
   FolderOpen,
+  Images,
   Pause,
   Play,
   RotateCcw,
-  Square,
   SlidersHorizontal,
-  ArrowUpRight,
+  Square,
   Trash2,
 } from 'lucide-react';
 import { backendApi, mediaUrl } from '../api/backendClient';
-import type {
-  BackendHealth,
-  BackendJobSnapshot,
-  EngineImportResult,
-  ScannedLocalFile,
-} from '../types/facenest';
+import type { BackendHealth, BackendJobSnapshot, EngineImportResult } from '../types/facenest';
 
 interface SortViewProps {
   health: BackendHealth | null;
   activeResult: EngineImportResult | null;
   activeRunId: string | null;
   undoDepth: number;
-  localFiles: ScannedLocalFile[];
-  rootFolderName: string | null;
-  isReadingLocal: boolean;
-  localReadDone: number;
-  localReadTotal: number;
-  onPickLocalFolder: (files: FileList) => void;
-  onImportJson: (file: File) => void;
   onResultReady: (result: EngineImportResult, runId?: string, undoDepth?: number) => void;
   onRefreshHealth: () => void;
-  onClearLocal: () => void;
 }
 
 export function SortView({
@@ -39,18 +28,12 @@ export function SortView({
   activeResult,
   activeRunId,
   undoDepth,
-  localFiles,
-  rootFolderName,
-  isReadingLocal,
-  localReadDone,
-  localReadTotal,
-  onPickLocalFolder,
-  onImportJson,
   onResultReady,
   onRefreshHealth,
-  onClearLocal,
 }: SortViewProps) {
-  const [folderPath, setFolderPath] = useState('');
+  const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
+  const [pickedPhotos, setPickedPhotos] = useState<string[]>([]);
+  const [checkedPhotos, setCheckedPhotos] = useState<string[]>([]);
   const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(false);
@@ -61,11 +44,12 @@ export function SortView({
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
 
   const pollTimerRef = useRef<number | null>(null);
-  const folderInputRef = useRef<HTMLInputElement>(null);
-  const jsonInputRef = useRef<HTMLInputElement>(null);
 
   const backendOnline = Boolean(health?.ok);
   const engineReady = Boolean(health?.engine_ready);
+  const missingItems = health?.missing ?? [
+    'Local Python backend not running (run: python3 start_facenest.py)',
+  ];
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -86,7 +70,9 @@ export function SortView({
           const payload = detail.payload as unknown as EngineImportResult;
           onResultReady(payload, snap.run_id, detail.undo_depth ?? 0);
           onRefreshHealth();
-          setNotice(`Sorted ${payload.total_images_scanned} photos into ${payload.clusters.length} people folders.`);
+          setNotice(
+            `Sorted ${payload.total_images_scanned} photos into ${payload.clusters.length} people folders.`
+          );
         } else if (snap.status === 'cancelled' || snap.status === 'error') {
           stopPolling();
           if (snap.error) setError(snap.error);
@@ -98,26 +84,73 @@ export function SortView({
     }, 350);
   };
 
-  const handleNativeBrowse = async () => {
+  const handleChooseFolder = async () => {
     setError(null);
+    setNotice(null);
     try {
-      const { path } = await backendApi.pickFolder();
-      if (path) setFolderPath(path);
+      const { path } = await backendApi.pickFolder('Choose photo folder to sort');
+      if (path) {
+        setSelectedFolder(path);
+        const list = await backendApi.listFolderPhotos(path);
+        setPickedPhotos(list.photos);
+        setCheckedPhotos(list.photos);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not open native folder picker.');
+      setError(err instanceof Error ? err.message : 'Could not open OS folder picker.');
     }
   };
 
-  const handleStartBackendSort = async () => {
+  const handleChoosePhotos = async () => {
     setError(null);
     setNotice(null);
-    if (!folderPath.trim()) {
-      setError('Choose or enter a photo folder path first.');
+    try {
+      const { paths } = await backendApi.pickFiles('image');
+      if (paths.length > 0) {
+        setSelectedFolder(null);
+        setPickedPhotos(paths);
+        setCheckedPhotos(paths);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open OS photo picker.');
+    }
+  };
+
+  const togglePhoto = (p: string) => {
+    setCheckedPhotos((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]));
+  };
+
+  const handleStartSort = async () => {
+    setError(null);
+    setNotice(null);
+    if (!engineReady) return;
+    if (!selectedFolder) {
+      if (checkedPhotos.length === 0) {
+        setError('Use Choose folder or Choose photos first.');
+        return;
+      }
+      // Derive common parent directory from chosen photos
+      const parts = checkedPhotos[0].split(/[\\/]/);
+      parts.pop();
+      const parentDir = parts.join('/') || '/';
+      try {
+        const snap = await backendApi.startSort({
+          folder_path: parentDir,
+          match_threshold: matchThreshold,
+          fast: fastMode,
+          retry_closeup: retryCloseup,
+          copy_files: true,
+        });
+        setJob(snap);
+        pollJob(snap.job_id);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to start sorting.');
+      }
       return;
     }
+
     try {
       const snap = await backendApi.startSort({
-        folder_path: folderPath.trim(),
+        folder_path: selectedFolder,
         match_threshold: matchThreshold,
         fast: fastMode,
         retry_closeup: retryCloseup,
@@ -142,7 +175,7 @@ export function SortView({
       setNotice(
         applyCopy
           ? `Regrouped at ${newThreshold.toFixed(2)} and updated copied folders.`
-          : `Regrouped in memory at ${newThreshold.toFixed(2)} (no rescan).`
+          : `Regrouped instantly at ${newThreshold.toFixed(2)} (no rescan).`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Regrouping failed.');
@@ -171,17 +204,17 @@ export function SortView({
 
   return (
     <div className="space-y-10">
-      {/* Masthead */}
+      {/* Editorial Header */}
       <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
         <div className="max-w-2xl">
           <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
-            01 / Archive &amp; Sort
+            01 / Sort Photos
           </p>
           <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
-            Sort every photo by person, completely offline.
+            Sort every photo by person, offline.
           </h1>
           <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-            Scans subfolders recursively with SCRFD and ArcFace, caches face embeddings in SQLite so unchanged files skip re-decoding, and copies originals cleanly into Person 1..N, Review, and No Face.
+            Pick a folder or individual photos using your system picker. Originals are only read and copied into Person 1..N, Review, and No Face.
           </p>
         </div>
 
@@ -189,19 +222,13 @@ export function SortView({
           <div className="flex items-center gap-2">
             <span
               className={`w-2 h-2 rounded-full ${
-                engineReady
-                  ? 'bg-[#2E7D4F]'
-                  : backendOnline
-                    ? 'bg-[var(--fn-accent)]'
-                    : 'bg-[var(--fn-muted)]'
+                engineReady ? 'bg-[#2E7D4F]' : 'bg-[var(--fn-accent)]'
               }`}
             />
             <span className="text-[var(--fn-ink)] font-medium">
               {engineReady
-                ? `Engine ready · ${health?.active_provider}`
-                : backendOnline
-                  ? 'API online · install insightface/onnxruntime'
-                  : 'Browser preview mode (start Python backend locally)'}
+                ? `Ready · ${health?.active_provider}`
+                : 'Engine not ready'}
             </span>
           </div>
           {backendOnline && (
@@ -213,46 +240,73 @@ export function SortView({
         </div>
       </section>
 
-      {/* Primary Sort Controls */}
+      {/* Honest Missing Dependencies Banner (replaces preview-only mode) */}
+      {!engineReady && (
+        <section className="fn-card border-l-2 border-l-[var(--fn-accent)] p-5 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-medium text-[var(--fn-ink)]">
+            <AlertCircle className="w-4 h-4 text-[var(--fn-accent)]" />
+            <span>Sorting is disabled until these required components are ready:</span>
+          </div>
+          <ul className="list-disc pl-6 space-y-1 text-xs text-[var(--fn-muted)]">
+            {missingItems.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+          <p className="text-xs text-[var(--fn-muted)] pt-1">
+            Run one command on your PC to check dependencies, rebuild the UI, and start FaceNest:{' '}
+            <code className="font-mono text-[var(--fn-accent)]">python3 start_facenest.py</code>
+          </p>
+        </section>
+      )}
+
+      {/* Picker Controls (buttons only — ZERO typed path boxes) */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         <div className="lg:col-span-7 space-y-5">
           <div className="fn-card p-6 space-y-5">
             <div>
-              <label
-                htmlFor="sort-folder-path"
-                className="block text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium mb-2"
-              >
-                Source photo folder (all subfolders included)
-              </label>
-              <div className="flex flex-col sm:flex-row gap-2.5">
-                <input
-                  id="sort-folder-path"
-                  type="text"
-                  value={folderPath}
-                  onChange={(e) => setFolderPath(e.target.value)}
-                  placeholder="/path/to/your/photos"
-                  className="flex-1 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3.5 py-2.5 text-sm text-[var(--fn-ink)] placeholder:text-[var(--fn-muted)] focus:outline-none focus:border-[var(--fn-accent)]"
-                />
-                {backendOnline && (
-                  <button
-                    type="button"
-                    onClick={handleNativeBrowse}
-                    className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center justify-center gap-2 fn-transition cursor-pointer whitespace-nowrap"
-                  >
-                    <FolderOpen className="w-4 h-4" />
-                    Browse
-                  </button>
-                )}
+              <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium mb-3">
+                Select source using your OS picker
+              </p>
+              <div className="flex flex-wrap gap-3">
+                <button
+                  type="button"
+                  disabled={!backendOnline}
+                  onClick={handleChooseFolder}
+                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  Choose folder
+                </button>
+                <button
+                  type="button"
+                  disabled={!backendOnline}
+                  onClick={handleChoosePhotos}
+                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <Images className="w-4 h-4" />
+                  Choose photos
+                </button>
               </div>
+
+              {(selectedFolder || pickedPhotos.length > 0) && (
+                <div className="mt-4 bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 text-xs space-y-1">
+                  {selectedFolder && (
+                    <p className="font-medium break-all">{selectedFolder}</p>
+                  )}
+                  <p className="text-[var(--fn-muted)] tabular-nums">
+                    {checkedPhotos.length} of {pickedPhotos.length} photos selected
+                  </p>
+                </div>
+              )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[var(--fn-border)]">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-[var(--fn-border)]">
               <label className="flex items-start gap-2.5 text-sm cursor-pointer">
                 <input
                   type="checkbox"
                   checked={fastMode}
                   onChange={(e) => setFastMode(e.target.checked)}
-                  className="mt-0.5 accent-[#C8462B]"
+                  className="mt-0.5 accent-[var(--fn-accent)]"
                 />
                 <span>
                   <span className="font-medium block">Fast model (buffalo_s)</span>
@@ -264,7 +318,7 @@ export function SortView({
                   type="checkbox"
                   checked={retryCloseup}
                   onChange={(e) => setRetryCloseup(e.target.checked)}
-                  className="mt-0.5 accent-[#C8462B]"
+                  className="mt-0.5 accent-[var(--fn-accent)]"
                 />
                 <span>
                   <span className="font-medium block">Retry close-up padding</span>
@@ -276,68 +330,72 @@ export function SortView({
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
                 type="button"
-                onClick={handleStartBackendSort}
-                disabled={!backendOnline || job?.status === 'running' || job?.status === 'paused'}
-                className="px-5 py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-45 text-[#F6F3EE] text-sm font-medium fn-transition cursor-pointer disabled:cursor-not-allowed"
+                onClick={handleStartSort}
+                disabled={
+                  !engineReady ||
+                  checkedPhotos.length === 0 ||
+                  job?.status === 'running' ||
+                  job?.status === 'paused'
+                }
+                className="px-5 py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium fn-transition cursor-pointer disabled:cursor-not-allowed"
               >
-                Start offline sort
+                Sort photos
               </button>
-
-              <button
-                type="button"
-                onClick={() => folderInputRef.current?.click()}
-                className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium fn-transition cursor-pointer"
-              >
-                Inspect folder in browser
-              </button>
-              <input
-                ref={folderInputRef}
-                type="file"
-                multiple
-                className="hidden"
-                {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
-                onChange={(e) => {
-                  if (e.target.files?.length) onPickLocalFolder(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-
-              <button
-                type="button"
-                onClick={() => jsonInputRef.current?.click()}
-                className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium fn-transition cursor-pointer"
-              >
-                Open JSON report
-              </button>
-              <input
-                ref={jsonInputRef}
-                type="file"
-                accept=".json"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) onImportJson(f);
-                  e.target.value = '';
-                }}
-              />
             </div>
-
-            {!backendOnline && (
-              <div className="bg-[var(--fn-surface)] border border-[var(--fn-border)] p-4 text-xs leading-relaxed">
-                <p className="font-medium text-[var(--fn-ink)] mb-1">
-                  Start the local Python backend with one command:
-                </p>
-                <code className="block font-mono text-[var(--fn-accent)] mt-1">
-                  python3 start_facenest.py
-                </code>
-                <p className="text-[var(--fn-muted)] mt-1.5">
-                  You can still inspect a real local folder (EXIF rotation, blur scores, duplicate filenames) or import a JSON report directly in the browser right now.
-                </p>
-              </div>
-            )}
           </div>
 
-          {/* Live Job Progress (Stage 2) */}
+          {/* Multi-select Thumbnail Grid with Select All */}
+          {pickedPhotos.length > 0 && (
+            <div className="fn-card p-5 space-y-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium tabular-nums">
+                  {checkedPhotos.length} / {pickedPhotos.length} selected
+                </span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setCheckedPhotos(pickedPhotos)}
+                    className="font-medium text-[var(--fn-accent)] cursor-pointer"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCheckedPhotos([])}
+                    className="text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 max-h-64 overflow-y-auto">
+                {pickedPhotos.slice(0, 60).map((p) => {
+                  const isChecked = checkedPhotos.includes(p);
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => togglePhoto(p)}
+                      className={`relative border p-0.5 cursor-pointer fn-transition ${
+                        isChecked
+                          ? 'border-[var(--fn-accent)]'
+                          : 'border-[var(--fn-border)] opacity-60'
+                      }`}
+                    >
+                      <img
+                        src={mediaUrl(p)}
+                        alt={p.split(/[\\/]/).pop() ?? ''}
+                        loading="lazy"
+                        className="aspect-square w-full object-cover"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Live Job Progress */}
           {job && (
             <div className="fn-card p-5 space-y-3">
               <div className="flex items-center justify-between gap-4">
@@ -359,10 +417,12 @@ export function SortView({
 
               <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--fn-muted)] tabular-nums">
                 <span>
-                  {job.done}/{job.total} photos · {job.images_per_sec.toFixed(1)} img/s · Cache hits: {job.cache_hits}
+                  {job.done}/{job.total} · {job.images_per_sec.toFixed(1)} img/s · Cache hits: {job.cache_hits}
                 </span>
                 <span>
-                  {job.eta_seconds !== null ? `ETA ${job.eta_seconds.toFixed(0)}s` : `Elapsed ${job.elapsed_seconds.toFixed(1)}s`}
+                  {job.eta_seconds !== null
+                    ? `ETA ${job.eta_seconds.toFixed(0)}s`
+                    : `Elapsed ${job.elapsed_seconds.toFixed(1)}s`}
                 </span>
               </div>
 
@@ -401,18 +461,18 @@ export function SortView({
           )}
 
           {error && (
-            <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm text-[var(--fn-ink)]">
+            <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm">
               {error}
             </div>
           )}
           {notice && (
-            <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-4 py-3 text-sm text-[var(--fn-ink)]">
+            <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-4 py-3 text-sm">
               {notice}
             </div>
           )}
         </div>
 
-        {/* Right Editorial Column: Threshold Slider & Cache */}
+        {/* Right Column: Match Slider & Cache */}
         <aside className="lg:col-span-5 space-y-5">
           <div className="fn-card p-6 space-y-4">
             <div className="flex items-center justify-between">
@@ -443,7 +503,7 @@ export function SortView({
             </div>
 
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Raise if different people share a folder; lower if one person splits into two. Regrouping reuses cached embeddings instantly without rescanning.
+              Regroup cached embeddings instantly without rescanning. Raise if different people mix; lower if one person splits.
             </p>
 
             {activeRunId && backendOnline && (
@@ -452,9 +512,9 @@ export function SortView({
                   type="button"
                   disabled={busyRegroup}
                   onClick={() => handleRegroup(matchThreshold, false)}
-                  className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium fn-transition cursor-pointer disabled:opacity-50"
+                  className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer disabled:opacity-50"
                 >
-                  {busyRegroup ? 'Regrouping...' : 'Regroup without rescan'}
+                  {busyRegroup ? 'Regrouping...' : 'Regroup now'}
                 </button>
                 <button
                   type="button"
@@ -479,10 +539,10 @@ export function SortView({
 
           <div className="fn-card p-6 space-y-3">
             <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
-              Copy-only guarantee &amp; SQLite cache
+              Copy-only &amp; SQLite cache
             </p>
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Originals are only read. Output folders are always excluded from future scans, and duplicate filenames across subfolders are preserved with folder prefixes.
+              Originals are never moved or deleted. Output folders are always excluded from future scans, and duplicate filenames across subfolders are preserved.
             </p>
             {backendOnline && (
               <div className="flex items-center justify-between pt-2 border-t border-[var(--fn-border)] text-xs">
@@ -504,7 +564,7 @@ export function SortView({
         </aside>
       </section>
 
-      {/* Active Run Contact Sheet */}
+      {/* Active Run Results */}
       {activeResult && (
         <section className="pt-8 border-t border-[var(--fn-border)] space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -520,9 +580,6 @@ export function SortView({
                 {activeResult.no_face_paths.length} · Unreadable: {activeResult.unreadable_files.length}
                 {typeof activeResult.images_per_sec === 'number' && activeResult.images_per_sec > 0
                   ? ` · ${activeResult.images_per_sec.toFixed(1)} img/s`
-                  : ''}
-                {typeof activeResult.max_between_person_similarity === 'number'
-                  ? ` · Max cross-person sim ${activeResult.max_between_person_similarity}`
                   : ''}
               </p>
             </div>
@@ -578,7 +635,8 @@ export function SortView({
           {activeCluster && activeCluster.photo_paths && activeCluster.photo_paths.length > 0 && backendOnline && (
             <div className="space-y-3 pt-4">
               <h3 className="fn-serif text-xl font-medium">
-                {activeCluster.name} <span className="italic text-[var(--fn-muted)]">({activeCluster.photo_paths.length})</span>
+                {activeCluster.name}{' '}
+                <span className="italic text-[var(--fn-muted)]">({activeCluster.photo_paths.length})</span>
               </h3>
               <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
                 {activeCluster.photo_paths.slice(0, 24).map((p) => (
@@ -589,51 +647,6 @@ export function SortView({
               </div>
             </div>
           )}
-        </section>
-      )}
-
-      {/* Browser Local Inspection Sheet (when user uses browser folder picker) */}
-      {(isReadingLocal || localFiles.length > 0) && (
-        <section className="pt-8 border-t border-[var(--fn-border)] space-y-4">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
-                Browser Local Inspection
-              </p>
-              <h2 className="fn-serif text-2xl font-medium">
-                {rootFolderName ?? 'Selected folder'}{' '}
-                <span className="italic text-[var(--fn-muted)]">
-                  ({isReadingLocal ? `${localReadDone}/${localReadTotal}` : `${localFiles.length} images`})
-                </span>
-              </h2>
-            </div>
-            <button
-              type="button"
-              onClick={onClearLocal}
-              className="text-xs text-[var(--fn-muted)] hover:text-[var(--fn-accent)] cursor-pointer"
-            >
-              Clear
-            </button>
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
-            {localFiles.slice(0, 36).map((f) => (
-              <div key={f.id} className="fn-card p-1.5">
-                <div className="aspect-square bg-[var(--fn-surface)] overflow-hidden flex items-center justify-center">
-                  {f.previewUrl ? (
-                    <img src={f.previewUrl} alt={f.filename} className="w-full h-full object-cover" />
-                  ) : (
-                    <span className="text-[11px] text-[var(--fn-muted)] uppercase">{f.ext}</span>
-                  )}
-                </div>
-                <p className="text-[11px] truncate mt-1.5 font-medium">{f.filename}</p>
-                <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
-                  {f.status === 'ok'
-                    ? `Blur ${Math.round(f.blurScore ?? 0)} · EXIF ${f.exifOrientation}`
-                    : f.status}
-                </p>
-              </div>
-            ))}
-          </div>
         </section>
       )}
     </div>

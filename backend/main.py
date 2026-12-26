@@ -2,19 +2,18 @@
 
 Runs entirely on 127.0.0.1 (no cloud uploads, no telemetry).
 Exposes REST APIs for:
+  - Detailed dependency readiness check (missing items clearly reported)
+  - Cross-OS native pickers: Choose folder, Choose photos (multi-select), Choose video, Choose music, Save file
   - Stage 1 & 2: Folder sorting, live threshold regrouping, cache stats, pause/resume/cancel
   - Stage 3: Full-length FFmpeg frame extraction with disk check & paged thumbnails
-  - Stage 4: FFmpeg slideshow MP4 maker (seconds, resolution, fade, optional music)
+  - Stage 4: FFmpeg slideshow MP4 maker
   - Stage 5: SQLite history (list, reopen, rename, open folder, remove)
-  - Stage 6: Selfie search, best shot, duplicates, blur finder, appearance video, merge/split/rename/undo
-  - Native desktop file/folder picker dialogs (via tkinter)
-
-Start with one command from repo root:
-  python3 start_facenest.py
+  - Stage 6 & 8: Selfie search, best shot, duplicate & blur cleanup (reversible trash),
+                 who-appears-together albums, video person timeline, one-person highlight video,
+                 and zero-dependency contact sheet PDF
 """
 from __future__ import annotations
 
-import os
 import platform
 import shutil
 import subprocess
@@ -32,15 +31,23 @@ from pydantic import BaseModel, Field
 
 from backend.core.db import FaceNestDB
 from backend.core.extras import (
+    build_together_albums,
+    build_video_person_timeline,
     export_person_appearances_video,
     find_blurry_items,
     find_exact_duplicates,
     find_person_by_embedding,
     merge_clusters_with_undo,
+    move_to_cleanup_trash,
     rank_best_shots_per_person,
     rename_cluster_with_undo,
+    restore_from_cleanup_trash,
     split_face_with_undo,
 )
+from backend.core.os_pickers import pick_files as os_pick_files
+from backend.core.os_pickers import pick_folder as os_pick_folder
+from backend.core.os_pickers import pick_save_file as os_pick_save_file
+from backend.core.pdf_sheet import generate_contact_sheet_pdf
 from backend.core.sorter import (
     DEFAULT_MATCH_THRESHOLD,
     JobController,
@@ -65,9 +72,10 @@ ALLOWED_MEDIA_EXT = {
     ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif",
     ".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v",
     ".mp3", ".wav", ".m4a", ".aac", ".flac",
+    ".pdf",
 }
 
-app = FastAPI(title="FaceNest Offline Local Backend", version="2.0.0")
+app = FastAPI(title="FaceNest Offline Local Backend", version="3.0.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -102,28 +110,56 @@ def _get_job(job_id: str) -> JobController:
     return ctrl
 
 
+def _check_module(name: str) -> bool:
+    try:
+        __import__(name)
+        return True
+    except Exception:
+        return False
+
+
 # ----------------------------------------------------------------------
-# Health & Environment Capability Check
+# Health & Explicit Missing-Dependency Check
 # ----------------------------------------------------------------------
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     providers, active = detect_available_provider()
-    has_insightface = False
-    try:
-        import insightface  # noqa: F401
+    has_insightface = _check_module("insightface")
+    has_ort = _check_module("onnxruntime")
+    has_cv2 = _check_module("cv2")
+    has_pil = _check_module("PIL")
+    has_np = _check_module("numpy")
+    has_ffmpeg = bool(shutil.which("ffmpeg"))
+    has_ffprobe = bool(shutil.which("ffprobe"))
 
-        has_insightface = True
-    except Exception:
-        pass
+    missing: list[str] = []
+    if not has_insightface:
+        missing.append("insightface (pip install insightface)")
+    if not has_ort:
+        missing.append("onnxruntime (pip install onnxruntime or onnxruntime-gpu)")
+    if not has_cv2:
+        missing.append("opencv-python (pip install opencv-python)")
+    if not has_pil:
+        missing.append("pillow (pip install pillow)")
+    if not has_np:
+        missing.append("numpy (pip install numpy)")
+    if not has_ffmpeg:
+        missing.append("ffmpeg (install FFmpeg and add to PATH)")
+    if not has_ffprobe:
+        missing.append("ffprobe (included with FFmpeg)")
+
+    engine_ready = bool(has_insightface and has_ort and has_cv2 and has_pil and has_np and providers)
     return {
         "ok": True,
         "offline": True,
-        "engine_ready": bool(providers and has_insightface),
+        "engine_ready": engine_ready,
         "insightface_installed": has_insightface,
         "providers": providers,
         "active_provider": active,
-        "ffmpeg_installed": bool(shutil.which("ffmpeg")),
-        "ffprobe_installed": bool(shutil.which("ffprobe")),
+        "ffmpeg_installed": has_ffmpeg,
+        "ffprobe_installed": has_ffprobe,
+        "missing": missing,
+        "os": platform.system(),
         "cache": DB.cache_stats(),
         "runs_count": len(DB.list_runs(limit=500)),
         "resolutions": list(RESOLUTIONS.keys()),
@@ -131,43 +167,43 @@ def health() -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------
-# Native OS Pickers & Safe Local File Preview
+# Cross-OS Native Pickers (no typed path boxes needed anywhere)
 # ----------------------------------------------------------------------
 @app.post("/api/system/pick-folder")
-def pick_folder() -> dict[str, str | None]:
+def api_pick_folder(title: str = Query("Choose a folder")) -> dict[str, str | None]:
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        selected = filedialog.askdirectory(title="Select photo folder for FaceNest")
-        root.destroy()
-        return {"path": selected or None}
+        return {"path": os_pick_folder(title=title)}
     except Exception as exc:
-        raise HTTPException(status_code=501, detail=f"Desktop picker unavailable: {exc}")
+        raise HTTPException(status_code=501, detail=f"OS folder picker unavailable: {exc}")
 
 
 @app.post("/api/system/pick-file")
-def pick_file(kind: str = Query("video", pattern="^(video|image|audio)$")) -> dict[str, str | None]:
-    filetypes = {
-        "video": [("Video files", "*.mp4 *.mov *.avi *.mkv *.webm *.m4v *.3gp"), ("All files", "*.*")],
-        "image": [("Image files", "*.jpg *.jpeg *.png *.webp *.bmp *.heic *.heif"), ("All files", "*.*")],
-        "audio": [("Audio files", "*.mp3 *.wav *.m4a *.aac *.flac"), ("All files", "*.*")],
-    }[kind]
+def api_pick_file(kind: str = Query("video", pattern="^(video|image|audio)$")) -> dict[str, str | None]:
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        selected = filedialog.askopenfilename(title=f"Select {kind} file", filetypes=filetypes)
-        root.destroy()
-        return {"path": selected or None}
+        picked = os_pick_files(title=f"Choose {kind}", multiple=False, kind=kind)
+        return {"path": picked[0] if picked else None}
     except Exception as exc:
-        raise HTTPException(status_code=501, detail=f"Desktop picker unavailable: {exc}")
+        raise HTTPException(status_code=501, detail=f"OS file picker unavailable: {exc}")
+
+
+@app.post("/api/system/pick-files")
+def api_pick_files(kind: str = Query("image", pattern="^(image|video|audio)$")) -> dict[str, list[str]]:
+    try:
+        picked = os_pick_files(title=f"Choose {kind} files", multiple=True, kind=kind)
+        return {"paths": picked}
+    except Exception as exc:
+        raise HTTPException(status_code=501, detail=f"OS multi-file picker unavailable: {exc}")
+
+
+@app.post("/api/system/save-file")
+def api_save_file(
+    default_name: str = Query("facenest_output.mp4"),
+    extension: str = Query(".mp4"),
+) -> dict[str, str | None]:
+    try:
+        return {"path": os_pick_save_file(default_name=default_name, extension=extension)}
+    except Exception as exc:
+        raise HTTPException(status_code=501, detail=f"OS save dialog unavailable: {exc}")
 
 
 @app.post("/api/system/open-folder")
@@ -194,7 +230,7 @@ def serve_local_media(path: str = Query(...)):
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found.")
     if target.suffix.lower() not in ALLOWED_MEDIA_EXT:
-        raise HTTPException(status_code=403, detail="Only image, video, and audio files can be previewed.")
+        raise HTTPException(status_code=403, detail="Only media and PDF files can be previewed.")
     return FileResponse(str(target))
 
 
@@ -208,7 +244,7 @@ def list_folder_photos(path: str = Query(...)) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------
-# Stage 1 & 2: Sort Photos + Slider Regroup + Pause / Resume / Cancel
+# Sorting + Regroup Slider + Speed Controls
 # ----------------------------------------------------------------------
 class SortRequest(BaseModel):
     folder_path: str
@@ -314,12 +350,11 @@ def regroup_run(run_id: str, req: RegroupRequest) -> dict[str, Any]:
 
 @app.delete("/api/cache")
 def clear_cache() -> dict[str, int]:
-    deleted = DB.clear_cache()
-    return {"cleared_entries": deleted}
+    return {"cleared_entries": DB.clear_cache()}
 
 
 # ----------------------------------------------------------------------
-# Stage 3: Full-Length Video Frame Extraction & Paged Thumbnails
+# Full-Length Video Frame Extraction & Paged Thumbnails
 # ----------------------------------------------------------------------
 @app.get("/api/video/probe")
 def api_probe_video(path: str = Query(...)) -> dict[str, Any]:
@@ -332,7 +367,7 @@ def api_probe_video(path: str = Query(...)) -> dict[str, Any]:
 class VideoExtractRequest(BaseModel):
     video_path: str
     output_dir: str | None = None
-    classify_people: bool = False
+    classify_people: bool = True
     match_threshold: float = Field(default=DEFAULT_MATCH_THRESHOLD, ge=0.15, le=0.95)
     jpeg_quality: int = Field(default=3, ge=2, le=15)
 
@@ -370,7 +405,7 @@ def api_paged_frames(
 
 
 # ----------------------------------------------------------------------
-# Stage 4: Make Video Slideshow MP4 with FFmpeg
+# Make Video Slideshow MP4
 # ----------------------------------------------------------------------
 class MakeVideoRequest(BaseModel):
     image_paths: list[str]
@@ -400,7 +435,7 @@ def api_make_video(req: MakeVideoRequest) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------
-# Stage 5: SQLite History CRUD
+# SQLite History CRUD
 # ----------------------------------------------------------------------
 @app.get("/api/runs")
 def api_list_runs(limit: int = Query(100, ge=1, le=500)) -> dict[str, Any]:
@@ -434,7 +469,8 @@ def api_remove_run(run_id: str) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------
-# Stage 6: Extras (selfie search, best shot, duplicates, blur, merge/split/rename/undo)
+# Item 8 Extras (selfie, best shots, dup/blur cleanup, together albums,
+# video timeline, highlight video, contact sheet PDF, merge/split/rename/undo)
 # ----------------------------------------------------------------------
 @app.get("/api/runs/{run_id}/best-shots")
 def api_best_shots(run_id: str) -> dict[str, Any]:
@@ -442,6 +478,22 @@ def api_best_shots(run_id: str) -> dict[str, Any]:
     if not run:
         raise HTTPException(status_code=404, detail="Run not found.")
     return {"best_shots": rank_best_shots_per_person(run["payload"])}
+
+
+@app.get("/api/runs/{run_id}/together-albums")
+def api_together_albums(run_id: str) -> dict[str, Any]:
+    run = DB.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return {"albums": build_together_albums(run["payload"])}
+
+
+@app.get("/api/runs/{run_id}/person-timeline")
+def api_person_timeline(run_id: str, fps: float = Query(25.0, ge=0.1, le=240.0)) -> dict[str, Any]:
+    run = DB.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return {"timelines": build_video_person_timeline(run["payload"], fps=fps)}
 
 
 @app.get("/api/runs/{run_id}/blurry")
@@ -455,6 +507,46 @@ def api_blurry(run_id: str, threshold: float = Query(45.0, ge=1.0, le=500.0)) ->
 @app.get("/api/duplicates")
 def api_duplicates(folder: str = Query(...)) -> dict[str, Any]:
     return {"groups": find_exact_duplicates(folder)}
+
+
+class CleanupMoveRequest(BaseModel):
+    paths: list[str]
+    trash_dir: str
+
+
+@app.post("/api/cleanup/move")
+def api_cleanup_move(req: CleanupMoveRequest) -> dict[str, Any]:
+    return move_to_cleanup_trash(req.paths, req.trash_dir)
+
+
+@app.post("/api/cleanup/restore")
+def api_cleanup_restore(body: dict[str, str]) -> dict[str, Any]:
+    mp = body.get("manifest_path", "")
+    if not mp:
+        raise HTTPException(status_code=400, detail="manifest_path is required.")
+    return restore_from_cleanup_trash(mp)
+
+
+class ContactSheetRequest(BaseModel):
+    image_paths: list[str]
+    output_path: str
+    title: str = "FaceNest Contact Sheet"
+    cols: int = Field(default=4, ge=1, le=6)
+    rows: int = Field(default=5, ge=1, le=8)
+
+
+@app.post("/api/contact-sheet-pdf")
+def api_contact_sheet_pdf(req: ContactSheetRequest) -> dict[str, Any]:
+    try:
+        return generate_contact_sheet_pdf(
+            req.image_paths,
+            req.output_path,
+            title=req.title,
+            cols=req.cols,
+            rows=req.rows,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/runs/{run_id}/selfie-search")
@@ -476,8 +568,7 @@ async def api_selfie_search(
 
         suffix = Path(file.filename or "selfie.jpg").suffix or ".jpg"
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-            data = await file.read()
-            tmp.write(data)
+            tmp.write(await file.read())
             tmp_path = Path(tmp.name)
         try:
             engine = facenest_sort.load_engine(fast=False)
@@ -487,9 +578,8 @@ async def api_selfie_search(
             faces = facenest_sort.analyse(engine, img, retry_closeup=True)
             if not faces:
                 return {"matches": [], "message": "No face detected in the selfie."}
-            query_emb = faces[0][0]
             matches = find_person_by_embedding(
-                query_emb, run["payload"].get("all_faces", []), threshold=threshold
+                faces[0][0], run["payload"].get("all_faces", []), threshold=threshold
             )
             return {"matches": matches, "threshold": threshold}
         finally:
@@ -547,7 +637,7 @@ def api_person_video(run_id: str, cluster_id: str, body: dict[str, Any]) -> dict
 
 
 # ----------------------------------------------------------------------
-# Serve built React app (single-command production mode)
+# Serve rebuilt React UI
 # ----------------------------------------------------------------------
 if DIST_DIR.exists() and (DIST_DIR / "index.html").exists():
     app.mount("/assets", StaticFiles(directory=str(DIST_DIR / "assets")), name="assets")

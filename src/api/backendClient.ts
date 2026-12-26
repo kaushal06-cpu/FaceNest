@@ -30,9 +30,19 @@ export function mediaUrl(absPath: string): string {
 export const backendApi = {
   health: () => requestJson<BackendHealth>('/api/health'),
 
-  pickFolder: () => requestJson<{ path: string | null }>('/api/system/pick-folder', { method: 'POST' }),
+  pickFolder: (title = 'Choose a folder') =>
+    requestJson<{ path: string | null }>(`/api/system/pick-folder?title=${encodeURIComponent(title)}`, {
+      method: 'POST',
+    }),
   pickFile: (kind: 'video' | 'image' | 'audio') =>
     requestJson<{ path: string | null }>(`/api/system/pick-file?kind=${kind}`, { method: 'POST' }),
+  pickFiles: (kind: 'image' | 'video' | 'audio' = 'image') =>
+    requestJson<{ paths: string[] }>(`/api/system/pick-files?kind=${kind}`, { method: 'POST' }),
+  saveFile: (defaultName: string, extension: string) =>
+    requestJson<{ path: string | null }>(
+      `/api/system/save-file?default_name=${encodeURIComponent(defaultName)}&extension=${encodeURIComponent(extension)}`,
+      { method: 'POST' }
+    ),
   openFolder: (path: string) =>
     requestJson<{ opened: string }>('/api/system/open-folder', {
       method: 'POST',
@@ -158,6 +168,34 @@ export const backendApi = {
       }>;
     }>(`/api/runs/${runId}/best-shots`),
 
+  togetherAlbums: (runId: string) =>
+    requestJson<{
+      albums: Array<{
+        album_id: string;
+        people_ids: string[];
+        title: string;
+        photo_count: number;
+        photo_paths: string[];
+      }>;
+    }>(`/api/runs/${runId}/together-albums`),
+
+  personTimeline: (runId: string, fps = 25) =>
+    requestJson<{
+      timelines: Array<{
+        cluster_id: string;
+        name: string;
+        total_frames_present: number;
+        total_duration_seconds: number;
+        segments: Array<{
+          start_frame: number;
+          end_frame: number;
+          start_seconds: number;
+          end_seconds: number;
+          frame_count: number;
+        }>;
+      }>;
+    }>(`/api/runs/${runId}/person-timeline?fps=${fps}`),
+
   blurryItems: (runId: string, threshold: number) =>
     requestJson<{ blurry: Array<{ photo_path: string; blur_score: number }> }>(
       `/api/runs/${runId}/blurry?threshold=${threshold}`
@@ -167,6 +205,30 @@ export const backendApi = {
     requestJson<{
       groups: Array<{ sha256: string; count: number; wasted_bytes: number; paths: string[] }>;
     }>(`/api/duplicates?folder=${encodeURIComponent(folder)}`),
+
+  cleanupMove: (paths: string[], trash_dir: string) =>
+    requestJson<{ moved_count: number; trash_dir: string; manifest_path: string }>(
+      '/api/cleanup/move',
+      { method: 'POST', body: JSON.stringify({ paths, trash_dir }) }
+    ),
+
+  cleanupRestore: (manifest_path: string) =>
+    requestJson<{ restored_count: number }>('/api/cleanup/restore', {
+      method: 'POST',
+      body: JSON.stringify({ manifest_path }),
+    }),
+
+  contactSheetPdf: (body: {
+    image_paths: string[];
+    output_path: string;
+    title: string;
+    cols?: number;
+    rows?: number;
+  }) =>
+    requestJson<{ output_path: string; pages: number; image_count: number; file_size_bytes: number }>(
+      '/api/contact-sheet-pdf',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
 
   selfieSearch: (runId: string, file: File, threshold: number) => {
     const fd = new FormData();
