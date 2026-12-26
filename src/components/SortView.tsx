@@ -854,6 +854,23 @@ export function SortView({
     setNotice(`Merged ${mergedCount} split group(s) and remembered these corrections.`);
   };
 
+  const handleMoveAllSuggested = () => {
+    if (!activeBrowserRun || !suspiciousFlags) return;
+    let current = activeBrowserRun.result;
+    let moved = 0;
+    for (const flag of suspiciousFlags) {
+      const to = flag.closestOtherClusterId;
+      const has = (id: string) => current.clusters.some((c) => c.cluster_id === id);
+      if (!to || !has(to) || !has(flag.clusterId)) continue;
+      current = moveFaceToCluster(current, flag.clusterId, to, flag.faceId);
+      moved += 1;
+    }
+    if (moved === 0) return;
+    applyBrowserMutation(`Move ${moved} face(s)`, current);
+    setSuspiciousFlags(null);
+    setNotice(`Moved ${moved} face(s). Use Undo if any are wrong.`);
+  };
+
   const handleAssignUnclearFace = (faceId: string, targetClusterId: string | '__new__') => {
     if (!activeBrowserRun) return;
     const allFaces = activeBrowserRun.result.all_faces ?? [];
@@ -2134,6 +2151,15 @@ export function SortView({
                     ? 'Match check: every face looks well matched.'
                     : `Match check: ${suspiciousFlags.length} potentially mis-matched face(s)`}
                 </p>
+                {suspiciousFlags.some((f) => f.closestOtherClusterId) && (
+                  <button
+                    type="button"
+                    onClick={handleMoveAllSuggested}
+                    className="ml-auto px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium cursor-pointer"
+                  >
+                    Move all ({suspiciousFlags.filter((f) => f.closestOtherClusterId).length})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setSuspiciousFlags(null)}
