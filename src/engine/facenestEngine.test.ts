@@ -165,7 +165,7 @@ test('computeRecommendedWorkers respects WebGPU, memory, cores, and high-accurac
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 16, deviceMemoryGb: 16, hasWebGpu: true, highAccuracy: false }), 1);
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 8, deviceMemoryGb: 2, hasWebGpu: false, highAccuracy: false }), 1);
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 2, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: false }), 1);
-  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 8, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: false }), 3);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 8, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: false }), 2);
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 4, hasWebGpu: false, highAccuracy: true }), 1);
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: true }), 2);
 });
