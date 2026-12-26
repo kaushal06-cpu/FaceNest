@@ -8,10 +8,12 @@ import {
   type ScrfdStrideOutput,
 } from '../utils/scrfdMath';
 
-const DET_MODEL_URL = '/models/det_500m.onnx';
-const REC_MODEL_URL = '/models/w600k_mbf.onnx';
+import { publicAssetUrl } from '../utils/assetUrl';
 
-ort.env.wasm.wasmPaths = '/ort/';
+const DET_MODEL_URL = publicAssetUrl('models/det_500m.onnx');
+const REC_MODEL_URL = publicAssetUrl('models/w600k_mbf.onnx');
+
+ort.env.wasm.wasmPaths = publicAssetUrl('ort/');
 ort.env.wasm.numThreads = 1; // safe without COOP/COEP headers across all PC & phone browsers
 ort.env.wasm.proxy = false;
 
@@ -86,7 +88,7 @@ async function ensureInitialized(preferWebGpu = true): Promise<'WebGPU' | 'WASM'
         lastErr = err;
       }
     }
-    throw lastErr instanceof Error ? lastErr : new Error('Failed to initialize ONNX Runtime Web.');
+    throw lastErr instanceof Error ? lastErr : new Error('Could not start on-device photo sorting.');
   })();
 
   try {

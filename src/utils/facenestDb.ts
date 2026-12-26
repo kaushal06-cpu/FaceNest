@@ -1,20 +1,24 @@
 /**
- * IndexedDB persistence for FaceNest browser mode:
- * - Full sort runs (metadata, embeddings, clusters, undo stack, item blobs for full reopen)
- * - Face detection/embedding cache keyed by SHA-256 content hash
- * - Long-video extracted frame blobs stored individually to avoid exhausting RAM
+ * Local browser storage (IndexedDB v2) for FaceNest:
+ * - runs: full sorted photo/PDF/video runs (reopen after restart)
+ * - face_cache: content-hash cache so rescans stay fast
+ * - video_frames: individual video frame Blobs for memory-safe long videos
+ * - drafts: saved work-in-progress sessions (files, settings, partial progress) for resume after reload
+ * - history_entries: unified log of video extractions and Studio exports so History keeps everything
  */
 import type { EngineFaceObservation, EngineImportResult } from '../types/facenest';
 
 const DB_NAME = 'facenest_browser_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_RUNS = 'runs';
 const STORE_CACHE = 'face_cache';
 const STORE_VIDEO_FRAMES = 'video_frames';
+const STORE_DRAFTS = 'drafts';
+const STORE_MEDIA_HISTORY = 'media_history';
 
 export interface StoredRunItem {
-  id: string; // matches EngineFaceObservation.photo_path / no_face_paths
+  id: string;
   name: string;
   relPath: string;
   sourceKind: 'image' | 'pdf-page' | 'video-frame';
@@ -30,7 +34,7 @@ export interface StoredBrowserRun {
   name: string;
   runType: 'photos' | 'video';
   sourceLabel: string;
-  createdAt: number; // ms epoch
+  createdAt: number;
   matchThreshold: number;
   provider: string;
   elapsedSeconds: number;
@@ -40,7 +44,7 @@ export interface StoredBrowserRun {
   result: EngineImportResult;
   undoStack: Array<{ action: string; result: EngineImportResult }>;
   items: StoredRunItem[];
-  thumbnails: string[]; // small JPEG data URLs for instant History list
+  thumbnails: string[];
 }
 
 export interface StoredBrowserRunSummary {
@@ -64,18 +68,101 @@ export interface StoredBrowserRunSummary {
 }
 
 export interface CachedFaceRecord {
-  key: string; // `${sha256}:${inputSize}`
+  key: string;
   faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
   cachedAt: number;
 }
 
 export interface StoredVideoFrameRecord {
-  key: string; // `${videoRunId}:${index}`
+  key: string;
   videoRunId: string;
   index: number;
   timestampSeconds: number;
   name: string;
   blob: Blob;
+}
+
+export interface DraftSortItem {
+  id: string;
+  name: string;
+  relPath: string;
+  sourceKind: 'image' | 'pdf-page';
+  sourcePdfName?: string;
+  blob: Blob;
+}
+
+export interface SortDraftRecord {
+  id: 'sort_draft';
+  updatedAt: number;
+  sourceLabel: string | null;
+  matchThreshold: number;
+  fastMode: boolean;
+  retryCloseup: boolean;
+  includeGroupInPersonZip: boolean;
+  checkedIds: string[];
+  items: DraftSortItem[];
+  // Partial job checkpoint for resume after reload
+  pendingJob?: {
+    runId: string;
+    total: number;
+    completedIds: string[];
+    allFaces: EngineFaceObservation[];
+    noFacePaths: string[];
+    unreadableFiles: Array<{ path: string; reason: string }>;
+    storedItems: StoredRunItem[];
+    thumbnails: string[];
+    elapsedBeforeMs: number;
+    cacheHits: number;
+    faceSeq: number;
+  } | null;
+}
+
+export interface VideoDraftRecord {
+  id: 'video_draft';
+  updatedAt: number;
+  videoRunId: string;
+  videoName: string;
+  videoSizeBytes: number;
+  videoMime: string;
+  width: number;
+  height: number;
+  durationSeconds: number;
+  mode: 'fps' | 'every';
+  fps: number;
+  maxEdge: number;
+  completedCount: number;
+  expectedTotal: number;
+  lastTimestampSeconds: number;
+  frameMetas: Array<{
+    index: number;
+    timestampSeconds: number;
+    name: string;
+    sizeBytes: number;
+  }>;
+  sourceBlob?: Blob | null;
+}
+
+export interface MediaHistoryRecord {
+  id: string;
+  kind: 'video-extract' | 'studio-export';
+  title: string;
+  createdAt: number;
+  sizeBytes: number;
+  durationSeconds: number;
+  resolution: string;
+  frameCount?: number;
+  videoRunId?: string;
+  mode?: 'fps' | 'every';
+  fps?: number;
+  mimeType?: string;
+  blob?: Blob; // for Studio WebM exports (reopen & replay/download)
+  thumbnail?: string; // small JPEG data URL
+  videoFramesMeta?: Array<{
+    index: number;
+    timestampSeconds: number;
+    name: string;
+    sizeBytes: number;
+  }>;
 }
 
 export interface StorageEstimateInfo {
@@ -84,6 +171,7 @@ export interface StorageEstimateInfo {
   runsCount: number;
   cacheCount: number;
   videoFramesCount: number;
+  mediaHistoryCount: number;
   persistedBytesEstimate: number;
 }
 
@@ -102,16 +190,22 @@ function openDb(): Promise<IDBDatabase> {
         const s = db.createObjectStore(STORE_VIDEO_FRAMES, { keyPath: 'key' });
         s.createIndex('by_run', 'videoRunId', { unique: false });
       }
+      if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
+        db.createObjectStore(STORE_DRAFTS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_MEDIA_HISTORY)) {
+        db.createObjectStore(STORE_MEDIA_HISTORY, { keyPath: 'id' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('Could not open IndexedDB.'));
+    req.onerror = () => reject(req.error ?? new Error('Could not open local browser storage.'));
   });
 }
 
 function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed.'));
+    req.onerror = () => reject(req.error ?? new Error('Local storage request failed.'));
   });
 }
 
@@ -122,7 +216,7 @@ export async function saveBrowserRun(run: StoredBrowserRun): Promise<void> {
     tx.objectStore(STORE_RUNS).put(run);
     await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save run to IndexedDB.'));
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to save run in browser storage.'));
     });
   } finally {
     db.close();
@@ -210,7 +304,7 @@ export async function setCachedFaces(record: CachedFaceRecord): Promise<void> {
     tx.objectStore(STORE_CACHE).put(record);
     await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to cache faces.'));
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to cache photo data.'));
     });
   } finally {
     db.close();
@@ -275,6 +369,108 @@ export async function clearVideoRunFrames(videoRunId: string): Promise<void> {
   }
 }
 
+export async function saveDraftRecord(record: SortDraftRecord | VideoDraftRecord): Promise<void> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_DRAFTS, 'readwrite');
+    tx.objectStore(STORE_DRAFTS).put(record);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to save session draft.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function getDraftRecord<T extends SortDraftRecord | VideoDraftRecord>(
+  id: T['id']
+): Promise<T | null> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_DRAFTS, 'readonly');
+    const val = await reqToPromise(tx.objectStore(STORE_DRAFTS).get(id));
+    return (val as T | undefined) ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteDraftRecord(id: 'sort_draft' | 'video_draft'): Promise<void> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_DRAFTS, 'readwrite');
+    tx.objectStore(STORE_DRAFTS).delete(id);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear draft.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveMediaHistoryEntry(entry: MediaHistoryRecord): Promise<void> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_MEDIA_HISTORY, 'readwrite');
+    tx.objectStore(STORE_MEDIA_HISTORY).put(entry);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to save item to history.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function listMediaHistoryEntries(): Promise<MediaHistoryRecord[]> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_MEDIA_HISTORY, 'readonly');
+    const all = (await reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).getAll())) as MediaHistoryRecord[];
+    return all.sort((a, b) => b.createdAt - a.createdAt);
+  } finally {
+    db.close();
+  }
+}
+
+export async function getMediaHistoryEntry(id: string): Promise<MediaHistoryRecord | null> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_MEDIA_HISTORY, 'readonly');
+    const val = await reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).get(id));
+    return (val as MediaHistoryRecord | undefined) ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function renameMediaHistoryEntry(id: string, title: string): Promise<void> {
+  const entry = await getMediaHistoryEntry(id);
+  if (!entry) return;
+  entry.title = title.trim() || entry.title;
+  await saveMediaHistoryEntry(entry);
+}
+
+export async function deleteMediaHistoryEntry(id: string): Promise<void> {
+  const entry = await getMediaHistoryEntry(id);
+  if (entry?.videoRunId) {
+    await clearVideoRunFrames(entry.videoRunId).catch(() => {});
+  }
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_MEDIA_HISTORY, 'readwrite');
+    tx.objectStore(STORE_MEDIA_HISTORY).delete(id);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to delete history entry.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 export async function getStorageEstimateInfo(): Promise<StorageEstimateInfo> {
   let usedBytes = 0;
   let quotaBytes = 0;
@@ -289,11 +485,15 @@ export async function getStorageEstimateInfo(): Promise<StorageEstimateInfo> {
   }
   const db = await openDb();
   try {
-    const tx = db.transaction([STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES], 'readonly');
-    const [runsCount, cacheCount, videoFramesCount] = await Promise.all([
+    const tx = db.transaction(
+      [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_MEDIA_HISTORY],
+      'readonly'
+    );
+    const [runsCount, cacheCount, videoFramesCount, mediaHistoryCount] = await Promise.all([
       reqToPromise(tx.objectStore(STORE_RUNS).count()),
       reqToPromise(tx.objectStore(STORE_CACHE).count()),
       reqToPromise(tx.objectStore(STORE_VIDEO_FRAMES).count()),
+      reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).count()),
     ]);
     return {
       usedBytes,
@@ -301,6 +501,7 @@ export async function getStorageEstimateInfo(): Promise<StorageEstimateInfo> {
       runsCount,
       cacheCount,
       videoFramesCount,
+      mediaHistoryCount,
       persistedBytesEstimate: usedBytes,
     };
   } finally {
@@ -311,22 +512,24 @@ export async function getStorageEstimateInfo(): Promise<StorageEstimateInfo> {
 export async function clearAllBrowserData(): Promise<void> {
   const db = await openDb();
   try {
-    const tx = db.transaction([STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES], 'readwrite');
+    const tx = db.transaction(
+      [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_DRAFTS, STORE_MEDIA_HISTORY],
+      'readwrite'
+    );
     tx.objectStore(STORE_RUNS).clear();
     tx.objectStore(STORE_CACHE).clear();
     tx.objectStore(STORE_VIDEO_FRAMES).clear();
+    tx.objectStore(STORE_DRAFTS).clear();
+    tx.objectStore(STORE_MEDIA_HISTORY).clear();
     await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear browser data.'));
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear saved browser data.'));
     });
   } finally {
     db.close();
   }
 }
 
-/**
- * Generates a small thumbnail data URL from a Blob for fast History listing.
- */
 export async function makeThumbnailDataUrl(blob: Blob, maxEdge = 128): Promise<string> {
   if (typeof createImageBitmap === 'function') {
     const bmp = await createImageBitmap(blob);

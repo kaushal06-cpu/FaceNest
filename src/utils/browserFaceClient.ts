@@ -319,7 +319,7 @@ export function buildResultFromObservations(
     similarity_threshold: matchThreshold,
     match_threshold: matchThreshold,
     total_images_scanned: totalItems,
-    model_name: 'det_500m + w600k_mbf (ONNX Web)',
+    model_name: 'On-device face sorting',
     provider,
     cache_hits: cacheHits,
     images_per_sec: elapsedSeconds > 0 ? Number((totalItems / elapsedSeconds).toFixed(2)) : 0,
@@ -334,6 +334,20 @@ export function buildResultFromObservations(
   };
 }
 
+export interface SortCheckpointState {
+  runId: string;
+  total: number;
+  completedIds: string[];
+  allFaces: EngineFaceObservation[];
+  noFacePaths: string[];
+  unreadableFiles: Array<{ path: string; reason: string }>;
+  storedItems: StoredRunItem[];
+  thumbnails: string[];
+  elapsedBeforeMs: number;
+  cacheHits: number;
+  faceSeq: number;
+}
+
 export async function runBrowserFaceSort(
   items: BrowserSortInputItem[],
   options: {
@@ -344,6 +358,8 @@ export async function runBrowserFaceSort(
     fastMode: boolean;
     retryCloseup: boolean;
     videoFps?: number;
+    resumeCheckpoint?: SortCheckpointState | null;
+    onCheckpoint?: (state: SortCheckpointState) => Promise<void> | void;
     onProgress: (p: BrowserSortProgress) => void;
     controllerRef?: { current: BrowserSortController | null };
   }
@@ -391,45 +407,52 @@ export async function runBrowserFaceSort(
     }
   };
 
+  const cp = options.resumeCheckpoint ?? null;
+  const completedSet = new Set<string>(cp?.completedIds ?? []);
   const inputSize = options.fastMode ? 320 : 640;
   const startMs = performance.now();
-  let doneCount = 0;
-  let cacheHits = 0;
+  const baseElapsedMs = cp?.elapsedBeforeMs ?? 0;
+  let doneCount = completedSet.size;
+  let cacheHits = cp?.cacheHits ?? 0;
   const currentIps = () => {
-    const s = (performance.now() - startMs) / 1000;
+    const s = (baseElapsedMs + (performance.now() - startMs)) / 1000;
     return s > 0.05 ? doneCount / s : 0;
   };
+  const friendlyProvider = (p: 'WebGPU' | 'WASM' | 'initializing') =>
+    p === 'WebGPU' ? 'Fast graphics mode' : p === 'WASM' ? 'On-device mode' : 'Starting...';
 
   options.onProgress({
     status: 'loading-model',
     provider: 'initializing',
-    done: 0,
+    done: doneCount,
     total: items.length,
-    percent: 0,
+    percent: items.length ? (doneCount / items.length) * 100 : 0,
     imagesPerSec: 0,
-    elapsedSeconds: 0,
+    elapsedSeconds: baseElapsedMs / 1000,
     etaSeconds: null,
-    cacheHits: 0,
+    cacheHits,
     currentName: '',
-    message: 'Loading local face models (det_500m + w600k_mbf)...',
+    message: 'Preparing on-device face sorting...',
   });
 
   const provider = await ensureBrowserFaceEngine(true);
   const worker = getOrCreateWorker();
 
-  const allFaces: EngineFaceObservation[] = [];
-  const noFacePaths: string[] = [];
-  const unreadableFiles: Array<{ path: string; reason: string }> = [];
-  const storedItems: StoredRunItem[] = [];
-  const thumbnails: string[] = [];
-  let faceSeq = 0;
+  const runId = cp?.runId ?? `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const allFaces: EngineFaceObservation[] = cp ? [...cp.allFaces] : [];
+  const noFacePaths: string[] = cp ? [...cp.noFacePaths] : [];
+  const unreadableFiles: Array<{ path: string; reason: string }> = cp ? [...cp.unreadableFiles] : [];
+  const storedItems: StoredRunItem[] = cp ? [...cp.storedItems] : [];
+  const thumbnails: string[] = cp ? [...cp.thumbnails] : [];
+  let faceSeq = cp?.faceSeq ?? 0;
 
   for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (completedSet.has(item.id)) continue;
     if (cancelled) break;
     await waitIfPaused();
     if (cancelled) break;
 
-    const item = items[i];
     const ips = currentIps();
     const eta = ips > 0 ? Math.max(0, (items.length - doneCount) / ips) : null;
     options.onProgress({
@@ -439,11 +462,11 @@ export async function runBrowserFaceSort(
       total: items.length,
       percent: items.length ? (doneCount / items.length) * 100 : 0,
       imagesPerSec: ips,
-      elapsedSeconds: (performance.now() - startMs) / 1000,
+      elapsedSeconds: (baseElapsedMs + (performance.now() - startMs)) / 1000,
       etaSeconds: eta,
       cacheHits,
       currentName: item.name,
-      message: `Scanning ${item.name} (${provider})...`,
+      message: `Scanning ${item.name} (${friendlyProvider(provider)})...`,
     });
 
     try {
@@ -527,10 +550,27 @@ export async function runBrowserFaceSort(
       });
     }
 
+    completedSet.add(item.id);
     doneCount += 1;
+
+    if (options.onCheckpoint) {
+      await options.onCheckpoint({
+        runId,
+        total: items.length,
+        completedIds: Array.from(completedSet),
+        allFaces,
+        noFacePaths,
+        unreadableFiles,
+        storedItems,
+        thumbnails,
+        elapsedBeforeMs: baseElapsedMs + (performance.now() - startMs),
+        cacheHits,
+        faceSeq,
+      });
+    }
   }
 
-  const elapsedSeconds = (performance.now() - startMs) / 1000;
+  const elapsedSeconds = (baseElapsedMs + (performance.now() - startMs)) / 1000;
   if (cancelled) {
     options.onProgress({
       status: 'cancelled',
@@ -543,12 +583,12 @@ export async function runBrowserFaceSort(
       etaSeconds: null,
       cacheHits,
       currentName: '',
-      message: `Cancelled after ${doneCount} of ${items.length} items.`,
+      message: `Stopped after ${doneCount} of ${items.length} items.`,
     });
     throw new Error('Sorting cancelled.');
   }
 
-  const runId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const providerLabel = provider === 'WebGPU' ? 'Fast graphics mode' : 'On-device';
   const result = buildResultFromObservations(
     runId,
     options.sourceLabel,
@@ -557,7 +597,7 @@ export async function runBrowserFaceSort(
     unreadableFiles,
     items.length,
     options.matchThreshold,
-    `${provider} (Browser ONNX)`,
+    providerLabel,
     cacheHits,
     elapsedSeconds
   );
@@ -569,7 +609,7 @@ export async function runBrowserFaceSort(
     sourceLabel: options.sourceLabel,
     createdAt: Date.now(),
     matchThreshold: options.matchThreshold,
-    provider: `${provider} (Browser ONNX)`,
+    provider: providerLabel,
     elapsedSeconds: Number(elapsedSeconds.toFixed(2)),
     imagesPerSec: items.length && elapsedSeconds > 0 ? Number((items.length / elapsedSeconds).toFixed(2)) : 0,
     cacheHits,
@@ -593,7 +633,7 @@ export async function runBrowserFaceSort(
     etaSeconds: 0,
     cacheHits,
     currentName: '',
-    message: `Done! Found ${result.clusters.length} people across ${items.length} items (${provider}).`,
+    message: `Done! Found ${result.clusters.length} people across ${items.length} items.`,
   });
 
   return runRecord;

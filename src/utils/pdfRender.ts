@@ -4,8 +4,9 @@
  * run face detection on PDF pages without any server or Python backend.
  */
 import * as pdfjsLib from 'pdfjs-dist';
+import { publicAssetUrl } from './assetUrl';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdfjs/pdf.worker.min.mjs';
+pdfjsLib.GlobalWorkerOptions.workerSrc = publicAssetUrl('pdfjs/pdf.worker.min.mjs');
 
 export interface RenderedPdfPage {
   sourcePdfName: string;

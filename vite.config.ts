@@ -4,6 +4,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {VitePWA} from 'vite-plugin-pwa';
 
 const BACKEND_HOST = '127.0.0.1';
 const BACKEND_PORT = 8765;
@@ -24,10 +25,113 @@ function isInteractiveOrLongRoute(pathname: string): boolean {
 }
 
 export default defineConfig(() => {
+  const basePath = process.env.VITE_BASE_PATH || (process.env.GITHUB_ACTIONS ? '/FaceNest/' : '/');
   return {
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
+      VitePWA({
+        registerType: 'autoUpdate',
+        includeAssets: [
+          'icon.svg',
+          'apple-touch-icon.png',
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'pwa-maskable-512x512.png',
+        ],
+        manifest: {
+          id: basePath,
+          name: 'FaceNest — Offline Photo Archive',
+          short_name: 'FaceNest',
+          description:
+            'Sort photos, PDF pages, and video frames by person privately on your device — works online or offline.',
+          theme_color: '#FBF9F5',
+          background_color: '#FBF9F5',
+          display: 'standalone',
+          start_url: basePath,
+          scope: basePath,
+          icons: [
+            {
+              src: `${basePath}pwa-192x192.png`,
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: `${basePath}pwa-512x512.png`,
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: `${basePath}pwa-maskable-512x512.png`,
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ],
+        },
+        workbox: {
+          maximumFileSizeToCacheInBytes: 35 * 1024 * 1024,
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs,mp3}'],
+          globIgnores: ['**/ort/*.wasm', '**/models/*.onnx'],
+          runtimeCaching: [
+            {
+              urlPattern: /\/models\/.*\.onnx$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'facenest-offline-models-v1',
+                expiration: {
+                  maxEntries: 6,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {statuses: [0, 200]},
+              },
+            },
+            {
+              urlPattern: /\/ort\/.*\.(wasm|mjs)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'facenest-offline-runtime-v1',
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {statuses: [0, 200]},
+              },
+            },
+            {
+              urlPattern: /\/pdfjs\/.*\.mjs$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'facenest-offline-pdf-v1',
+                expiration: {
+                  maxEntries: 4,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {statuses: [0, 200]},
+              },
+            },
+            {
+              urlPattern: /\/audio\/.*\.mp3$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'facenest-offline-audio-v1',
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {statuses: [0, 200]},
+              },
+            },
+          ],
+        },
+        devOptions: {
+          enabled: true,
+          type: 'module',
+        },
+      }),
       // Serve local onnxruntime-web worker scripts (.mjs/.wasm) directly in dev
       // because Vite forbids dynamic ES import() of files inside /public.
       {

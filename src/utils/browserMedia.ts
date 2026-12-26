@@ -256,7 +256,10 @@ export async function streamBrowserVideoFrames(
     maxEdge?: number;
     jpegQuality?: number;
     expectedTotal?: number;
+    startTimeSeconds?: number;
+    startIndexOffset?: number;
     onFrame: (frame: BrowserExtractedFrame, done: number, expectedTotal: number) => Promise<void> | void;
+    waitIfPaused?: () => Promise<void>;
     shouldCancel?: () => boolean;
   }
 ): Promise<{ extractedCount: number; durationSeconds: number; cancelled: boolean }> {
@@ -292,9 +295,10 @@ export async function streamBrowserVideoFrames(
       );
     };
 
-    let count = 0;
+    let count = options.startIndexOffset ?? 0;
+    const startT = Math.max(0, options.startTimeSeconds ?? 0);
 
-    // Mode 1: Every decoded frame via requestVideoFrameCallback (plays muted from 0s to end)
+    // Mode 1: Every decoded frame via requestVideoFrameCallback (plays muted from startT to end)
     if (options.mode === 'every' && typeof video.requestVideoFrameCallback === 'function') {
       const expected = options.expectedTotal ?? Math.max(1, Math.round(duration * 30));
       let cancelled = false;
@@ -325,7 +329,16 @@ export async function streamBrowserVideoFrames(
             finish();
             return;
           }
-          if (meta.mediaTime !== lastMediaTime) {
+          if (options.waitIfPaused) {
+            video.pause();
+            await options.waitIfPaused();
+            if (options.shouldCancel?.()) {
+              cancelled = true;
+              finish();
+              return;
+            }
+          }
+          if (meta.mediaTime !== lastMediaTime && meta.mediaTime + 0.001 >= startT) {
             lastMediaTime = meta.mediaTime;
             video.pause();
             const blob = await grabBlob();
@@ -335,7 +348,7 @@ export async function streamBrowserVideoFrames(
                 {
                   index: count,
                   timestampSeconds: Number(meta.mediaTime.toFixed(2)),
-                  name: `frame_${String(count).padStart(5, '0')}.jpg`,
+                  name: `frame_${String(count).padStart(6, '0')}.jpg`,
                   sizeBytes: blob.size,
                   blob,
                 },
@@ -357,7 +370,7 @@ export async function streamBrowserVideoFrames(
           video.requestVideoFrameCallback(step);
         };
 
-        video.currentTime = 0;
+        video.currentTime = Math.min(startT, Math.max(0, duration - 0.01));
         video.requestVideoFrameCallback(step);
         video.play().catch(() => finish());
       });
@@ -365,17 +378,23 @@ export async function streamBrowserVideoFrames(
       return { extractedCount: count, durationSeconds: duration, cancelled };
     }
 
-    // Mode 2: Seek-based extraction (N frames/sec, or 15fps fallback if rVFC unavailable)
+    // Mode 2: Seek-based extraction (N frames/sec, or 15fps fallback if frame callback unavailable)
     const effectiveFps = options.mode === 'every' ? 15 : Math.max(0.05, Math.min(30, options.fps));
     const step = 1 / effectiveFps;
     const timestamps: number[] = [];
-    for (let t = 0; t <= Math.max(0, duration - 0.01); t += step) {
+    for (let t = startT; t <= Math.max(0, duration - 0.01); t += step) {
       timestamps.push(t);
     }
-    if (timestamps.length === 0) timestamps.push(0);
+    if (timestamps.length === 0) timestamps.push(startT);
 
+    const totalExpected = (options.startIndexOffset ?? 0) + timestamps.length;
     let cancelled = false;
     for (let i = 0; i < timestamps.length; i++) {
+      if (options.shouldCancel?.()) {
+        cancelled = true;
+        break;
+      }
+      if (options.waitIfPaused) await options.waitIfPaused();
       if (options.shouldCancel?.()) {
         cancelled = true;
         break;
@@ -390,7 +409,7 @@ export async function streamBrowserVideoFrames(
         const onError = () => {
           video.removeEventListener('seeked', onSeeked);
           video.removeEventListener('error', onError);
-          reject(new Error(`Failed to seek video at ${t.toFixed(2)}s.`));
+          reject(new Error(`Failed to read frame at ${t.toFixed(2)}s.`));
         };
         video.addEventListener('seeked', onSeeked);
         video.addEventListener('error', onError);
@@ -404,12 +423,12 @@ export async function streamBrowserVideoFrames(
           {
             index: count,
             timestampSeconds: Number(t.toFixed(2)),
-            name: `frame_${String(count).padStart(5, '0')}.jpg`,
+            name: `frame_${String(count).padStart(6, '0')}.jpg`,
             sizeBytes: blob.size,
             blob,
           },
-          i + 1,
-          timestamps.length
+          count,
+          totalExpected
         );
       }
     }
@@ -626,12 +645,17 @@ export async function renderBrowserSlideshowWebM(
     fadeSeconds?: number;
     resolution: string;
     musicFile?: File | null;
-    onProgress?: (pct: number) => void;
+    musicVolume?: number; // 0..1
+    musicStartSec?: number;
+    musicEndSec?: number | null;
+    onProgress?: (pct: number, done?: number, total?: number, etaSeconds?: number | null) => void;
+    waitIfPaused?: () => Promise<void>;
+    shouldCancel?: () => boolean;
   }
-): Promise<{ blob: Blob; durationSeconds: number; mimeType: string }> {
+): Promise<{ blob: Blob; durationSeconds: number; mimeType: string; cancelled?: boolean }> {
   if (blobs.length === 0) throw new Error('Select at least one photo first.');
   if (typeof MediaRecorder === 'undefined') {
-    throw new Error('This browser does not support MediaRecorder video export.');
+    throw new Error('This browser cannot export videos directly.');
   }
 
   const dims: Record<string, [number, number]> = {
@@ -646,7 +670,7 @@ export async function renderBrowserSlideshowWebM(
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas 2D context unavailable.');
+  if (!ctx) throw new Error('Drawing surface unavailable.');
 
   const imgs = await Promise.all(blobs.map((b, i) => loadImageElementFromBlob(b, `slide_${i + 1}`)));
   const stream = canvas.captureStream(24);
@@ -655,17 +679,34 @@ export async function renderBrowserSlideshowWebM(
 
   let audioCtx: AudioContext | null = null;
   let audioEl: HTMLAudioElement | null = null;
-  if (options.musicFile) {
+  let trimTimer: number | null = null;
+  const musicStart = Math.max(0, options.musicStartSec ?? 0);
+  const musicEnd = options.musicEndSec ?? null;
+  const musicVol = Math.max(0, Math.min(1, options.musicVolume ?? 0.8));
+
+  if (options.musicFile && musicVol > 0) {
     try {
       audioCtx = new AudioContext();
       audioEl = new Audio(URL.createObjectURL(options.musicFile));
+      audioEl.currentTime = musicStart;
+      audioEl.loop = false;
       const src = audioCtx.createMediaElementSource(audioEl);
+      const gainNode = audioCtx.createGain();
+      gainNode.gain.value = musicVol;
       const dest = audioCtx.createMediaStreamDestination();
-      src.connect(dest);
+      src.connect(gainNode);
+      gainNode.connect(dest);
       for (const track of dest.stream.getAudioTracks()) stream.addTrack(track);
       await audioEl.play().catch(() => {});
+      trimTimer = window.setInterval(() => {
+        if (!audioEl) return;
+        const limit = musicEnd !== null && musicEnd > musicStart ? musicEnd : audioEl.duration;
+        if (Number.isFinite(limit) && limit > musicStart && audioEl.currentTime >= limit) {
+          audioEl.currentTime = musicStart;
+        }
+      }, 150);
     } catch {
-      // Proceed silently without audio if blocked by autoplay policy
+      // Proceed silently without audio if blocked
     }
   }
 
@@ -678,10 +719,11 @@ export async function renderBrowserSlideshowWebM(
   const perMs = Math.max(400, Math.round(options.secondsPerImage * 1000));
   const fadeMs = Math.min(Math.round((options.fadeSeconds ?? 0) * 1000), Math.floor(perMs * 0.4));
   const totalMs = imgs.length * perMs;
+  const exportStartMs = performance.now();
 
   const done = new Promise<Blob>((resolve, reject) => {
     recorder.onstop = () => resolve(new Blob(parts, { type: mimeType }));
-    recorder.onerror = () => reject(new Error('Browser video recorder failed.'));
+    recorder.onerror = () => reject(new Error('Could not finish exporting video.'));
   });
 
   const drawSlide = (img: HTMLImageElement, alpha = 1) => {
@@ -694,11 +736,32 @@ export async function renderBrowserSlideshowWebM(
     ctx.restore();
   };
 
+  let cancelled = false;
   recorder.start(200);
   try {
     for (let i = 0; i < imgs.length; i++) {
+      if (options.shouldCancel?.()) {
+        cancelled = true;
+        break;
+      }
+      if (options.waitIfPaused) {
+        audioEl?.pause();
+        if (recorder.state === 'recording') recorder.pause();
+        await options.waitIfPaused();
+        if (options.shouldCancel?.()) {
+          cancelled = true;
+          break;
+        }
+        if (recorder.state === 'paused') recorder.resume();
+        void audioEl?.play().catch(() => {});
+      }
+
       const img = imgs[i];
       const prevImg = i > 0 ? imgs[i - 1] : null;
+      const elapsedSec = (performance.now() - exportStartMs) / 1000;
+      const rate = elapsedSec > 0.05 && i > 0 ? i / elapsedSec : 0;
+      const eta = rate > 0 ? Math.max(0, (imgs.length - i) / rate) : (totalMs - i * perMs) / 1000;
+
       if (prevImg && fadeMs > 80) {
         const steps = 6;
         const stepMs = Math.max(16, Math.floor(fadeMs / steps));
@@ -712,18 +775,19 @@ export async function renderBrowserSlideshowWebM(
         ctx.fillStyle = '#0A0A0B';
         ctx.fillRect(0, 0, w, h);
         drawSlide(img, 1);
-        options.onProgress?.(Math.round(((i + 1) / imgs.length) * 100));
+        options.onProgress?.(Math.round(((i + 1) / imgs.length) * 100), i + 1, imgs.length, eta);
         await new Promise((r) => window.setTimeout(r, Math.max(80, perMs - fadeMs)));
       } else {
         ctx.fillStyle = '#0A0A0B';
         ctx.fillRect(0, 0, w, h);
         drawSlide(img, 1);
-        options.onProgress?.(Math.round(((i + 1) / imgs.length) * 100));
+        options.onProgress?.(Math.round(((i + 1) / imgs.length) * 100), i + 1, imgs.length, eta);
         await new Promise((r) => window.setTimeout(r, perMs));
       }
     }
   } finally {
-    recorder.stop();
+    if (trimTimer !== null) window.clearInterval(trimTimer);
+    if (recorder.state !== 'inactive') recorder.stop();
     if (audioEl) {
       audioEl.pause();
       URL.revokeObjectURL(audioEl.src);
@@ -734,5 +798,5 @@ export async function renderBrowserSlideshowWebM(
   }
 
   const blob = await done;
-  return { blob, durationSeconds: Number((totalMs / 1000).toFixed(1)), mimeType };
+  return { blob, durationSeconds: Number((totalMs / 1000).toFixed(1)), mimeType, cancelled };
 }

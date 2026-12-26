@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
+  AlertTriangle,
+  ArrowRightLeft,
   Check,
   Download,
   FileText,
@@ -7,13 +9,11 @@ import {
   GitMerge,
   HardDrive,
   Images,
-  Pause,
   Pencil,
   Play,
   RotateCcw,
   Scissors,
   SlidersHorizontal,
-  Square,
   Trash2,
   Upload,
   X,
@@ -32,11 +32,16 @@ import {
   type BrowserSortController,
   type BrowserSortInputItem,
   type BrowserSortProgress,
+  type SortCheckpointState,
 } from '../utils/browserFaceClient';
 import {
   clearAllBrowserData,
   clearFaceCache,
+  deleteDraftRecord,
+  getDraftRecord,
   getStorageEstimateInfo,
+  saveDraftRecord,
+  type SortDraftRecord,
   type StorageEstimateInfo,
   type StoredBrowserRun,
 } from '../utils/facenestDb';
@@ -50,10 +55,21 @@ import {
 import { renderPdfToPages } from '../utils/pdfRender';
 import {
   classifyUploadedFiles,
-  formatDuration,
   hydrateClusterPhotoPaths,
   type UploadCategoryStats,
 } from '../utils/scrfdMath';
+import {
+  findSuspiciousMatches,
+  getGroupPhotoIds,
+  moveFaceToCluster,
+  type SuspiciousMatchFlag,
+} from '../utils/suspiciousMatches';
+import {
+  OfflineReadyBadge,
+  cacheAllOfflineAssets,
+  checkOfflineReady,
+} from './PWAControls';
+import { ProgressPanel } from './ProgressPanel';
 
 interface PickedSortItem {
   id: string;
@@ -143,10 +159,33 @@ export function SortView({
   const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(false);
+  const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(false);
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
-  const [renderingPdf, setRenderingPdf] = useState(false);
-  const [pdfProgress, setPdfProgress] = useState<string | null>(null);
+
+  // Loading & PDF rendering progress
+  const [loadProgress, setLoadProgress] = useState<{
+    label: string;
+    message: string;
+    done: number;
+    total: number;
+    etaSeconds: number | null;
+  } | null>(null);
+  const cancelLoadRef = useRef(false);
+
+  // Offline caching status
+  const [offlineStatus, setOfflineStatus] = useState({ cached: 0, total: 10 });
+  const [savingOffline, setSavingOffline] = useState(false);
+  const [offlineProgress, setOfflineProgress] = useState<{
+    done: number;
+    total: number;
+    etaSeconds: number | null;
+    current: string;
+  } | null>(null);
+  const cancelOfflineRef = useRef(false);
+
+  // Saved unfinished draft from before reload
+  const [savedDraft, setSavedDraft] = useState<SortDraftRecord | null>(null);
 
   const [progress, setProgress] = useState<BrowserSortProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -155,6 +194,7 @@ export function SortView({
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [showMergePicker, setShowMergePicker] = useState(false);
+  const [suspiciousFlags, setSuspiciousFlags] = useState<SuspiciousMatchFlag[] | null>(null);
   const [storageInfo, setStorageInfo] = useState<StorageEstimateInfo | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
 
@@ -163,6 +203,8 @@ export function SortView({
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const previewUrlsRef = useRef<string[]>([]);
   const controllerRef = useRef<BrowserSortController | null>(null);
+  const autoPausedByBgRef = useRef(false);
+  const wasRunningRef = useRef(false);
 
   const acceleratorReady = Boolean(health?.engine_ready);
 
@@ -174,20 +216,88 @@ export function SortView({
     }
   };
 
+  // Restore saved draft & offline cache status on mount
   useEffect(() => {
     void refreshStorage();
+    void checkOfflineReady().then(setOfflineStatus);
+    void getDraftRecord<SortDraftRecord>('sort_draft').then((draft) => {
+      if (draft && draft.items.length > 0) {
+        setSavedDraft(draft);
+        // Restore settings & items silently so work is never lost after reload
+        const restored: PickedSortItem[] = draft.items.map((it) => ({
+          id: it.id,
+          name: it.name,
+          relPath: it.relPath,
+          sourceKind: it.sourceKind,
+          sourcePdfName: it.sourcePdfName,
+          blob: it.blob,
+          previewUrl: URL.createObjectURL(it.blob),
+        }));
+        previewUrlsRef.current = restored.map((r) => r.previewUrl);
+        setPickedItems(restored);
+        setCheckedIds(new Set(draft.checkedIds));
+        setSourceLabel(draft.sourceLabel);
+        setMatchThreshold(draft.matchThreshold);
+        setFastMode(draft.fastMode);
+        setRetryCloseup(draft.retryCloseup);
+        setIncludeGroupInPersonZip(draft.includeGroupInPersonZip);
+      }
+    }).catch(() => {});
+
     return () => {
       for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
     };
   }, []);
 
+  // Automatically continue if the browser paused/throttled while tab was in background
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden' && wasRunningRef.current) {
+        autoPausedByBgRef.current = true;
+      } else if (document.visibilityState === 'visible' && autoPausedByBgRef.current) {
+        autoPausedByBgRef.current = false;
+        controllerRef.current?.resume();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  // Persist settings updates to draft whenever items exist
+  useEffect(() => {
+    if (pickedItems.length === 0) return;
+    const t = window.setTimeout(() => {
+      void saveDraftRecord({
+        id: 'sort_draft',
+        updatedAt: Date.now(),
+        sourceLabel,
+        matchThreshold,
+        fastMode,
+        retryCloseup,
+        includeGroupInPersonZip,
+        checkedIds: Array.from(checkedIds),
+        items: pickedItems.map((p) => ({
+          id: p.id,
+          name: p.name,
+          relPath: p.relPath,
+          sourceKind: p.sourceKind,
+          sourcePdfName: p.sourcePdfName,
+          blob: p.blob,
+        })),
+        pendingJob: savedDraft?.pendingJob ?? null,
+      }).catch(() => {});
+    }, 500);
+    return () => window.clearTimeout(t);
+  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, retryCloseup, includeGroupInPersonZip]);
+
   useEffect(() => {
     if (activeResult?.match_threshold) {
       setMatchThreshold(activeResult.match_threshold);
     }
+    setSuspiciousFlags(null);
   }, [activeRunId]);
 
-  // Build Object URLs for reopened IndexedDB run items inside useEffect (StrictMode-safe)
+  // StrictMode-safe Object URLs for reopened runs
   const [runItemUrlMap, setRunItemUrlMap] = useState<Map<string, string>>(() => new Map());
 
   useEffect(() => {
@@ -216,6 +326,11 @@ export function SortView({
     return map;
   }, [activeBrowserRun, runItemUrlMap]);
 
+  const groupPhotoIds = useMemo(
+    () => (activeResult ? getGroupPhotoIds(activeResult) : new Set<string>()),
+    [activeResult]
+  );
+
   const revokePickedPreviews = (next: PickedSortItem[]) => {
     for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
     previewUrlsRef.current = next.map((p) => p.previewUrl);
@@ -225,9 +340,20 @@ export function SortView({
     setError(null);
     setNotice(null);
     if (rawFiles.length === 0) return;
+    cancelLoadRef.current = false;
 
     const stats = classifyUploadedFiles(rawFiles);
     setUploadStats(stats);
+
+    const startMs = performance.now();
+    const totalToLoad = stats.images.files.length + stats.pdfs.files.length;
+    setLoadProgress({
+      label: 'Loading files',
+      message: `Reading ${totalToLoad} file(s)...`,
+      done: 0,
+      total: totalToLoad,
+      etaSeconds: null,
+    });
 
     const nextItems: PickedSortItem[] = stats.images.files.map((file, idx) => {
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
@@ -241,17 +367,27 @@ export function SortView({
       };
     });
 
+    let loadedCount = stats.images.files.length;
     if (stats.pdfs.files.length > 0) {
-      setRenderingPdf(true);
       try {
         for (let pIdx = 0; pIdx < stats.pdfs.files.length; pIdx++) {
+          if (cancelLoadRef.current) break;
           const pdfFile = stats.pdfs.files[pIdx];
-          setPdfProgress(`Rendering ${pdfFile.name} (${pIdx + 1}/${stats.pdfs.files.length})...`);
           const pages = await renderPdfToPages(pdfFile, {
             scale: 1.4,
             maxDim: 1200,
-            onProgress: (pg, total) =>
-              setPdfProgress(`Rendering ${pdfFile.name}: page ${pg}/${total}`),
+            shouldCancel: () => cancelLoadRef.current,
+            onProgress: (pg, total) => {
+              const elapsed = (performance.now() - startMs) / 1000;
+              const rate = elapsed > 0.05 ? pg / elapsed : 0;
+              setLoadProgress({
+                label: 'Loading PDF pages',
+                message: `Converting ${pdfFile.name}: page ${pg} of ${total}`,
+                done: loadedCount + pg,
+                total: loadedCount + total,
+                etaSeconds: rate > 0 ? Math.max(0, (total - pg) / rate) : null,
+              });
+            },
           });
           for (const page of pages) {
             nextItems.push({
@@ -264,14 +400,13 @@ export function SortView({
               sourcePdfName: pdfFile.name,
             });
           }
+          loadedCount += pages.length;
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Could not render PDF pages.');
-      } finally {
-        setRenderingPdf(false);
-        setPdfProgress(null);
+        setError(err instanceof Error ? err.message : 'Could not open PDF pages.');
       }
     }
+    setLoadProgress(null);
 
     if (nextItems.length === 0) {
       setError(
@@ -285,44 +420,55 @@ export function SortView({
     revokePickedPreviews(nextItems);
     setPickedItems(nextItems);
     setCheckedIds(new Set(nextItems.map((p) => p.id)));
+    setSavedDraft(null);
 
+    let label: string;
     if (fromFolder) {
       const rootFolder = nextItems[0].relPath.includes('/')
         ? nextItems[0].relPath.split('/')[0]
         : 'Selected folder';
-      setSourceLabel(`Folder: ${rootFolder}`);
+      label = `Folder: ${rootFolder}`;
     } else if (stats.pdfs.count > 0 && stats.images.count === 0) {
-      setSourceLabel(`${stats.pdfs.count} PDF (${nextItems.length} pages)`);
+      label = `${stats.pdfs.count} PDF (${nextItems.length} pages)`;
     } else {
       const parts: string[] = [];
       if (stats.images.count > 0) parts.push(`${stats.images.count} photo${stats.images.count === 1 ? '' : 's'}`);
       if (stats.pdfs.count > 0) parts.push(`${stats.pdfs.count} PDF (${nextItems.length - stats.images.count} pages)`);
-      setSourceLabel(parts.join(' + '));
+      label = parts.join(' + ');
     }
+    setSourceLabel(label);
 
     setNotice(
-      `Ready to sort ${nextItems.length} item${nextItems.length === 1 ? '' : 's'} right in your browser` +
+      `Ready to sort ${nextItems.length} item${nextItems.length === 1 ? '' : 's'} right on your device` +
         (stats.videos.count > 0 ? ` (${stats.videos.count} video(s) skipped — open Video tab for frames)` : '') +
         '.'
     );
   };
 
-  const handleFolderPicked = (e: ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files ? Array.from(e.target.files) : [];
-    e.currentTarget.value = '';
-    void ingestFiles(files, true);
-  };
-
-  const handlePhotosPicked = (e: ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files ? Array.from(e.target.files) : [];
-    e.currentTarget.value = '';
-    void ingestFiles(files, false);
-  };
-
-  const handlePdfPicked = (e: ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files ? Array.from(e.target.files) : [];
-    e.currentTarget.value = '';
-    void ingestFiles(files, false);
+  const handlePrepareOffline = async () => {
+    setError(null);
+    setSavingOffline(true);
+    cancelOfflineRef.current = false;
+    try {
+      const res = await cacheAllOfflineAssets(
+        (done, total, etaSeconds, current) => {
+          setOfflineProgress({ done, total, etaSeconds, current });
+          setOfflineStatus({ cached: done, total });
+        },
+        () => cancelOfflineRef.current
+      );
+      if (res.cancelled) {
+        setNotice(`Offline download paused at ${res.cached}/${res.total} files.`);
+      } else {
+        setNotice('All app files, photo sorting data, and music tracks are now saved for offline use.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save files for offline use.');
+    } finally {
+      setSavingOffline(false);
+      setOfflineProgress(null);
+      void checkOfflineReady().then(setOfflineStatus);
+    }
   };
 
   const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
@@ -343,20 +489,21 @@ export function SortView({
 
   const checkedItems = pickedItems.filter((p) => checkedIds.has(p.id));
 
-  const handleStartSort = async () => {
+  const runSortWithOptionalResume = async (checkpoint: SortCheckpointState | null) => {
     if (checkedItems.length === 0) {
       setError('Choose photos, a folder, or a PDF first.');
       return;
     }
     setError(null);
     setNotice(null);
+    wasRunningRef.current = true;
 
-    if (useAccelerator && acceleratorReady) {
+    if (!checkpoint && useAccelerator && acceleratorReady) {
       try {
         const files = checkedItems.map(
           (p) => new File([p.blob], p.name, { type: p.blob.type || 'image/jpeg' })
         );
-        setNotice('Uploading to local accelerator...');
+        setNotice('Sending photos to local speed boost...');
         const uploaded = await backendApi.uploadFiles(files, sanitizeFilename(sourceLabel ?? 'photos'));
         const snap = await backendApi.startSort({
           folder_path: uploaded.upload_dir,
@@ -383,23 +530,26 @@ export function SortView({
             });
             if (cur.status === 'completed' && cur.run_id) {
               window.clearInterval(timer);
+              wasRunningRef.current = false;
               const detail = await backendApi.getRun(cur.run_id);
               onResultReady(detail.payload as unknown as EngineImportResult, cur.run_id, detail.undo_depth ?? 0);
               onRefreshHealth();
-              setNotice('Sort complete using local accelerator.');
+              setNotice('Sort complete.');
             } else if (cur.status === 'error' || cur.status === 'cancelled') {
               window.clearInterval(timer);
+              wasRunningRef.current = false;
               if (cur.error) setError(cur.error);
             }
           } catch (err) {
             window.clearInterval(timer);
-            setError(err instanceof Error ? err.message : 'Accelerator connection interrupted.');
+            wasRunningRef.current = false;
+            setError(err instanceof Error ? err.message : 'Speed boost connection interrupted.');
           }
         }, 400);
         return;
       } catch (err) {
         setError(
-          `Accelerator failed (${err instanceof Error ? err.message : 'error'}). Sorting in browser instead.`
+          `Speed boost unavailable (${err instanceof Error ? err.message : 'error'}). Sorting on device instead.`
         );
       }
     }
@@ -419,18 +569,66 @@ export function SortView({
         matchThreshold,
         fastMode,
         retryCloseup,
+        resumeCheckpoint: checkpoint,
+        onCheckpoint: async (cp) => {
+          await saveDraftRecord({
+            id: 'sort_draft',
+            updatedAt: Date.now(),
+            sourceLabel,
+            matchThreshold,
+            fastMode,
+            retryCloseup,
+            includeGroupInPersonZip,
+            checkedIds: Array.from(checkedIds),
+            items: pickedItems.map((p) => ({
+              id: p.id,
+              name: p.name,
+              relPath: p.relPath,
+              sourceKind: p.sourceKind,
+              sourcePdfName: p.sourcePdfName,
+              blob: p.blob,
+            })),
+            pendingJob: cp,
+          }).catch(() => {});
+        },
         onProgress: setProgress,
         controllerRef,
       });
+      wasRunningRef.current = false;
+      setSavedDraft(null);
+      await saveDraftRecord({
+        id: 'sort_draft',
+        updatedAt: Date.now(),
+        sourceLabel,
+        matchThreshold,
+        fastMode,
+        retryCloseup,
+        includeGroupInPersonZip,
+        checkedIds: Array.from(checkedIds),
+        items: pickedItems.map((p) => ({
+          id: p.id,
+          name: p.name,
+          relPath: p.relPath,
+          sourceKind: p.sourceKind,
+          sourcePdfName: p.sourcePdfName,
+          blob: p.blob,
+        })),
+        pendingJob: null,
+      }).catch(() => {});
       onBrowserRunReady(savedRun);
       setSelectedClusterId(savedRun.result.clusters[0]?.cluster_id ?? null);
       void refreshStorage();
       setNotice(
-        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · saved to browser History).`
+        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · saved to History).`
       );
     } catch (err) {
+      wasRunningRef.current = false;
       const msg = err instanceof Error ? err.message : 'Sorting failed.';
       if (msg !== 'Sorting cancelled.') setError(msg);
+      else {
+        const refreshed = await getDraftRecord<SortDraftRecord>('sort_draft').catch(() => null);
+        if (refreshed?.pendingJob) setSavedDraft(refreshed);
+      }
     }
   };
 
@@ -447,6 +645,7 @@ export function SortView({
       undoStack: [...activeBrowserRun.undoStack.slice(-19), { action, result: activeBrowserRun.result }],
     };
     onBrowserRunUpdated(updated);
+    setSuspiciousFlags(null);
   };
 
   const handleRegroup = async (newThreshold: number) => {
@@ -486,13 +685,12 @@ export function SortView({
     if (activeBrowserRun && activeBrowserRun.undoStack.length > 0) {
       const stack = [...activeBrowserRun.undoStack];
       const prev = stack.pop()!;
-      const updated: StoredBrowserRun = {
+      onBrowserRunUpdated({
         ...activeBrowserRun,
         result: prev.result,
         matchThreshold: prev.result.match_threshold ?? activeBrowserRun.matchThreshold,
         undoStack: stack,
-      };
-      onBrowserRunUpdated(updated);
+      });
       setNotice(`Undid: ${prev.action}`);
       return;
     }
@@ -511,17 +709,17 @@ export function SortView({
 
   const handleRenameSelected = async () => {
     if (!activeCluster || !renameDraft.trim()) return;
+    const trimmed = renameDraft.trim();
     if (activeBrowserRun) {
-      const trimmed = renameDraft.trim();
       const next = renameEngineCluster(activeBrowserRun.result, activeCluster.cluster_id, trimmed);
       applyBrowserMutation(`Rename to ${trimmed}`, next);
       setRenameDraft(trimmed);
       setNotice(`Renamed to "${trimmed}".`);
     } else if (activeRunId && health?.ok) {
       try {
-        const res = await backendApi.renameCluster(activeRunId, activeCluster.cluster_id, renameDraft.trim());
+        const res = await backendApi.renameCluster(activeRunId, activeCluster.cluster_id, trimmed);
         onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
-        setRenameDraft('');
+        setRenameDraft(trimmed);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Rename failed.');
       }
@@ -549,7 +747,8 @@ export function SortView({
   const handleSplitPhoto = (clusterId: string, photoPath: string) => {
     if (!activeBrowserRun) return;
     const face = (activeBrowserRun.result.all_faces ?? []).find(
-      (f) => f.photo_path === photoPath &&
+      (f) =>
+        f.photo_path === photoPath &&
         activeBrowserRun.result.clusters.find((c) => c.cluster_id === clusterId)?.face_ids.includes(f.face_id)
     );
     if (!face) return;
@@ -561,7 +760,10 @@ export function SortView({
   const handleDownloadPersonZip = async (clusterId: string) => {
     const cluster = activeResult?.clusters.find((c) => c.cluster_id === clusterId);
     if (!cluster || !activeBrowserRun) return;
-    const paths = cluster.photo_paths ?? [];
+    const allPaths = cluster.photo_paths ?? [];
+    const paths = includeGroupInPersonZip
+      ? allPaths
+      : allPaths.filter((p) => !groupPhotoIds.has(p));
     const entries: Array<{ name: string; data: Uint8Array }> = [];
     const used = new Set<string>();
     for (const pid of paths) {
@@ -577,9 +779,11 @@ export function SortView({
       used.add(nm.toLowerCase());
       entries.push({ name: nm, data: new Uint8Array(await rec.blob.arrayBuffer()) });
     }
-    if (entries.length === 0) return;
-    const zip = createZipBlob(entries);
-    triggerBlobDownload(zip, `${sanitizeFilename(cluster.name)}.zip`);
+    if (entries.length === 0) {
+      setNotice(`No solo photos for ${cluster.name}. Enable "Also copy group photos to each person" to include group shots.`);
+      return;
+    }
+    triggerBlobDownload(createZipBlob(entries), `${sanitizeFilename(cluster.name)}.zip`);
     setNotice(`Downloaded ${entries.length} photo(s) for ${cluster.name}.`);
   };
 
@@ -605,9 +809,19 @@ export function SortView({
       };
 
       for (const c of activeResult.clusters) {
-        await addFromList(c.name, c.photo_paths ?? []);
+        const cPaths = c.photo_paths ?? [];
+        const chosen = includeGroupInPersonZip
+          ? cPaths
+          : cPaths.filter((p) => !groupPhotoIds.has(p));
+        if (chosen.length > 0) {
+          await addFromList(c.name, chosen);
+        }
       }
-      const reviewIds = activeResult.review_paths ?? Array.from(new Set(activeResult.review_faces.map((f) => f.photo_path)));
+      if (groupPhotoIds.size > 0) {
+        await addFromList('Group photos', Array.from(groupPhotoIds));
+      }
+      const reviewIds = (activeResult.review_paths ?? Array.from(new Set(activeResult.review_faces.map((f) => f.photo_path))))
+        .filter((p) => !groupPhotoIds.has(p));
       await addFromList('Review', reviewIds);
       await addFromList('No Face', activeResult.no_face_paths);
 
@@ -615,15 +829,33 @@ export function SortView({
         setError('No photos available to zip.');
         return;
       }
-      const zip = createZipBlob(entries);
-      triggerBlobDownload(zip, `${sanitizeFilename(activeBrowserRun.name)}_sorted.zip`);
-      setNotice(`Downloaded full sorted archive (${entries.length} files across folders).`);
+      triggerBlobDownload(createZipBlob(entries), `${sanitizeFilename(activeBrowserRun.name)}_sorted.zip`);
+      setNotice(
+        `Downloaded sorted ZIP (${entries.length} files` +
+          (groupPhotoIds.size > 0
+            ? includeGroupInPersonZip
+              ? `, ${groupPhotoIds.size} group photo(s) in "Group photos" & each person`
+              : `, ${groupPhotoIds.size} group photo(s) placed in "Group photos"`
+            : '') +
+          ').'
+      );
       return;
     }
 
     if (activeRunId && health?.ok) {
       triggerUrlDownload(runZipUrl(activeRunId), `facenest_${activeRunId}.zip`);
     }
+  };
+
+  const handleCheckMatches = () => {
+    if (!activeResult) return;
+    const flags = findSuspiciousMatches(activeResult, matchThreshold);
+    setSuspiciousFlags(flags);
+    setNotice(
+      flags.length === 0
+        ? 'Match check complete: no obvious wrongly matched faces found.'
+        : `Match check found ${flags.length} face(s) worth reviewing below.`
+    );
   };
 
   const handleDownloadSelectedZip = async () => {
@@ -635,7 +867,7 @@ export function SortView({
       }))
     );
     triggerBlobDownload(createZipBlob(entries), 'facenest_selected_photos.zip');
-    setNotice(`Downloaded ${entries.length} selected item(s) as facenest_selected_photos.zip.`);
+    setNotice(`Downloaded ${entries.length} selected item(s).`);
   };
 
   const activeCluster =
@@ -648,7 +880,12 @@ export function SortView({
   }, [activeCluster?.cluster_id]);
 
   const isWorking =
-    renderingPdf || progress?.status === 'loading-model' || progress?.status === 'running' || progress?.status === 'paused';
+    Boolean(loadProgress) ||
+    progress?.status === 'loading-model' ||
+    progress?.status === 'running' ||
+    progress?.status === 'paused';
+
+  const pendingJob = savedDraft?.pendingJob ?? null;
 
   return (
     <div className="space-y-10">
@@ -659,7 +896,11 @@ export function SortView({
         className="sr-only"
         aria-label="Choose photo folder input"
         {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-        onChange={handleFolderPicked}
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.currentTarget.value = '';
+          void ingestFiles(files, true);
+        }}
       />
       <input
         ref={photosInputRef}
@@ -668,7 +909,11 @@ export function SortView({
         multiple
         className="sr-only"
         aria-label="Choose photos input"
-        onChange={handlePhotosPicked}
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.currentTarget.value = '';
+          void ingestFiles(files, false);
+        }}
       />
       <input
         ref={pdfInputRef}
@@ -677,7 +922,11 @@ export function SortView({
         multiple
         className="sr-only"
         aria-label="Choose PDFs input"
-        onChange={handlePdfPicked}
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.currentTarget.value = '';
+          void ingestFiles(files, false);
+        }}
       />
 
       {/* Editorial Header */}
@@ -690,7 +939,7 @@ export function SortView({
             Sort every photo by person, right in your browser.
           </h1>
           <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-            Runs SCRFD + ArcFace ONNX models directly on your device inside a Web Worker using WebGPU when available (WASM fallback). Drop photos, folders, or PDFs — originals never leave your device.
+            Runs privately on your device — online or offline, with no setup. Drop photos, folders, or PDFs and your originals are never moved or uploaded.
           </p>
         </div>
 
@@ -699,17 +948,70 @@ export function SortView({
             <span className="w-2 h-2 rounded-full bg-[#2E7D4F]" />
             <span className="text-[var(--fn-ink)] font-medium">
               {progress?.provider && progress.provider !== 'initializing'
-                ? `Browser AI ready · ${progress.provider}`
-                : 'Ready on device (det_500m + w600k_mbf)'}
+                ? progress.provider === 'WebGPU'
+                  ? 'Ready · Fast graphics mode'
+                  : 'Ready · On-device mode'
+                : 'Ready on your device'}
             </span>
           </div>
+          <OfflineReadyBadge
+            cached={offlineStatus.cached}
+            total={offlineStatus.total}
+            preparing={savingOffline}
+            onClickPrepare={handlePrepareOffline}
+          />
           {storageInfo && (
             <span className="tabular-nums">
-              Saved: {storageInfo.runsCount} runs · {storageInfo.cacheCount} cached · {formatBytes(storageInfo.usedBytes)}
+              Saved: {storageInfo.runsCount} sorts · {formatBytes(storageInfo.usedBytes)}
             </span>
           )}
         </div>
       </section>
+
+      {/* Offline asset caching progress */}
+      {savingOffline && offlineProgress && (
+        <ProgressPanel
+          label="Saving for offline use"
+          message={`Downloading ${offlineProgress.current} for offline use...`}
+          done={offlineProgress.done}
+          total={offlineProgress.total}
+          etaSeconds={offlineProgress.etaSeconds}
+          onCancel={() => {
+            cancelOfflineRef.current = true;
+          }}
+        />
+      )}
+
+      {/* Resume unfinished sort after reload */}
+      {pendingJob && !isWorking && pendingJob.completedIds.length < pendingJob.total && (
+        <div className="fn-card p-4 border-l-2 border-[var(--fn-accent)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs space-y-0.5">
+            <p className="font-medium text-sm">Unfinished sort saved</p>
+            <p className="text-[var(--fn-muted)] tabular-nums">
+              {pendingJob.completedIds.length} of {pendingJob.total} items completed before closing. Pick up right where you left off.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void runSortWithOptionalResume(pendingJob)}
+              className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" /> Resume sort
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setSavedDraft(null);
+                await deleteDraftRecord('sort_draft').catch(() => {});
+              }}
+              className="px-3 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
+            >
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Drag & Drop + Pickers */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
@@ -765,11 +1067,6 @@ export function SortView({
                 On phone browsers where folder picking is unsupported, use <strong>Choose photos</strong> for multi-selection.
               </p>
 
-              {renderingPdf && pdfProgress && (
-                <p className="text-xs text-[var(--fn-accent)] font-medium">{pdfProgress}</p>
-              )}
-
-              {/* Upload breakdown by file category */}
               {uploadStats && (
                 <div className="mt-3 bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3.5 text-xs space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -829,7 +1126,7 @@ export function SortView({
                   className="mt-0.5 accent-[var(--fn-accent)]"
                 />
                 <span>
-                  <span className="font-medium block">Fast scan (320px detector)</span>
+                  <span className="font-medium block">Fast scan mode</span>
                   <span className="text-xs text-[var(--fn-muted)]">Quicker on phones &amp; large folders</span>
                 </span>
               </label>
@@ -841,8 +1138,8 @@ export function SortView({
                   className="mt-0.5 accent-[var(--fn-accent)]"
                 />
                 <span>
-                  <span className="font-medium block">Retry close-up padding</span>
-                  <span className="text-xs text-[var(--fn-muted)]">Border-pad tight portraits if missed</span>
+                  <span className="font-medium block">Retry close-up portraits</span>
+                  <span className="text-xs text-[var(--fn-muted)]">Catches tightly cropped faces</span>
                 </span>
               </label>
               {acceleratorReady && (
@@ -855,7 +1152,7 @@ export function SortView({
                   />
                   <span>
                     <span className="font-medium block">Use optional local speed boost ({health?.active_provider})</span>
-                    <span className="text-xs text-[var(--fn-muted)]">Offloads processing to your PC accelerator</span>
+                    <span className="text-xs text-[var(--fn-muted)]">Uses your computer&apos;s helper if running</span>
                   </span>
                 </label>
               )}
@@ -864,7 +1161,7 @@ export function SortView({
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
                 type="button"
-                onClick={handleStartSort}
+                onClick={() => void runSortWithOptionalResume(null)}
                 disabled={checkedItems.length === 0 || isWorking}
                 className="px-5 py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium fn-transition cursor-pointer disabled:cursor-not-allowed"
               >
@@ -920,9 +1217,7 @@ export function SortView({
                       type="button"
                       onClick={() => toggleItem(p.id)}
                       className={`relative border p-0.5 cursor-pointer fn-transition ${
-                        isChecked
-                          ? 'border-[var(--fn-accent)]'
-                          : 'border-[var(--fn-border)] opacity-55'
+                        isChecked ? 'border-[var(--fn-accent)]' : 'border-[var(--fn-border)] opacity-55'
                       }`}
                     >
                       <img
@@ -948,66 +1243,46 @@ export function SortView({
             </div>
           )}
 
-          {/* Live Browser Worker Progress */}
+          {/* Loading / PDF Progress */}
+          {loadProgress && (
+            <ProgressPanel
+              label={loadProgress.label}
+              message={loadProgress.message}
+              done={loadProgress.done}
+              total={loadProgress.total}
+              etaSeconds={loadProgress.etaSeconds}
+              onCancel={() => {
+                cancelLoadRef.current = true;
+              }}
+            />
+          )}
+
+          {/* Unified Sort Progress */}
           {progress && (
-            <div className="fn-card p-5 space-y-3">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
-                    {progress.status.replace('-', ' ')} · {progress.provider}
-                  </p>
-                  <p className="text-sm font-medium mt-0.5 break-all">{progress.message}</p>
-                </div>
-                <span className="fn-serif text-2xl tabular-nums">{progress.percent.toFixed(0)}%</span>
-              </div>
-
-              <div className="h-[3px] w-full bg-[var(--fn-border)] overflow-hidden">
-                <div
-                  className="h-full bg-[var(--fn-accent)] fn-transition"
-                  style={{ width: `${Math.min(100, progress.percent)}%` }}
-                />
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--fn-muted)] tabular-nums">
-                <span>
-                  {progress.done}/{progress.total} · {progress.imagesPerSec.toFixed(1)} img/s · Cache hits: {progress.cacheHits}
-                </span>
-                <span>
-                  {progress.etaSeconds !== null
-                    ? `ETA ${formatDuration(progress.etaSeconds)}`
-                    : `Elapsed ${progress.elapsedSeconds.toFixed(1)}s`}
-                </span>
-              </div>
-
-              {(progress.status === 'running' || progress.status === 'paused') && (
-                <div className="flex items-center gap-2 pt-1">
-                  {progress.status === 'running' ? (
-                    <button
-                      type="button"
-                      onClick={() => controllerRef.current?.pause()}
-                      className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Pause className="w-3.5 h-3.5" /> Pause
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => controllerRef.current?.resume()}
-                      className="px-3 py-1.5 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Play className="w-3.5 h-3.5" /> Resume
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => controllerRef.current?.cancel()}
-                    className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Square className="w-3 h-3" /> Cancel
-                  </button>
-                </div>
-              )}
-            </div>
+            <ProgressPanel
+              label={
+                progress.status === 'loading-model'
+                  ? 'Starting up'
+                  : progress.status === 'completed'
+                  ? 'Completed'
+                  : progress.status === 'cancelled'
+                  ? 'Stopped'
+                  : 'Sorting photos'
+              }
+              message={progress.message}
+              done={progress.done}
+              total={progress.total}
+              percent={progress.percent}
+              elapsedSeconds={progress.elapsedSeconds}
+              etaSeconds={progress.etaSeconds}
+              paused={progress.status === 'paused'}
+              speedLabel={`${progress.imagesPerSec.toFixed(1)}/s`}
+              extraText={progress.cacheHits > 0 ? `${progress.cacheHits} cached` : undefined}
+              showControls={progress.status === 'running' || progress.status === 'paused'}
+              onPause={() => controllerRef.current?.pause()}
+              onResume={() => controllerRef.current?.resume()}
+              onCancel={() => controllerRef.current?.cancel()}
+            />
           )}
 
           {error && (
@@ -1028,7 +1303,7 @@ export function SortView({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-medium">
                 <SlidersHorizontal className="w-4 h-4 text-[var(--fn-accent)]" />
-                <span>Match threshold</span>
+                <span>Match strictness</span>
               </div>
               <span className="fn-serif text-2xl tabular-nums text-[var(--fn-accent)]">
                 {matchThreshold.toFixed(2)}
@@ -1042,7 +1317,7 @@ export function SortView({
               step={0.01}
               value={matchThreshold}
               onChange={(e) => setMatchThreshold(Number(e.target.value))}
-              aria-label="Cosine match threshold"
+              aria-label="Match strictness slider"
               className="w-full fn-range cursor-pointer"
             />
 
@@ -1053,7 +1328,7 @@ export function SortView({
             </div>
 
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Regroup cached face embeddings instantly without rescanning. Raise if different people mix; lower if one person splits.
+              Regroup people instantly without rescanning. Raise if different people mix together; lower if one person splits into two.
             </p>
 
             {activeResult && (
@@ -1084,7 +1359,7 @@ export function SortView({
               <span>Copy-only &amp; browser storage</span>
             </div>
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Sorted runs and face embeddings are saved locally in IndexedDB so you can reopen any run after restarting your browser. Originals are never moved or deleted.
+              Your work, saved runs, and unfinished progress stay privately in this browser so you can pick up anytime — even after restarting. Originals are never modified.
             </p>
             {storageInfo && (
               <div className="space-y-2 pt-2 border-t border-[var(--fn-border)] text-xs tabular-nums">
@@ -1096,8 +1371,8 @@ export function SortView({
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[var(--fn-muted)]">Saved runs / cached faces</span>
-                  <span>{storageInfo.runsCount} / {storageInfo.cacheCount}</span>
+                  <span className="text-[var(--fn-muted)]">Saved sorts / videos &amp; exports</span>
+                  <span>{storageInfo.runsCount} / {storageInfo.mediaHistoryCount}</span>
                 </div>
                 <div className="flex flex-wrap gap-3 pt-1">
                   <button
@@ -1105,7 +1380,7 @@ export function SortView({
                     onClick={async () => {
                       await clearFaceCache();
                       await refreshStorage();
-                      setNotice('Cleared cached face embeddings.');
+                      setNotice('Cleared quick-scan cache.');
                     }}
                     className="text-[var(--fn-muted)] hover:text-[var(--fn-ink)] inline-flex items-center gap-1 cursor-pointer"
                   >
@@ -1126,9 +1401,10 @@ export function SortView({
                         onClick={async () => {
                           await clearAllBrowserData();
                           onClearActiveRun();
+                          setSavedDraft(null);
                           setConfirmClearAll(false);
                           await refreshStorage();
-                          setNotice('All saved runs, cache, and video frames cleared.');
+                          setNotice('All saved runs, drafts, cache, and video frames cleared.');
                         }}
                         className="text-[var(--fn-accent)] font-medium underline cursor-pointer"
                       >
@@ -1150,34 +1426,125 @@ export function SortView({
         </aside>
       </section>
 
-      {/* Active Run Results: Tap to Name, Merge, Split, ZIP per Person */}
+      {/* Active Run Results */}
       {activeResult && (
         <section className="pt-8 border-t border-[var(--fn-border)] space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
             <div>
               <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-accent)] font-medium">
-                Active Run · {activeResult.provider || 'Browser'}
+                Active Run · {activeResult.provider || 'On-device'}
               </p>
               <h2 className="fn-serif text-3xl font-medium mt-1">
                 {activeResult.clusters.length} people across {activeResult.total_images_scanned} items
               </h2>
               <p className="text-xs text-[var(--fn-muted)] mt-1 tabular-nums">
-                Review: {activeResult.review_paths?.length ?? activeResult.review_faces.length} · No Face:{' '}
+                Group photos: {groupPhotoIds.size} · Review:{' '}
+                {activeResult.review_paths?.length ?? activeResult.review_faces.length} · No Face:{' '}
                 {activeResult.no_face_paths.length} · Unreadable: {activeResult.unreadable_files.length}
                 {typeof activeResult.images_per_sec === 'number' && activeResult.images_per_sec > 0
-                  ? ` · ${activeResult.images_per_sec.toFixed(1)} img/s`
+                  ? ` · ${activeResult.images_per_sec.toFixed(1)}/s`
                   : ''}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={handleDownloadAllSortedZip}
-              className="px-4 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
-            >
-              <Download className="w-3.5 h-3.5" /> Download all sorted (.zip)
-            </button>
+
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <label className="flex items-center gap-2 text-xs text-[var(--fn-muted)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeGroupInPersonZip}
+                  onChange={(e) => setIncludeGroupInPersonZip(e.target.checked)}
+                  className="accent-[var(--fn-accent)]"
+                />
+                <span>Also copy group photos to each person</span>
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleCheckMatches}
+                  className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" /> Check matches
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadAllSortedZip}
+                  className="px-4 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download all sorted (.zip)
+                </button>
+              </div>
+            </div>
           </div>
 
+          {/* Wrong-Match Check Report */}
+          {suspiciousFlags && (
+            <div className="fn-card p-4 space-y-3 border-l-2 border-[var(--fn-accent)]">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium">
+                  {suspiciousFlags.length === 0
+                    ? 'Match check: every face looks well matched.'
+                    : `Match check: ${suspiciousFlags.length} potentially mis-matched face(s)`}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setSuspiciousFlags(null)}
+                  className="text-xs text-[var(--fn-muted)] cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+              {suspiciousFlags.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {suspiciousFlags.map((flag) => {
+                    const src = itemById.get(flag.photoPath)?.previewUrl || '';
+                    const label = itemById.get(flag.photoPath)?.name || flag.photoPath;
+                    return (
+                      <div key={`${flag.faceId}-${flag.clusterId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
+                        {src && <img src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="font-medium truncate">{label}</p>
+                          <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {flag.closestOtherClusterId && activeBrowserRun && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = moveFaceToCluster(
+                                    activeBrowserRun.result,
+                                    flag.clusterId,
+                                    flag.closestOtherClusterId!,
+                                    flag.faceId
+                                  );
+                                  applyBrowserMutation(`Move face to ${flag.closestOtherClusterName}`, next);
+                                }}
+                                className="px-2 py-0.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <ArrowRightLeft className="w-2.5 h-2.5" /> Move to {flag.closestOtherClusterName}
+                              </button>
+                            )}
+                            {activeBrowserRun && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = splitFaceToNewCluster(activeBrowserRun.result, flag.clusterId, flag.faceId);
+                                  applyBrowserMutation('Split flagged face', next);
+                                }}
+                                className="px-2 py-0.5 border border-[var(--fn-border)] bg-[var(--fn-card)] text-[10px] cursor-pointer"
+                              >
+                                Split out
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* People Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-4">
             {activeResult.clusters.map((cluster) => {
               const firstPath = cluster.photo_paths?.[0];
@@ -1201,16 +1568,9 @@ export function SortView({
                 >
                   <div className="aspect-[4/5] bg-[var(--fn-surface)] overflow-hidden mb-2 flex items-center justify-center">
                     {thumbSrc ? (
-                      <img
-                        src={thumbSrc}
-                        alt={cluster.name}
-                        loading="lazy"
-                        className="w-full h-full object-cover"
-                      />
+                      <img src={thumbSrc} alt={cluster.name} loading="lazy" className="w-full h-full object-cover" />
                     ) : (
-                      <span className="fn-serif text-xl text-[var(--fn-muted)]">
-                        {cluster.name.slice(0, 2)}
-                      </span>
+                      <span className="fn-serif text-xl text-[var(--fn-muted)]">{cluster.name.slice(0, 2)}</span>
                     )}
                   </div>
                   <p className="text-xs font-medium truncate">{cluster.name}</p>
@@ -1222,7 +1582,7 @@ export function SortView({
             })}
           </div>
 
-          {/* Selected Person Detail: Inline Rename, Tap Merge, Split, ZIP per Person */}
+          {/* Selected Person Detail */}
           {activeCluster && (
             <div className="fn-card p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[var(--fn-border)]">
@@ -1299,13 +1659,19 @@ export function SortView({
                   {(activeCluster.photo_paths ?? []).slice(0, 48).map((pid) => {
                     const src = itemById.get(pid)?.previewUrl || (health?.ok ? mediaUrl(pid) : '');
                     const label = itemById.get(pid)?.name || pid;
+                    const isGroup = groupPhotoIds.has(pid);
                     return (
                       <div key={pid} className="group relative border border-[var(--fn-border)] bg-[var(--fn-surface)]">
-                        <div className="aspect-square overflow-hidden">
+                        <div className="aspect-square overflow-hidden relative">
                           {src ? (
                             <img src={src} alt={label} loading="lazy" className="w-full h-full object-cover" />
                           ) : (
                             <span className="text-[10px] p-2 block truncate text-[var(--fn-muted)]">{label}</span>
+                          )}
+                          {isGroup && (
+                            <span className="absolute bottom-1 left-1 bg-[var(--fn-ink)]/85 text-[var(--fn-bg)] text-[9px] px-1 uppercase tracking-wider">
+                              Group
+                            </span>
                           )}
                         </div>
                         {activeBrowserRun && (activeCluster.photo_paths?.length ?? 0) > 1 && (
@@ -1326,7 +1692,6 @@ export function SortView({
             </div>
           )}
 
-          {/* Unreadable files list */}
           {activeResult.unreadable_files.length > 0 && (
             <div className="fn-card p-4 text-xs space-y-1">
               <p className="font-medium text-[var(--fn-accent)]">

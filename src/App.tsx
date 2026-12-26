@@ -3,12 +3,17 @@ import { Moon, Sun } from 'lucide-react';
 import { backendApi } from './api/backendClient';
 import { FaceNestLogo } from './components/FaceNestLogo';
 import { LogoOptionsPanel } from './components/LogoOptionsPanel';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import { SortView } from './components/SortView';
 import { VideoExtractView } from './components/VideoExtractView';
 import { StudioView } from './components/StudioView';
 import { HistoryView } from './components/HistoryView';
 import { ExtrasView } from './components/ExtrasView';
-import { saveBrowserRun, type StoredBrowserRun } from './utils/facenestDb';
+import {
+  saveBrowserRun,
+  type MediaHistoryRecord,
+  type StoredBrowserRun,
+} from './utils/facenestDb';
 import type {
   AppTab,
   BackendHealth,
@@ -55,6 +60,11 @@ export default function App() {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeBrowserRun, setActiveBrowserRun] = useState<StoredBrowserRun | null>(null);
   const [undoDepth, setUndoDepth] = useState(0);
+
+  // Reopen triggers for Video extraction sessions & Studio exports stored in History
+  const [reopenVideoEntry, setReopenVideoEntry] = useState<MediaHistoryRecord | null>(null);
+  const [reopenStudioEntry, setReopenStudioEntry] = useState<MediaHistoryRecord | null>(null);
+  const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -103,6 +113,13 @@ export default function App() {
     setActiveResult(null);
     setActiveRunId(null);
     setUndoDepth(0);
+    setReopenVideoEntry(null);
+    setReopenStudioEntry(null);
+    setHistoryRefreshToken((n) => n + 1);
+  }, []);
+
+  const bumpHistory = useCallback(() => {
+    setHistoryRefreshToken((n) => n + 1);
   }, []);
 
   const toggleTheme = () => {
@@ -113,7 +130,7 @@ export default function App() {
     <div className="min-h-screen bg-[var(--fn-bg)] text-[var(--fn-ink)] flex flex-col">
       <header className="border-b border-[var(--fn-border)] bg-[var(--fn-bg)] sticky top-0 z-30">
         <div className="max-w-[1280px] mx-auto px-4 sm:px-8">
-          <div className="h-14 sm:h-16 flex items-center justify-between gap-4">
+          <div className="h-14 sm:h-16 flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => setActiveTab('sort')}
@@ -146,6 +163,7 @@ export default function App() {
             </nav>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <PWAInstallButton />
               <button
                 type="button"
                 onClick={() => setShowLogoPanel(true)}
@@ -195,8 +213,9 @@ export default function App() {
         </div>
       </header>
 
+      {/* All tabs stay mounted so switching tabs NEVER stops work or resets inputs */}
       <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-8 sm:py-12">
-        {activeTab === 'sort' && (
+        <div className={activeTab === 'sort' ? '' : 'hidden'} aria-hidden={activeTab !== 'sort'}>
           <SortView
             health={health}
             activeResult={activeResult}
@@ -208,6 +227,7 @@ export default function App() {
               setActiveResult(run.result);
               setActiveRunId(run.id);
               setUndoDepth(run.undoStack.length);
+              bumpHistory();
             }}
             onBrowserRunUpdated={updateBrowserRunState}
             onResultReady={(res, rid, depth) => {
@@ -215,35 +235,44 @@ export default function App() {
               setActiveResult(res);
               if (rid !== undefined) setActiveRunId(rid);
               if (depth !== undefined) setUndoDepth(depth);
+              bumpHistory();
             }}
             onClearActiveRun={clearActiveRunState}
             onRefreshHealth={refreshHealth}
           />
-        )}
+        </div>
 
-        {activeTab === 'video' && (
+        <div className={activeTab === 'video' ? '' : 'hidden'} aria-hidden={activeTab !== 'video'}>
           <VideoExtractView
             health={health}
+            reopenEntry={reopenVideoEntry}
+            onReopenConsumed={() => setReopenVideoEntry(null)}
+            onVideoSavedToHistory={bumpHistory}
             onSortedVideoRun={(run) => {
               setActiveBrowserRun(run);
               setActiveResult(run.result);
               setActiveRunId(run.id);
               setUndoDepth(run.undoStack.length);
+              bumpHistory();
               setActiveTab('sort');
             }}
           />
-        )}
+        </div>
 
-        {activeTab === 'studio' && (
+        <div className={activeTab === 'studio' ? '' : 'hidden'} aria-hidden={activeTab !== 'studio'}>
           <StudioView
             health={health}
             activeBrowserRun={activeBrowserRun}
+            reopenExport={reopenStudioEntry}
+            onReopenConsumed={() => setReopenStudioEntry(null)}
+            onExportSavedToHistory={bumpHistory}
           />
-        )}
+        </div>
 
-        {activeTab === 'history' && (
+        <div className={activeTab === 'history' ? '' : 'hidden'} aria-hidden={activeTab !== 'history'}>
           <HistoryView
             health={health}
+            refreshToken={historyRefreshToken}
             onReopenBrowserRun={(run) => {
               setActiveBrowserRun(run);
               setActiveResult(run.result);
@@ -258,11 +287,19 @@ export default function App() {
               setUndoDepth(depth);
               setActiveTab('sort');
             }}
+            onReopenVideoHistory={(entry) => {
+              setReopenVideoEntry(entry);
+              setActiveTab('video');
+            }}
+            onReopenStudioHistory={(entry) => {
+              setReopenStudioEntry(entry);
+              setActiveTab('studio');
+            }}
             onAllDataCleared={clearActiveRunState}
           />
-        )}
+        </div>
 
-        {activeTab === 'extras' && (
+        <div className={activeTab === 'extras' ? '' : 'hidden'} aria-hidden={activeTab !== 'extras'}>
           <ExtrasView
             health={health}
             activeRunId={activeRunId}
@@ -276,7 +313,7 @@ export default function App() {
               setUndoDepth(depth);
             }}
           />
-        )}
+        </div>
       </main>
 
       <footer className="border-t border-[var(--fn-border)] py-6 px-4 sm:px-8">
@@ -284,11 +321,13 @@ export default function App() {
           <span>FaceNest — Private, on-device photo sorting · Originals never modified</span>
           <span>
             {health?.engine_ready
-              ? `Optional local accelerator connected (${health.active_provider})`
-              : 'Runs fully inside your browser · Local models cached offline'}
+              ? `Optional local speed boost connected (${health.active_provider})`
+              : 'Works online or offline · Saved privately on your device'}
           </span>
         </div>
       </footer>
+
+      <OfflineIndicator />
 
       {showLogoPanel && (
         <LogoOptionsPanel
