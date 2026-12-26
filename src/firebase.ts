@@ -1,12 +1,25 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+/**
+ * Local stub for optional Firebase integration.
+ * The imported repository did not include `firebase-applet-config.json` or the
+ * `firebase` package, so cloud backup is safely disabled until Firebase is
+ * configured for this environment.
+ */
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
-export const googleProvider = new GoogleAuthProvider();
+export interface CloudUser {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  emailVerified?: boolean;
+  isAnonymous?: boolean;
+  tenantId?: string | null;
+  providerData?: Array<{ providerId?: string | null; email?: string | null }>;
+}
+
+export const isFirebaseConfigured = false;
+export const app = null;
+export const db = null;
+export const auth = null;
+export const googleProvider = null;
 
 export enum OperationType {
   CREATE = 'create',
@@ -42,16 +55,12 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
+      userId: null,
+      email: null,
+      emailVerified: null,
+      isAnonymous: null,
+      tenantId: null,
+      providerInfo: [],
     },
     operationType,
     path,
@@ -60,18 +69,6 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-let connectionTested = false;
-
 export async function testFirestoreConnection(): Promise<void> {
-  if (connectionTested) return;
-  connectionTested = true;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
+  // No-op while Firebase is not configured.
 }
-
-void testFirestoreConnection();

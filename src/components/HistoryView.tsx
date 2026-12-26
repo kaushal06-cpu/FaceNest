@@ -1,8 +1,6 @@
 import { useEffect, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import { Cloud, CloudOff, Download, Film, HardDrive, LogIn, LogOut, Pencil, RefreshCw, Trash2, UploadCloud, Video } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
-import { auth } from '../firebase';
 import {
   backupRunToCloud,
   deleteAllCloudBackups,
@@ -11,8 +9,10 @@ import {
   restoreCloudBackupAsRun,
   signInForCloudBackup,
   signOutFromCloudBackup,
+  subscribeCloudAuthState,
   syncKnownPeopleWithCloud,
   type CloudBackupSummary,
+  type CloudUser,
 } from '../services/cloudBackup';
 import { sanitizeFolderName } from '../engine/facenestEngine';
 import { clearClusteringConstraints } from '../utils/clusteringConstraints';
@@ -80,7 +80,7 @@ export function HistoryView({
   const [notice, setNotice] = useState<string | null>(null);
 
   // Opt-in Cloud Backup state
-  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [cloudUser, setCloudUser] = useState<CloudUser | null>(null);
   const [cloudEnabled, setCloudEnabled] = useState(() => {
     try {
       return localStorage.getItem('facenest_cloud_opt_in') === '1';
@@ -104,7 +104,7 @@ export function HistoryView({
   };
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => {
+    const unsub = subscribeCloudAuthState((u) => {
       setCloudUser(u);
       if (u) {
         void loadCloudBackups(u.uid);
