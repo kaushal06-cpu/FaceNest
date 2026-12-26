@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   ARCFACE_TEMPLATE_112,
   classifyUploadedFiles,
@@ -14,10 +16,18 @@ import {
   formatDuration,
   generateCrowdTiles,
   invertAffine2x3,
+  isPlausibleHumanFaceDetection,
+  matchSelfieEmbedding,
   mergeTiledDetections,
   remapDetectionToImage,
   type ScrfdDetection,
 } from './scrfdMath';
+import {
+  clusterByAverageLink,
+  mergeEngineClusters,
+  renameEngineCluster,
+  splitFaceToNewCluster,
+} from '../engine/facenestEngine';
 import type { EngineImportResult } from '../types/facenest';
 
 test('estimateSimilarityTransform recovers exact translation and scale', () => {
@@ -245,9 +255,9 @@ test('crowd tiled detection remaps and deduplicates 100, 500, and 1200 synthetic
   }
 });
 
-test('royaltyFreeTracks provides 15 CC0 tracks with search and category filtering', async () => {
+test('royaltyFreeTracks provides 21 CC0 tracks backed by real MP3 files on disk', async () => {
   const { ROYALTY_FREE_TRACKS, filterRoyaltyFreeTracks } = await import('../data/royaltyFreeTracks');
-  assert.equal(ROYALTY_FREE_TRACKS.length, 15);
+  assert.equal(ROYALTY_FREE_TRACKS.length, 21);
   const ids = new Set<string>();
   for (const t of ROYALTY_FREE_TRACKS) {
     assert.ok(!ids.has(t.id), `duplicate track id ${t.id}`);
@@ -256,10 +266,186 @@ test('royaltyFreeTracks provides 15 CC0 tracks with search and category filterin
     assert.ok(t.licenseUrl.startsWith('https://'), `missing license URL on ${t.id}`);
     assert.ok(t.assetPath.startsWith('audio/') && t.assetPath.endsWith('.mp3'));
     assert.ok(t.durationSeconds > 0);
+    const diskPath = join(process.cwd(), 'public', t.assetPath);
+    assert.ok(existsSync(diskPath), `missing audio file on disk: ${diskPath}`);
+    assert.ok(statSync(diskPath).size > 10_000, `audio file too small: ${diskPath}`);
   }
-  assert.equal(filterRoyaltyFreeTracks('', 'All').length, 15);
+  assert.equal(filterRoyaltyFreeTracks('', 'All').length, 21);
   assert.ok(filterRoyaltyFreeTracks('piano', 'All').some((t) => t.id === 'candlelight_piano'));
   assert.ok(filterRoyaltyFreeTracks('', 'Calm').every((t) => t.category === 'Calm'));
   assert.equal(filterRoyaltyFreeTracks('nonexistent-xyz-query', 'All').length, 0);
 });
+
+test('isPlausibleHumanFaceDetection accepts valid human faces and rejects animals/idols/bad geometry', () => {
+  const validFace: ScrfdDetection = {
+    bbox: [100, 100, 200, 225],
+    score: 0.92,
+    landmarks5: [
+      [130, 145], // left eye
+      [170, 145], // right eye
+      [150, 175], // nose
+      [134, 200], // left mouth
+      [166, 200], // right mouth
+    ],
+  };
+  assert.equal(isPlausibleHumanFaceDetection(validFace, 0.5), true);
+
+  // Too low score
+  assert.equal(isPlausibleHumanFaceDetection({ ...validFace, score: 0.35 }, 0.5), false);
+
+  // Extreme aspect ratio (wide snout/statue box)
+  assert.equal(
+    isPlausibleHumanFaceDetection({ ...validFace, bbox: [100, 100, 320, 160] }, 0.5),
+    false
+  );
+
+  // Upside-down / wildly tilted eyes (>55 deg)
+  assert.equal(
+    isPlausibleHumanFaceDetection(
+      {
+        ...validFace,
+        landmarks5: [
+          [150, 120],
+          [150, 180],
+          [165, 150],
+          [130, 130],
+          [130, 170],
+        ],
+      },
+      0.5
+    ),
+    false
+  );
+
+  // Animal-like elongated nose / snout outside mouth bounds
+  assert.equal(
+    isPlausibleHumanFaceDetection(
+      {
+        ...validFace,
+        landmarks5: [
+          [130, 135],
+          [170, 135],
+          [150, 198],
+          [138, 200],
+          [162, 200],
+        ],
+      },
+      0.5
+    ),
+    false
+  );
+
+  // Tiny face box (<18px)
+  assert.equal(
+    isPlausibleHumanFaceDetection(
+      {
+        bbox: [10, 10, 22, 24],
+        score: 0.9,
+        landmarks5: [
+          [14, 14],
+          [18, 14],
+          [16, 17],
+          [14, 20],
+          [18, 20],
+        ],
+      },
+      0.5
+    ),
+    false
+  );
+});
+
+test('matchSelfieEmbedding matches all_faces and falls back to cluster centroids when all_faces is empty', () => {
+  const withFaces: EngineImportResult = {
+    run_id: 'r1',
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 2,
+    clusters: [
+      { cluster_id: 'c1', name: 'Aarav', is_named: true, face_ids: ['f1'], photo_paths: ['a.jpg'], centroid: [1, 0, 0] },
+      { cluster_id: 'c2', name: 'Meera', is_named: true, face_ids: ['f2'], photo_paths: ['b.jpg'], centroid: [0, 1, 0] },
+    ],
+    all_faces: [
+      { face_id: 'f1', photo_path: 'a.jpg', det_score: 0.9, blur_score: 120, face_size_px: 100, embedding: [1, 0, 0] },
+      { face_id: 'f2', photo_path: 'b.jpg', det_score: 0.9, blur_score: 120, face_size_px: 100, embedding: [0, 1, 0] },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+
+  const direct = matchSelfieEmbedding([0.99, 0.05, 0], withFaces, 0.5);
+  assert.equal(direct.usedFallback, false);
+  assert.equal(direct.matches.length, 1);
+  assert.equal(direct.matches[0].person_name, 'Aarav');
+  assert.equal(direct.matchedClusters.length, 1);
+
+  const centroidOnly: EngineImportResult = { ...withFaces, all_faces: [] };
+  const fb = matchSelfieEmbedding([0.04, 0.99, 0], centroidOnly, 0.5);
+  assert.equal(fb.usedFallback, true);
+  assert.equal(fb.matches.length, 1);
+  assert.equal(fb.matches[0].person_name, 'Meera');
+  assert.equal(fb.matchedClusters[0].cluster_id, 'c2');
+});
+
+test('rename, merge, split and clusterByAverageLink behave accurately and keep order independence', () => {
+  const mkRes = (): EngineImportResult => ({
+    run_id: 'r2',
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 3,
+    clusters: [
+      { cluster_id: 'p1', name: 'Person 1', is_named: false, face_ids: ['f1', 'f2'], centroid: [1, 0] },
+      { cluster_id: 'p2', name: 'Person 2', is_named: false, face_ids: ['f3'], centroid: [0.95, 0.31] },
+    ],
+    all_faces: [
+      { face_id: 'f1', photo_path: 'p1.jpg', det_score: 0.9, blur_score: 120, face_size_px: 100, embedding: [1, 0] },
+      { face_id: 'f2', photo_path: 'p2.jpg', det_score: 0.9, blur_score: 110, face_size_px: 95, embedding: [0.99, 0.14] },
+      { face_id: 'f3', photo_path: 'p3.jpg', det_score: 0.9, blur_score: 130, face_size_px: 100, embedding: [0.95, 0.31] },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  });
+
+  const renamed = renameEngineCluster(mkRes(), 'p1', 'Riya');
+  assert.equal(renamed.clusters.find((c) => c.cluster_id === 'p1')?.name, 'Riya');
+  assert.equal(renamed.clusters.find((c) => c.cluster_id === 'p1')?.is_named, true);
+
+  const merged = mergeEngineClusters(renamed, 'p1', 'p2');
+  assert.equal(merged.clusters.length, 1);
+  assert.equal(merged.clusters[0].face_ids.length, 3);
+
+  const split = splitFaceToNewCluster(merged, 'p1', 'f3');
+  assert.equal(split.clusters.length, 2);
+  assert.equal(split.clusters.find((c) => c.face_ids.includes('f3'))?.face_ids.length, 1);
+
+  // Average-link clustering fast path check across 60 embeddings (3 separated groups of 20)
+  const items = Array.from({ length: 60 }, (_, i) => {
+    const group = Math.floor(i / 20);
+    const base = group === 0 ? [1, 0, 0] : group === 1 ? [0, 1, 0] : [0, 0, 1];
+    const jitter = ((i % 20) - 10) * 0.005;
+    const raw = [base[0] + jitter, base[1] - jitter * 0.5, base[2] + jitter * 0.3];
+    const norm = Math.hypot(raw[0], raw[1], raw[2]) || 1;
+    return {
+      face_id: `f_${i}`,
+      photo_path: `img_${i}.jpg`,
+      det_score: 0.9,
+      blur_score: 120,
+      face_size_px: 96,
+      embedding: [raw[0] / norm, raw[1] / norm, raw[2] / norm],
+    };
+  });
+  const clustersFwd = clusterByAverageLink(items, 0.55);
+  const clustersRev = clusterByAverageLink([...items].reverse(), 0.55);
+  assert.equal(clustersFwd.clusters.length, 3);
+  assert.equal(clustersRev.clusters.length, 3);
+  assert.equal(clustersFwd.review.length, 0);
+  assert.equal(clustersRev.review.length, 0);
+});
+
 

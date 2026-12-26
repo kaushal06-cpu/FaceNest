@@ -10,70 +10,65 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
   - Per-file SHA-256 face embedding cache stored in **IndexedDB** so rescans are instant.
   - Live progress bar, active provider (`WebGPU`/`WASM`), `img/s` speed, cache hits, **ETA**, pause, resume, and cancel.
   - Adjustable cosine **match threshold slider** (regroups instantly without rescanning).
-  - **Automatic split-group merge suggestions**, **tap to rename**, **tap to merge**, **split** individual photos to a new person, **undo**, **ZIP per person**, and **Download all sorted (.zip)** (`PersonName/`, `Group photos/`, `Review/`, `No Face/`).
-  - **Clear group-photo download choice** right before ZIP export: keep multi-person photos in `"Group photos"` only, or also copy them into each person's folder.
+  - **Automatic split-group merge suggestions + Merge all**, **tap to rename**, **tap to merge**, **split** individual photos to a new person, **undo**, **ZIP per person**, and **Download all sorted (.zip)** (`PersonName/`, `Group photos/`, `Review/`, `No Face/`).
+  - **All people list beside Rename & Merge**: selecting any person displays a scrollable list of all sorted people right beside Rename, Merge, and ZIP export on both PC and phone.
+  - **Group photos included by default**: multi-person photos are copied into each person's folder by default (with a clear toggle to keep them in `"Group photos"` only).
+  - **Animal & idol geometry filtering**: 5-point landmark sanity checks (`isPlausibleHumanFaceDetection`) reject unlikely animal snouts, statues/idols, extreme aspect ratios, and wildly tilted detections before embedding.
+  - **Faster average-link clustering**: cached per-row best-neighbor indices speed up UPGMA grouping while keeping exact order-independent results and never mixing distinct people.
   - **Crowd / group mode**: adaptive overlapping multi-scale tiled detection (2×2 up to 4×4 + full-frame) with NMS deduplication supporting up to 2,000 faces per photo.
   - **Review gating & review screen**: blurry or low-confidence faces that sit close to multiple people are routed to **`Review/`** instead of guessing. A dedicated **Review** panel shows both Review faces and uncertain assigned matches for one-tap assign, move, or split.
   - **Remembered people across sorts**: custom names (ignoring generic `"Person N"`) and their blended embeddings are stored in `localStorage` and matched one-to-one on future sorts, with per-person **Forget** and **Forget all** controls.
   - **Fast, non-blocking checkpointing**: uses a cached singleton IndexedDB connection and writes lightweight `sort_job_checkpoint` records every 10 items (or 2s) instead of rewriting all photo blobs on every photo.
-  - **Mobile previews & stability**: Object URLs are keyed to run ID/count instead of object identity so rename, merge, split, and regroup never blank thumbnails on phones.
-  - **Standard bundled model only**: removed the incomplete `w600k_r50` high-accuracy option (`manifest.json` without part files) so sorting always runs cleanly on `w600k_mbf.onnx`.
+  - **Mobile previews & stability**: Object URLs are keyed to run ID/count instead of object identity, and broken preview URLs fall back cleanly to initials/filename badges instead of blank boxes.
 - **Rich Uploads & PDF Support**
   - Drag and drop photos, folders (`webkitdirectory` on PC browsers, multi-photo selection everywhere), PDFs, and videos.
   - Shows exact **counts and byte sizes** for Images, Videos, PDFs, and Unsupported files (with expandable list).
   - Renders every page of uploaded PDFs locally using bundled `pdfjs-dist` (`public/pdfjs/pdf.worker.min.mjs`) and sorts faces inside PDF pages right alongside photos.
-- **Video Frame Extractor (WebCodecs + `ffmpeg.wasm` + OPFS Long-Video Safe)**
-  - Uses **WebCodecs + `mp4box`** first for frame-accurate MP4/MOV/M4V extraction (seeking directly near the saved timestamp on resume), with `<video>` fallback and automatic self-hosted single-thread **`ffmpeg.wasm`** (`public/ffmpeg/`, copied via `prebuild`) when needed.
-  - Copies picked videos into **Origin Private File System (OPFS)** in 4 MB chunks with live progress so History resumes from the last second without `"could not read"` errors on 10–90 minute videos.
-  - Checks `navigator.storage.estimate()` first and shows a clear **storage warning** before copying when free space is tight.
-  - Surfaces the **real decoder/stderr error cause** (including the first WebCodecs/browser error if backup decoding also fails).
+- **Video Frame Extractor (WebCodecs + `ffmpeg.wasm` + Optional Local Copy)**
+  - Uses **WebCodecs + `mp4box`** first for frame-accurate MP4/MOV/M4V extraction (seeking directly near the saved timestamp on resume), with hardened `<video>` fallback (`playsinline`, MIME normalization for `.mp4`/`.m4v`/`.mov`/`.webm`/`.3gp`, explicit `load()` and timeouts) and self-hosted single-thread **`ffmpeg.wasm`** (`public/ffmpeg/`, copied via `prebuild`).
+  - **Optional private local copy (off by default)**: check *"Keep a private local copy (optional)"* to store a chunked copy in OPFS (4 MB chunks). Without a saved copy, refreshing or reopening from History asks you to **reselect the original video file** and continues from the last extracted timestamp.
+  - Checkpoints progress on the very first extracted frame and every 8 frames thereafter.
   - Defaults to **1 frame per second**. Before **Every frame (0s → end)**, shows estimated frames, storage, time, and ZIP parts.
-  - Streams frames **one by one** directly into IndexedDB so memory stays flat on 1, 5, 10, 30, 60, and 90 minute videos.
-  - **Pause, resume, cancel**, and **reload resume**: extracted frames, draft progress, and OPFS source file keys persist across reloads.
-  - Configurable frame size limit (`480px`, `640px`, `960px`, or original).
-  - Paged gallery (only current page Object URLs kept in RAM), **batched ZIP export** (400 frames per part for very long runs), **full-screen viewer** (arrow keys, Escape, download frame), and **History save & reopen**.
+  - Streams frames **one by one** directly into IndexedDB so memory stays flat on long videos.
+  - **Pause, resume, cancel**, and **reload resume**, plus paged gallery, **batched ZIP export** (400 frames per part), full-screen viewer, and **History save & reopen**.
   - Separate **Sort extracted frames by person** action that saves results to History with video FPS for timeline analysis.
-- **Studio (Slideshow Maker + Audio Tools)**
+- **Studio (Slideshow Maker + Fast Seekable MP4 + 21 CC0 Tracks)**
+  - **Fast, seekable H.264/AAC MP4 export** via self-hosted `ffmpeg.wasm` (`-movflags +faststart`, `yuv420p`, letterboxed aspect preservation, trimmed looping audio with volume control). Automatically falls back to real-time browser `MediaRecorder` recording if `ffmpeg.wasm` fails.
+  - **Resume after refresh**: saves `studio_draft` (title, timing, resolution, track/trim/volume/audio file up to 20 MB, selected order, and photos up to 40 MB) in IndexedDB.
   - **Reopened exports pinned at the top**: reopening a saved video from History switches directly to Studio and shows the playable video player and download button right at the top.
   - Live **Preview Player** (play/pause, timeline scrubber, live audio preview) right above export.
-  - Drag-and-drop photo import, drag-to-reorder shots (plus up/down arrow buttons), crossfade slider, resolution picker (`720p`, `1080p`, `vertical`), and **Pause / Resume / Cancel** progress panel.
   - **Three audio sources**:
-    - **15 built-in royalty-free CC0 1.0 stereo MP3 loops** in `public/audio/` with **category filters** (`All`, `Calm`, `Warm`, `Upbeat`, `Cinematic`, `Retro`, `Celebration`), **search**, **per-track Play/Stop preview**, and **licence links**.
+    - **21 built-in royalty-free CC0 1.0 stereo MP3 loops** in `public/audio/` with **category filters** (`All`, `Calm`, `Warm`, `Upbeat`, `Cinematic`, `Retro`, `Celebration`), **search**, **per-track Play/Stop preview** (comfortable mobile tap targets), and **licence links**.
     - **My audio file** (MP3, WAV, M4A, AAC, FLAC, OGG).
     - **Extract audio from my video** (decodes supported MP4/AAC or WebM/Opus video soundtracks directly into WAV via Web Audio API).
   - **Trim start / trim end**, **volume slider (0–100%)**, and **trimmed loop preview** applied to both preview playback and exported video.
-  - Uses `AudioContext.decodeAudioData()` + `AudioBufferSourceNode` and prefers audio-capable MIME types (`video/mp4;codecs=avc1.42E01E,mp4a.40.2`, `video/mp4`, `video/webm;codecs=vp9,opus`, `video/webm;codecs=vp8,opus`, `video/webm`), saving `.mp4` or `.webm` to match the real output so exported videos play with sound on phones and PCs.
-  - Saves exports to History for instant reopen/replay/download (plus optional H.264 MP4 when the local accelerator is running).
+  - Saves exports to History for instant reopen/replay/download (plus optional native H.264 MP4 when the local PC accelerator is running).
 - **Persistent Browser History & Opt-In Cloud Backup**
-  - Saves sorted face runs (clusters, embeddings, thumbnails, photo blobs, undo stack), **video frame extraction sessions** (with OPFS links), and **Studio exports** across browser reloads and restarts.
+  - Saves sorted face runs, **video frame extraction sessions**, **Studio exports**, and **in-progress drafts for Sort, Video, Extras, and Studio** across browser reloads and restarts.
   - **Pull-to-refresh** on mobile (when scrolled to the top) refreshes the current view without leaving your active screen or losing progress.
-  - **Opt-in Cloud Backup (Firebase Firestore)**: Google Sign-In, opt-in toggle, per-run **Back up**, **Sync people**, **Open on device**, per-backup **Delete**, and **Delete all cloud data**. Only metadata, cluster summaries, and face embeddings are uploaded—never raw photos or videos.
-  - Reopen any item straight back into Sort, Video, Studio, or Extras with one tap, rename, download ZIP/video (preserving `Group photos/` and `Review/` folders, with an optional checkbox to also copy group photos into each person folder), or delete.
-  - Shows **storage used / quota**, OPFS video usage, item counts, and **Clear all device data** (also clears OPFS videos, remembered people, and merge/split constraints).
-- **Extras (Saved-Run Picker + All Tools Working in Browser)**
-  - **Saved run picker** at the top of Extras lets you switch between any saved photo or video run right inside Extras.
-  - **Find person by selfie** (runs local face models on your selfie and matches against active/reopened runs).
-  - **Exact duplicate finder (SHA-256)** with **Scan saved run** (uses stored hashes with no re-picking required) plus folder/photo pickers and JSON report download.
+  - **Cloud backup is strictly opt-in and off by default**: zero network calls or auth listeners are started until you enable it. This imported build ships with a safe zero-network Firebase stub because `firebase-applet-config.json` is not included in the repository; enable real Firebase provisioning to turn on account-private Google Sign-In + Firestore sync (metadata, clusters, and embeddings only — never raw photos or videos).
+  - Reopen any item straight back into Sort, Video, Studio, or Extras with one tap, rename, download ZIP/video (with group photos included in each person's folder by default), or delete.
+- **Extras (Saved-Run Picker + All Tools + Draft Resume)**
+  - **Resume after refresh**: restores `extras_draft` (thresholds, selected people, PDF title/files up to 25 MB, selfie up to 15 MB).
+  - **Find person by selfie**: uses `matchSelfieEmbedding` matching against all indexed faces **and falls back to cluster centroids** when per-face records are absent, displaying `X people · Y indexed faces` so selfie search never silently reports 0 people.
+  - **Exact duplicate finder (SHA-256)** with **Scan saved run** plus folder/photo pickers and JSON report download.
   - **Blur finder** using Laplacian variance scores with reversible **Exclude / Restore** in active run.
-  - **Best shots ranking** & **Contact Sheet PDF** generator (works on picked photos or active/reopened runs).
-  - **Who appears together** shared pair albums.
-  - **Video person timeline** (timestamp ranges per person on sorted video runs).
-  - **Merge (remembers merge constraint), rename (remembers person across sorts), undo & one-person highlight reel** download (saves `.mp4` or `.webm` based on recorded MIME).
-  - Disabled buttons explain directly why they are unavailable (e.g., no saved run selected, missing selfie, fewer than 2 people, or not a video run).
+  - **Best shots ranking** & **Contact Sheet PDF** generator.
+  - **Who appears together** shared pair albums, **Video person timeline**, **Merge / Rename / Undo**, and **one-person highlight reel** download.
 - **PWA & Offline Support**
-  - Installable Progressive Web App via `vite-plugin-pwa` with generated icons (`pwa-192x192.png`, `pwa-512x512.png`, `pwa-maskable-512x512.png`, `apple-touch-icon.png`) and offline caching for app shell, ONNX models, runtime WASM/MJS, PDF.js worker, and `public/audio/*.mp3`.
+  - Installable Progressive Web App via `vite-plugin-pwa` with generated icons and offline caching (`facenest-offline-assets-v3`) dynamically covering all 21 `ROYALTY_FREE_TRACKS` audio files, ONNX runtime WASM/MJS, and PDF.js worker.
 
 ## Setup & Offline Use
 
 ```bash
-npm ci
+npm install
 npm run lint
 npm test
 npm run build
 npm run dev
 ```
 
-Open `http://localhost:3000` on PC or your local network IP on a phone. All app assets, bundled fonts, `public/audio/*.mp3`, and available models/workers work offline after first load.
+`npm run build` automatically runs `scripts/copy-ffmpeg-core.mjs` (`prebuild`) to copy both `ffmpeg-core.{js,wasm}` into `public/ffmpeg/` and `onnxruntime-web` `.wasm` runtimes into `public/ort/`.
 
 ### Optional Local Speed Boost (PC)
 
@@ -89,19 +84,52 @@ When detected automatically, a subtle toggle appears on Sort and an MP4 export b
 
 The offline Flutter Android app in `flutter_app/` remains separate and builds via `.github/workflows/build-apk.yml` (no `INTERNET` permission added).
 
+## Built-In Audio Licences (21 Tracks)
+
+All 21 bundled stereo MP3 loops under `public/audio/` are released under **[CC0 1.0 Universal (Public Domain Dedication)](https://creativecommons.org/publicdomain/zero/1.0/)**, with no attribution required:
+
+- Calm: `quiet_courtyard.mp3`, `warm_paper_morning.mp3`, `soft_horizon.mp3`, `candlelight_piano.mp3`, `morning_tea_strings.mp3`
+- Warm: `coastal_breeze.mp3`, `garden_vows.mp3`, `family_table.mp3`, `autumn_letters.mp3`
+- Upbeat: `sunlit_reel.mp3`, `weekend_postcard.mp3`, `golden_hour_drive.mp3`
+- Cinematic: `cinematic_atlas.mp3`, `paper_lanterns.mp3`, `wide_open_valley.mp3`
+- Retro: `rainy_notebook_lofi.mp3`, `retro_polaroid.mp3`, `midnight_train.mp3`, `tape_deck_memories.mp3`
+- Celebration: `rooftop_confetti.mp3`, `birthday_sparkler.mp3`
+
 ## Known Limits
 
-- **Model scope**: The incomplete `w600k_r50` option was removed because its 4 binary part files were not included; FaceNest uses `w600k_mbf.onnx` across all sorts.
-- **Binary model/WASM assets in Git**: Verify that `public/models/det_500m.onnx`, `public/models/w600k_mbf.onnx`, and `public/ort/*.wasm` are present in your clone/deployment for full on-device face recognition.
-- **Cloud backup scope**: Opt-in cloud backup syncs run metadata, clusters, remembered people, and face embeddings only—not original photos or videos—so reopening a cloud-only run on another device shows metadata/groups without raw local media files.
-- **Crowd detection ceiling**: Tiled multi-scale detection merges up to 2,000 faces per photo in browser memory; accuracy on very tiny/occluded real crowd faces (< 20 px) depends on source resolution and lighting.
-- **HEIC/HEIF photos**: Supported where the browser natively decodes HEIC (e.g., iOS/macOS Safari). Some desktop Chrome/Linux builds cannot decode HEIC natively without conversion or the optional PC accelerator.
-- **Browser video codecs & memory**: WebCodecs accelerates MP4 (H.264/etc.) when the browser supports the codec; `ffmpeg.wasm` single-thread core handles additional formats locally at lower speed. Note that `ffmpeg.wasm` runs slower than native FFmpeg on 10–90 minute videos.
-- **Phone `MediaRecorder` codec support**: Studio prefers MP4+AAC when the browser reports support and falls back to WebM+Opus; real-device audio playback should still be verified on target iOS Safari and Android Chrome versions.
-- **OPFS storage quota**: Browsers cap OPFS and IndexedDB usage based on free device disk space (shown in History). Use **Clear all device data** to reclaim space anytime.
+- **Missing recognition model (`w600k_mbf.onnx`)**: `public/models/` in this repository only includes `det_500m.onnx` (SCRFD detector). `w600k_mbf.onnx` (MobileFaceNet ArcFace recognizer) must be placed in `public/models/w600k_mbf.onnx` (see `flutter_app/scripts/fetch_models.sh`) before real end-to-end face recognition runs in the browser.
+- **Firebase config (`firebase-applet-config.json`)**: Not included in the repository. `src/firebase.ts` and `src/services/cloudBackup.ts` ship as zero-network stubs (`isFirebaseConfigured = false`) so builds succeed cleanly and zero cloud requests happen until you configure Firebase.
+- **GitHub Pages lockfile**: `.github/workflows/deploy-pages.yml` uses `npm ci`, which requires a committed `package-lock.json`.
+- **Flutter SDK**: Building `flutter_app/` (`.github/workflows/build-apk.yml`) requires Flutter/Android SDK tooling (not bundled with the web build environment).
+- **Crowd detection ceiling**: Tiled multi-scale detection merges up to 2,000 faces per photo in browser memory.
+- **HEIC/HEIF photos**: Supported where the browser natively decodes HEIC (e.g., iOS/macOS Safari).
+- **Browser video codecs & memory**: `ffmpeg.wasm` runs single-threaded inside the browser, so long high-resolution videos take longer than native FFmpeg.
+
+## Real-Device Verification Checklist (Android & iPhone)
+
+Please verify the following directly on a real Android phone (Chrome) and iPhone (Safari):
+
+1. End-to-end face sorting on real portraits, group photos, animals, and idols (after adding `public/models/w600k_mbf.onnx`).
+2. Thumbnail rendering, scrolling, Rename, Merge, and All People sidebar layout on small viewports.
+3. Video frame extraction with real MP4/MOV camera clips — both with *Keep a private local copy* **off** (refresh → reselect → resume) and **on** (OPFS resume).
+4. Refresh/resume behavior on Sort, Video, Extras, and Studio with real multi-megabyte media.
+5. Studio seekable MP4 playback with sound, scrubbing/seeking, and download on iOS Safari and Android Chrome.
+6. Extras selfie search against a real sorted run on a phone, plus duplicate finder, blur exclusion, contact sheet PDF, and highlight clip download.
+7. Offline PWA install and offline playback of all 21 CC0 audio tracks.
 
 ## Changelog
 
+- **v3.4 — Build Fix, Animal/Idol Filter, Optional Video Copy, Full Draft Resume, Fast Seekable MP4 & 21 CC0 Tracks**
+  - Fixed build with safe zero-network Firebase stubs (`src/firebase.ts`, `src/services/cloudBackup.ts`) and strict opt-in gating in `HistoryView.tsx`.
+  - Extended `scripts/copy-ffmpeg-core.mjs` (`prebuild`) to copy both `ffmpeg-core.{js,wasm}` and `onnxruntime-web` `.wasm` files into `public/`.
+  - Added 5-point landmark sanity filtering (`isPlausibleHumanFaceDetection`), cached row-best optimization in `clusterByAverageLink`, **Merge all (N)** suggested merges, default **group photos included in each person's folder**, and an always-visible **All people** list beside Rename & Merge in `SortView.tsx`.
+  - Added broken preview image fallbacks in `SortView.tsx` and `ExtrasView.tsx`.
+  - Fixed video playback MIME normalization and `<video>` timeouts/playsinline flags; made local OPFS video copy **optional (off by default)** with first-frame checkpointing and clear reselect-to-resume prompt.
+  - Added `extras_draft` and `studio_draft` persistence in IndexedDB so Sort, Video, Extras, and Studio all resume after refresh.
+  - Fixed Extras selfie search using `matchSelfieEmbedding` (with cluster centroid fallback and visible `X people · Y indexed faces` counter).
+  - Added `renderBrowserSlideshowMp4Ffmpeg` for fast, non-real-time, seekable H.264/AAC MP4 export (`-movflags +faststart`) with automatic WebM fallback.
+  - Generated 18 additional stereo MP3 loops under `public/audio/` (**21 real CC0 1.0 MP3 files total**) and updated `PWAControls.tsx` offline cache dynamically (`facenest-offline-assets-v3`).
+  - Added unit tests covering all 21 on-disk MP3s, animal/idol geometry rejection, selfie centroid fallback, rename/merge/split, and clustering order independence.
 - **v3.3 — Speed, Review Folder, OPFS Video Resume, Cloud Backup, Audio Studio & Extras Picker**
   - Restored the **`Review/`** folder and UI label across Sort, History, and ZIP exports (replacing `Unclear/`).
   - Removed the broken `w600k_r50` high-accuracy checkbox and deleted its orphaned `manifest.json` so sorting always runs cleanly on `w600k_mbf.onnx`.

@@ -150,6 +150,43 @@ export interface VideoDraftRecord {
   }>;
   sourceBlob?: Blob | null;
   opfsFileKey?: string | null;
+  keepLocalCopy?: boolean;
+}
+
+export interface ExtrasDraftRecord {
+  id: 'extras_draft';
+  updatedAt: number;
+  selfieThreshold: number;
+  blurThreshold: number;
+  pdfTitle: string;
+  timelineFps: number;
+  selectedPersonId: string;
+  mergeTarget: string;
+  mergeSource: string;
+  selfieName?: string | null;
+  selfieMime?: string | null;
+  selfieBlob?: Blob | null;
+  pdfFiles?: Array<{ name: string; mime: string; blob: Blob }>;
+}
+
+export interface StudioDraftRecord {
+  id: 'studio_draft';
+  updatedAt: number;
+  title: string;
+  secondsPerImage: number;
+  fadeSeconds: number;
+  resolution: string;
+  selectedTrackId: string | null;
+  audioSourceLabel: string | null;
+  audioDuration: number;
+  musicStartSec: number;
+  musicEndSec: number;
+  musicVolume: number;
+  musicName?: string | null;
+  musicMime?: string | null;
+  musicBlob?: Blob | null;
+  selectedIds: string[];
+  photos: Array<{ id: string; name: string; mime: string; blob: Blob }>;
 }
 
 export interface MediaHistoryRecord {
@@ -358,9 +395,14 @@ export async function clearVideoRunFrames(videoRunId: string): Promise<void> {
   });
 }
 
-export async function saveDraftRecord(
-  record: SortDraftRecord | VideoDraftRecord | SortJobCheckpointRecord
-): Promise<void> {
+export type AnyDraftRecord =
+  | SortDraftRecord
+  | VideoDraftRecord
+  | SortJobCheckpointRecord
+  | ExtrasDraftRecord
+  | StudioDraftRecord;
+
+export async function saveDraftRecord(record: AnyDraftRecord): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORE_DRAFTS, 'readwrite');
   tx.objectStore(STORE_DRAFTS).put(record);
@@ -370,18 +412,16 @@ export async function saveDraftRecord(
   });
 }
 
-export async function getDraftRecord<
-  T extends SortDraftRecord | VideoDraftRecord | SortJobCheckpointRecord,
->(id: T['id']): Promise<T | null> {
+export async function getDraftRecord<T extends AnyDraftRecord>(
+  id: T['id']
+): Promise<T | null> {
   const db = await openDb();
   const tx = db.transaction(STORE_DRAFTS, 'readonly');
   const val = await reqToPromise(tx.objectStore(STORE_DRAFTS).get(id));
   return (val as T | undefined) ?? null;
 }
 
-export async function deleteDraftRecord(
-  id: 'sort_draft' | 'video_draft' | 'sort_job_checkpoint'
-): Promise<void> {
+export async function deleteDraftRecord(id: AnyDraftRecord['id']): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORE_DRAFTS, 'readwrite');
   tx.objectStore(STORE_DRAFTS).delete(id);

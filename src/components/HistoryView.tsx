@@ -74,7 +74,7 @@ export function HistoryView({
   const [editingKind, setEditingKind] = useState<'run' | 'media' | null>(null);
   const [draftName, setDraftName] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
-  const [includeGroupInHistoryZip, setIncludeGroupInHistoryZip] = useState(false);
+  const [includeGroupInHistoryZip, setIncludeGroupInHistoryZip] = useState(true);
   const [opfsStats, setOpfsStats] = useState<{ count: number; totalBytes: number }>({ count: 0, totalBytes: 0 });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -104,6 +104,11 @@ export function HistoryView({
   };
 
   useEffect(() => {
+    if (!cloudEnabled) {
+      setCloudUser(null);
+      setCloudBackups([]);
+      return;
+    }
     const unsub = subscribeCloudAuthState((u) => {
       setCloudUser(u);
       if (u) {
@@ -114,7 +119,7 @@ export function HistoryView({
     });
     return () => unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [cloudEnabled]);
 
   const loadAll = async () => {
     setLoading(true);

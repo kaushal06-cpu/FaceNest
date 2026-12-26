@@ -722,3 +722,181 @@ export function hydrateClusterPhotoPaths(
     };
   });
 }
+
+/**
+ * Rejects obvious non-human false positives (animals, statues/idols, pareidolia)
+ * by checking bounding-box proportions and 5-point ArcFace landmark geometry.
+ */
+export function isPlausibleHumanFaceDetection(
+  det: ScrfdDetection,
+  minScore = 0.5
+): boolean {
+  if (!Number.isFinite(det.score) || det.score < minScore) return false;
+  const [x1, y1, x2, y2] = det.bbox;
+  const w = x2 - x1;
+  const h = y2 - y1;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 18 || h < 18) return false;
+
+  const aspect = w / h;
+  if (aspect < 0.42 || aspect > 1.45) return false;
+
+  const kps = det.landmarks5;
+  if (!Array.isArray(kps) || kps.length !== 5) return false;
+  const [le, re, nose, lm, rm] = kps;
+
+  // All landmarks must lie near the detected face box (allow modest margin for profile poses).
+  const padX = w * 0.25;
+  const padY = h * 0.25;
+  for (const [lx, ly] of kps) {
+    if (
+      !Number.isFinite(lx) ||
+      !Number.isFinite(ly) ||
+      lx < x1 - padX ||
+      lx > x2 + padX ||
+      ly < y1 - padY ||
+      ly > y2 + padY
+    ) {
+      return false;
+    }
+  }
+
+  // Eye separation and vertical orientation relative to mouth.
+  const eyeDx = re[0] - le[0];
+  const eyeDy = re[1] - le[1];
+  const eyeDist = Math.hypot(eyeDx, eyeDy);
+  if (eyeDist < w * 0.14 || eyeDist > w * 0.92) return false;
+  // Reject upside-down / severely inverted eye ordering unless clearly slight head tilt.
+  const rollDeg = Math.abs((Math.atan2(eyeDy, eyeDx) * 180) / Math.PI);
+  if (rollDeg > 55) return false;
+
+  const eyeMidY = (le[1] + re[1]) / 2;
+  const mouthMidY = (lm[1] + rm[1]) / 2;
+  const eyeToMouth = mouthMidY - eyeMidY;
+  if (eyeToMouth < h * 0.14 || eyeToMouth > h * 0.78) return false;
+
+  // Nose must sit roughly between eye line and mouth line (long animal snouts often violate proportions).
+  const noseRelY = (nose[1] - eyeMidY) / Math.max(1e-6, eyeToMouth);
+  if (noseRelY < 0.12 || noseRelY > 0.92) return false;
+
+  const mouthWidth = Math.hypot(rm[0] - lm[0], rm[1] - lm[1]);
+  if (mouthWidth < w * 0.1 || mouthWidth > w * 0.95) return false;
+
+  return true;
+}
+
+export interface SelfieSearchMatch {
+  photo_path: string;
+  similarity: number;
+  person_name?: string;
+  cluster_id?: string;
+  source: 'face' | 'centroid';
+}
+
+function dotCosine(a: number[], b: number[]): number {
+  const n = Math.min(a.length, b.length);
+  if (n === 0) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < n; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom === 0 ? 0 : Math.max(-1, Math.min(1, dot / denom));
+}
+
+/**
+ * Matches a selfie embedding against all stored faces in a run, falling back
+ * to cluster centroids if individual face embeddings are unavailable (e.g. cloud-restored runs).
+ */
+export function matchSelfieEmbedding(
+  queryEmb: number[],
+  result: EngineImportResult,
+  threshold = 0.45
+): { matches: SelfieSearchMatch[]; matchedClusters: Array<{ cluster_id: string; name: string; similarity: number }>; usedFallback: boolean } {
+  const photoToCluster = new Map<string, EnginePersonCluster>();
+  const faceToCluster = new Map<string, EnginePersonCluster>();
+  for (const c of result.clusters) {
+    for (const fid of c.face_ids) faceToCluster.set(fid, c);
+    for (const p of c.photo_paths ?? []) {
+      if (!photoToCluster.has(p)) photoToCluster.set(p, c);
+    }
+  }
+
+  const matchedClustersMap = new Map<string, { cluster_id: string; name: string; similarity: number }>();
+  for (const c of result.clusters) {
+    if (!c.centroid || c.centroid.length === 0) continue;
+    const sim = dotCosine(queryEmb, c.centroid);
+    if (sim >= threshold) {
+      matchedClustersMap.set(c.cluster_id, {
+        cluster_id: c.cluster_id,
+        name: c.name,
+        similarity: sim,
+      });
+    }
+  }
+
+  const allFaces = result.all_faces ?? [];
+  if (allFaces.length > 0) {
+    const bestByPhoto = new Map<string, SelfieSearchMatch>();
+    for (const f of allFaces) {
+      if (!f.embedding || f.embedding.length === 0) continue;
+      const sim = dotCosine(queryEmb, f.embedding);
+      if (sim < threshold) continue;
+      const cluster = faceToCluster.get(f.face_id) ?? photoToCluster.get(f.photo_path);
+      const prev = bestByPhoto.get(f.photo_path);
+      if (!prev || sim > prev.similarity) {
+        bestByPhoto.set(f.photo_path, {
+          photo_path: f.photo_path,
+          similarity: sim,
+          person_name: cluster?.name,
+          cluster_id: cluster?.cluster_id,
+          source: 'face',
+        });
+      }
+      if (cluster) {
+        const existingC = matchedClustersMap.get(cluster.cluster_id);
+        if (!existingC || sim > existingC.similarity) {
+          matchedClustersMap.set(cluster.cluster_id, {
+            cluster_id: cluster.cluster_id,
+            name: cluster.name,
+            similarity: sim,
+          });
+        }
+      }
+    }
+    return {
+      matches: Array.from(bestByPhoto.values()).sort((a, b) => b.similarity - a.similarity),
+      matchedClusters: Array.from(matchedClustersMap.values()).sort((a, b) => b.similarity - a.similarity),
+      usedFallback: false,
+    };
+  }
+
+  // Fallback for runs that only have cluster centroids (no per-face embeddings)
+  const fallbackByPhoto = new Map<string, SelfieSearchMatch>();
+  for (const c of result.clusters) {
+    const cm = matchedClustersMap.get(c.cluster_id);
+    if (!cm) continue;
+    const paths = c.photo_paths ?? [];
+    for (const p of paths) {
+      const prev = fallbackByPhoto.get(p);
+      if (!prev || cm.similarity > prev.similarity) {
+        fallbackByPhoto.set(p, {
+          photo_path: p,
+          similarity: cm.similarity,
+          person_name: c.name,
+          cluster_id: c.cluster_id,
+          source: 'centroid',
+        });
+      }
+    }
+  }
+  return {
+    matches: Array.from(fallbackByPhoto.values()).sort((a, b) => b.similarity - a.similarity),
+    matchedClusters: Array.from(matchedClustersMap.values()).sort((a, b) => b.similarity - a.similarity),
+    usedFallback: true,
+  };
+}
+

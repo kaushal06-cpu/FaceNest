@@ -311,24 +311,63 @@ export function clusterByAverageLink(
   }
 
   // Phase 2: exact average-link (UPGMA) agglomerative merging down to similarityThreshold.
-  while (true) {
-    let bestA = -1;
-    let bestB = -1;
-    let bestSim = similarityThreshold - 1e-12;
-    for (let i = 0; i < n; i++) {
-      if (!active[i]) continue;
+  // Cache each active row's best valid partner (j > i) to avoid full O(n^3) rescans on phones.
+  const rowBestIdx = new Int32Array(n).fill(-1);
+  const rowBestVal = new Float64Array(n).fill(-2);
+  const recomputeRowBest = (i: number) => {
+    let bIdx = -1;
+    let bVal = -2;
+    if (active[i]) {
+      const simRow = avgSim[i];
+      const forbRow = forbidden[i];
       for (let j = i + 1; j < n; j++) {
-        if (!active[j] || forbidden[i][j]) continue;
-        const s = avgSim[i][j];
-        if (s > bestSim) {
-          bestSim = s;
-          bestA = i;
-          bestB = j;
+        if (!active[j] || forbRow[j]) continue;
+        const s = simRow[j];
+        if (s > bVal) {
+          bVal = s;
+          bIdx = j;
         }
       }
     }
-    if (bestA < 0) break;
+    rowBestIdx[i] = bIdx;
+    rowBestVal[i] = bVal;
+  };
+  for (let i = 0; i < n; i++) recomputeRowBest(i);
+
+  const thresholdFloor = similarityThreshold - 1e-12;
+  while (true) {
+    let bestA = -1;
+    let bestB = -1;
+    let bestSim = thresholdFloor;
+    for (let i = 0; i < n; i++) {
+      if (!active[i]) continue;
+      if (rowBestVal[i] > bestSim) {
+        bestSim = rowBestVal[i];
+        bestA = i;
+        bestB = rowBestIdx[i];
+      }
+    }
+    if (bestA < 0 || bestB < 0) break;
     mergePair(bestA, bestB);
+    // Refresh cached best partners only for rows whose best partner changed or is affected by a/b.
+    rowBestIdx[bestB] = -1;
+    rowBestVal[bestB] = -2;
+    for (let i = 0; i < n; i++) {
+      if (!active[i]) continue;
+      if (i === bestA) {
+        recomputeRowBest(i);
+      } else if (i < bestA) {
+        const s = avgSim[i][bestA];
+        if (rowBestIdx[i] === bestA || rowBestIdx[i] === bestB || forbidden[i][bestA]) {
+          recomputeRowBest(i);
+        } else if (s > rowBestVal[i]) {
+          rowBestVal[i] = s;
+          rowBestIdx[i] = bestA;
+        }
+      } else if (rowBestIdx[i] === bestB) {
+        recomputeRowBest(i);
+      }
+    }
   }
 
   const buckets: EngineFaceObservation[][] = [];

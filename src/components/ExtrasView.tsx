@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
 import {
-  cosineSimilarity,
   faceConstraintKey,
   mergeEngineClusters,
   renameEngineCluster,
@@ -27,8 +26,11 @@ import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import { analyzeSingleImageInBrowser } from '../utils/browserFaceClient';
 import {
   getBrowserRun,
+  getDraftRecord,
   listBrowserRunSummaries,
+  saveDraftRecord,
   sha256Blob,
+  type ExtrasDraftRecord,
   type StoredBrowserRun,
   type StoredBrowserRunSummary,
 } from '../utils/facenestDb';
@@ -49,6 +51,7 @@ import {
   computeVideoTimelines,
   findBlurryPhotosInResult,
   hydrateClusterPhotoPaths,
+  matchSelfieEmbedding,
   type BrowserBestShot,
   type BrowserPersonTimeline,
   type BrowserTogetherAlbum,
@@ -81,8 +84,12 @@ export function ExtrasView({
   const [selfieThreshold, setSelfieThreshold] = useState(0.45);
   const [searchingSelfie, setSearchingSelfie] = useState(false);
   const [selfieMatches, setSelfieMatches] = useState<
-    Array<{ photo_path: string; similarity: number }>
+    Array<{ photo_path: string; similarity: number; person_name?: string; source?: 'face' | 'centroid' }>
   >([]);
+  const [selfieMatchedPeople, setSelfieMatchedPeople] = useState<
+    Array<{ cluster_id: string; name: string; similarity: number }>
+  >([]);
+  const draftLoadedRef = useRef(false);
 
   const [bestShots, setBestShots] = useState<BrowserBestShot[]>([]);
   const [browserDupGroups, setBrowserDupGroups] = useState<BrowserDuplicateGroup[]>([]);
@@ -118,11 +125,83 @@ export function ExtrasView({
 
   const backendOnline = Boolean(health?.ok);
   const clusters = activeResult?.clusters ?? [];
-  const hasActiveFaces = Boolean(activeResult && (activeResult.all_faces?.length ?? 0) > 0);
+  const indexedFaceCount = activeResult?.all_faces?.length ?? 0;
+  const hasActiveFaces = Boolean(activeResult && indexedFaceCount > 0);
+  const canSearchSelfie = Boolean(
+    activeResult && (indexedFaceCount > 0 || clusters.some((c) => (c.centroid?.length ?? 0) > 0))
+  );
   const isVideoRun = activeBrowserRun?.runType === 'video' || Boolean(
     activeResult?.all_faces?.some((f) => /frame_\d+/i.test(f.photo_path))
   );
   const savedRunItemCount = activeBrowserRun?.items.length ?? 0;
+
+  // Restore saved Extras draft on mount so thresholds, PDF title/selection, and selfie persist across refresh
+  useEffect(() => {
+    if (draftLoadedRef.current) return;
+    draftLoadedRef.current = true;
+    void getDraftRecord<ExtrasDraftRecord>('extras_draft')
+      .then((draft) => {
+        if (!draft) return;
+        if (Number.isFinite(draft.selfieThreshold)) setSelfieThreshold(draft.selfieThreshold);
+        if (Number.isFinite(draft.blurThreshold)) setBlurThreshold(draft.blurThreshold);
+        if (draft.pdfTitle) setPdfTitle(draft.pdfTitle);
+        if (Number.isFinite(draft.timelineFps) && draft.timelineFps > 0) setTimelineFps(draft.timelineFps);
+        if (draft.selectedPersonId) setSelectedPersonId(draft.selectedPersonId);
+        if (draft.mergeTarget) setMergeTarget(draft.mergeTarget);
+        if (draft.mergeSource) setMergeSource(draft.mergeSource);
+        if (draft.selfieBlob && draft.selfieName) {
+          setSelfieFile(
+            new File([draft.selfieBlob], draft.selfieName, {
+              type: draft.selfieMime || 'image/jpeg',
+            })
+          );
+        }
+        if (draft.pdfFiles && draft.pdfFiles.length > 0) {
+          setPdfFiles(
+            draft.pdfFiles.map((f) => new File([f.blob], f.name, { type: f.mime || 'image/jpeg' }))
+          );
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Persist Extras state smoothly whenever inputs change
+  useEffect(() => {
+    if (!draftLoadedRef.current) return;
+    const t = window.setTimeout(() => {
+      const totalPdfBytes = pdfFiles.reduce((acc, f) => acc + f.size, 0);
+      const keepPdf = totalPdfBytes <= 25 * 1024 * 1024;
+      const keepSelfie = Boolean(selfieFile && selfieFile.size <= 15 * 1024 * 1024);
+      void saveDraftRecord({
+        id: 'extras_draft',
+        updatedAt: Date.now(),
+        selfieThreshold,
+        blurThreshold,
+        pdfTitle,
+        timelineFps,
+        selectedPersonId,
+        mergeTarget,
+        mergeSource,
+        selfieName: keepSelfie ? selfieFile!.name : null,
+        selfieMime: keepSelfie ? selfieFile!.type : null,
+        selfieBlob: keepSelfie ? selfieFile : null,
+        pdfFiles: keepPdf
+          ? pdfFiles.map((f) => ({ name: f.name, mime: f.type || 'image/jpeg', blob: f }))
+          : [],
+      }).catch(() => {});
+    }, 450);
+    return () => window.clearTimeout(t);
+  }, [
+    selfieThreshold,
+    blurThreshold,
+    pdfTitle,
+    timelineFps,
+    selectedPersonId,
+    mergeTarget,
+    mergeSource,
+    selfieFile,
+    pdfFiles,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
@@ -141,16 +220,20 @@ export function ExtrasView({
   useEffect(() => {
     const currentId = activeBrowserRun?.id ?? activeRunId ?? null;
     if (lastRunIdRef.current !== currentId) {
+      const wasInitial = lastRunIdRef.current === null;
       lastRunIdRef.current = currentId;
       setSelfieMatches([]);
+      setSelfieMatchedPeople([]);
       setBestShots([]);
       setBlurry([]);
       setHiddenBlurrySnapshot(null);
       setTogetherAlbums([]);
       setTimelines([]);
-      setSelectedPersonId('');
-      setMergeTarget('');
-      setMergeSource('');
+      if (!wasInitial) {
+        setSelectedPersonId('');
+        setMergeTarget('');
+        setMergeSource('');
+      }
     }
     if (activeBrowserRun?.videoFps) setTimelineFps(activeBrowserRun.videoFps);
   }, [activeBrowserRun?.id, activeBrowserRun?.videoFps, activeRunId]);
@@ -230,9 +313,10 @@ export function ExtrasView({
     setError(null);
     setSelfieFile(f);
     setSelfieMatches([]);
+    setSelfieMatchedPeople([]);
     setNotice(
-      hasActiveFaces
-        ? `Selected selfie "${f.name}". Tap Search to find matching photos in the active run.`
+      canSearchSelfie
+        ? `Selected selfie "${f.name}". Tap Search to find matching people & photos (${clusters.length} people indexed).`
         : `Selected selfie "${f.name}". Sort photos first or reopen a run from History to search.`
     );
   };
@@ -243,28 +327,25 @@ export function ExtrasView({
     setNotice(null);
     setSearchingSelfie(true);
     try {
-      if (activeBrowserRun || (activeResult.all_faces?.length ?? 0) > 0) {
+      if (activeBrowserRun || canSearchSelfie) {
         const res = await analyzeSingleImageInBrowser(selfieFile, 640);
         if (res.faces.length === 0) {
           setError('No clear face was detected in that selfie. Try a brighter, front-facing photo.');
           return;
         }
         const queryEmb = res.faces[0].embedding;
-        const bestByPhoto = new Map<string, number>();
-        for (const f of activeResult.all_faces ?? []) {
-          const sim = cosineSimilarity(queryEmb, f.embedding);
-          const prev = bestByPhoto.get(f.photo_path) ?? -1;
-          if (sim > prev) bestByPhoto.set(f.photo_path, sim);
-        }
-        const matches = Array.from(bestByPhoto.entries())
-          .filter(([, sim]) => sim >= selfieThreshold)
-          .sort((a, b) => b[1] - a[1])
-          .map(([photo_path, similarity]) => ({ photo_path, similarity }));
-        setSelfieMatches(matches);
-        setNotice(`Found ${matches.length} matching photo(s) using ${res.provider} in your browser.`);
+        const matched = matchSelfieEmbedding(queryEmb, activeResult, selfieThreshold);
+        setSelfieMatches(matched.matches);
+        setSelfieMatchedPeople(matched.matchedClusters);
+        setNotice(
+          matched.usedFallback
+            ? `Searched ${clusters.length} person group(s) (summary match): found ${matched.matchedClusters.length} matching person(s) and ${matched.matches.length} photo(s).`
+            : `Searched ${clusters.length} people (${indexedFaceCount} indexed faces) with ${res.provider}: found ${matched.matches.length} matching photo(s).`
+        );
       } else if (backendOnline && activeRunId) {
         const res = await backendApi.selfieSearch(activeRunId, selfieFile, selfieThreshold);
         setSelfieMatches(res.matches);
+        setSelfieMatchedPeople([]);
         setNotice(res.message ?? `Found ${res.matches.length} matching photo(s).`);
       }
     } catch (err) {
@@ -666,21 +747,26 @@ export function ExtrasView({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Selfie Search */}
         <section className="fn-card p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <Search className="w-4 h-4 text-[var(--fn-accent)]" />
-            <h2 className="fn-serif text-2xl font-medium">Find person by selfie</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Search className="w-4 h-4 text-[var(--fn-accent)]" />
+              <h2 className="fn-serif text-2xl font-medium">Find person by selfie</h2>
+            </div>
+            <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+              {clusters.length} people · {indexedFaceCount} indexed faces
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
               onClick={() => selfieInputRef.current?.click()}
-              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-3.5 py-2 min-h-[42px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Images className="w-3.5 h-3.5" /> Choose selfie
             </button>
             {selfieFile && <span className="text-xs text-[var(--fn-muted)] truncate max-w-[200px]">{selfieFile.name}</span>}
           </div>
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-2 text-xs">
               <span className="text-[var(--fn-muted)]">Match</span>
               <input
@@ -696,26 +782,49 @@ export function ExtrasView({
             </div>
             <button
               type="button"
-              disabled={!selfieFile || !hasActiveFaces || searchingSelfie}
+              disabled={!selfieFile || !canSearchSelfie || searchingSelfie}
               onClick={handleSelfieSearch}
-              className="px-4 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              className="px-4 py-2 min-h-[42px] bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
             >
               {searchingSelfie ? 'Matching...' : 'Search'}
             </button>
           </div>
-          {(!selfieFile || !hasActiveFaces) && (
+          {(!selfieFile || !canSearchSelfie) && (
             <p className="text-[11px] text-[var(--fn-muted)]">
-              {!hasActiveFaces ? noRunReason : 'Choose a selfie image above to search.'}
+              {!canSearchSelfie ? noRunReason : 'Choose a selfie image above to search.'}
             </p>
+          )}
+          {selfieMatchedPeople.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1 text-xs">
+              {selfieMatchedPeople.map((p) => (
+                <span
+                  key={p.cluster_id}
+                  className="px-2 py-1 border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[11px] tabular-nums"
+                >
+                  {p.name} · {(p.similarity * 100).toFixed(0)}%
+                </span>
+              ))}
+            </div>
           )}
           {selfieMatches.length > 0 && (
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
-              {selfieMatches.slice(0, 12).map((m) => (
-                <div key={m.photo_path} className="border border-[var(--fn-border)] p-1">
-                  <img decoding="async" src={resolveThumbUrl(m.photo_path)} alt="" className="aspect-square object-cover w-full" />
-                  <p className="text-[10px] tabular-nums text-center mt-1">{(m.similarity * 100).toFixed(0)}%</p>
-                </div>
-              ))}
+              {selfieMatches.slice(0, 12).map((m) => {
+                const thumb = resolveThumbUrl(m.photo_path);
+                return (
+                  <div key={m.photo_path} className="border border-[var(--fn-border)] p-1 bg-[var(--fn-surface)]">
+                    {thumb ? (
+                      <img decoding="async" src={thumb} alt={m.person_name || m.photo_path} className="aspect-square object-cover w-full" />
+                    ) : (
+                      <div className="aspect-square flex items-center justify-center p-1 text-[10px] text-[var(--fn-muted)] text-center break-all">
+                        {m.person_name || m.photo_path}
+                      </div>
+                    )}
+                    <p className="text-[10px] tabular-nums text-center mt-1 truncate">
+                      {m.person_name ? `${m.person_name} · ` : ''}{(m.similarity * 100).toFixed(0)}%
+                    </p>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>

@@ -156,6 +156,13 @@ export function VideoExtractView({
   const [opfsCopyProgress, setOpfsCopyProgress] = useState<{ copied: number; total: number } | null>(null);
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [hasOpfsCopy, setHasOpfsCopy] = useState(false);
+  const [keepLocalCopy, setKeepLocalCopy] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('facenest_video_keep_copy') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const setPausedState = (next: boolean) => {
     pausedRef.current = next;
@@ -216,6 +223,9 @@ export function VideoExtractView({
           setMode(draft.mode);
           setBrowserFps(draft.fps);
           setMaxEdge(draft.maxEdge);
+          if (typeof draft.keepLocalCopy === 'boolean') {
+            setKeepLocalCopy(draft.keepLocalCopy);
+          }
           setVideoMetaLabel(`${draft.videoName} (${formatBytes(draft.videoSizeBytes)})`);
           setBrowserMeta({
             width: draft.width,
@@ -601,8 +611,11 @@ export function VideoExtractView({
     lastTs: number
   ) => {
     try {
-      // Prefer OPFS copy so reloads/History resume even huge 10-90 min videos without "could not read".
-      const storeBlob = !opfsFileKeyRef.current && file.size <= MAX_DRAFT_SOURCE_BLOB_BYTES ? file : null;
+      // Only store a private copy of the source video when the user opted in.
+      const storeBlob =
+        keepLocalCopy && !opfsFileKeyRef.current && file.size <= MAX_DRAFT_SOURCE_BLOB_BYTES
+          ? file
+          : null;
       const draft: VideoDraftRecord = {
         id: 'video_draft',
         updatedAt: Date.now(),
@@ -622,6 +635,7 @@ export function VideoExtractView({
         frameMetas: metasRef.current,
         sourceBlob: storeBlob,
         opfsFileKey: opfsFileKeyRef.current,
+        keepLocalCopy,
       };
       await saveDraftRecord(draft);
       setSavedDraft(draft);
@@ -706,8 +720,8 @@ export function VideoExtractView({
       }
     }
 
-    // Copy source video into OPFS in 4 MB chunks if supported and enough space exists
-    if (!opfsFileKeyRef.current && isOpfsSupported()) {
+    // Copy source video into OPFS in 4 MB chunks ONLY when user opted in to keeping a private copy
+    if (keepLocalCopy && !opfsFileKeyRef.current && isOpfsSupported()) {
       const hasRoomForVideo = !estInfo || estInfo.freeBytes === 0 || videoFile.size < estInfo.freeBytes * 0.85;
       if (hasRoomForVideo) {
         try {
@@ -804,8 +818,8 @@ export function VideoExtractView({
         });
       }
 
-      // Checkpoint draft every 8 frames so reload preserves progress
-      if (metasRef.current.length % 8 === 0) {
+      // Checkpoint draft immediately on the first frame, then every 8 frames so reload never loses progress
+      if (metasRef.current.length === 1 || metasRef.current.length % 8 === 0) {
         await persistVideoDraft(nextRunId, videoFile, browserMeta, effTotal, lastTs);
       }
     };
@@ -1085,7 +1099,7 @@ export function VideoExtractView({
             </p>
             {!videoFile && (
               <p className="text-[var(--fn-muted)]">
-                This file exceeds {Math.round(MAX_DRAFT_SOURCE_BLOB_BYTES / (1024 * 1024))} MB, so re-pick &ldquo;{savedDraft.videoName}&rdquo; to continue from {savedDraft.lastTimestampSeconds.toFixed(1)}s.
+                No private copy was saved on this device. Reselect &ldquo;{savedDraft.videoName}&rdquo; to continue from {savedDraft.lastTimestampSeconds.toFixed(1)}s.
               </p>
             )}
           </div>
@@ -1304,6 +1318,31 @@ export function VideoExtractView({
                     <option value={960}>960 px (high detail)</option>
                     <option value={0}>Original resolution</option>
                   </select>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs border border-[var(--fn-border)] bg-[var(--fn-surface)] px-3 py-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={keepLocalCopy}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setKeepLocalCopy(next);
+                      try {
+                        localStorage.setItem('facenest_video_keep_copy', next ? '1' : '0');
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className="mt-0.5 accent-[var(--fn-accent)]"
+                  />
+                  <span className="leading-relaxed">
+                    <span className="font-medium text-[var(--fn-ink)] block">
+                      Keep a private local copy (optional)
+                    </span>
+                    <span className="text-[11px] text-[var(--fn-muted)]">
+                      Saves extra browser storage for instant resume after refresh. Leave off to save space — you can simply reselect the file to continue.
+                    </span>
+                  </span>
                 </label>
 
                 <div className="flex flex-wrap gap-2 pt-1">

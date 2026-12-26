@@ -30,10 +30,13 @@ import {
 import { publicAssetUrl } from '../utils/assetUrl';
 import type { BackendHealth } from '../types/facenest';
 import {
+  getDraftRecord,
   makeThumbnailDataUrl,
+  saveDraftRecord,
   saveMediaHistoryEntry,
   type MediaHistoryRecord,
   type StoredBrowserRun,
+  type StudioDraftRecord,
 } from '../utils/facenestDb';
 import { ProgressPanel } from './ProgressPanel';
 import {
@@ -46,6 +49,7 @@ import {
   triggerBlobDownload,
   triggerUrlDownload,
 } from '../utils/browserMedia';
+import { renderBrowserSlideshowMp4Ffmpeg } from '../utils/ffmpegWasmExtractor';
 import { extractAudioFromVideoFile } from '../utils/webCodecsExtractor';
 
 interface StudioPhoto {
@@ -109,14 +113,16 @@ export function StudioView({
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [exportLabel, setExportLabel] = useState('Exporting seekable MP4');
   const [result, setResult] = useState<{
-    kind: 'browser-webm' | 'backend-mp4';
+    kind: 'browser-mp4' | 'browser-webm' | 'backend-mp4';
     filename: string;
     durationSeconds: number;
     resolution: string;
     sizeBytes: number;
     downloadUrl: string;
   } | null>(null);
+  const draftLoadedRef = useRef(false);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const photosInputRef = useRef<HTMLInputElement | null>(null);
@@ -182,6 +188,113 @@ export function StudioView({
       if (resultBlobUrlRef.current) URL.revokeObjectURL(resultBlobUrlRef.current);
     };
   }, []);
+
+  // Restore saved Studio draft after page refresh (no data loss)
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const draft = await getDraftRecord<StudioDraftRecord>('studio_draft');
+        if (!active || !draft) return;
+        setTitle(draft.title || 'FaceNest Reel');
+        setSecondsPerImage(Math.max(0.5, draft.secondsPerImage || 2));
+        setFadeSeconds(Math.max(0, draft.fadeSeconds ?? 0.4));
+        setResolution(draft.resolution || '720p');
+        setMusicVolume(Math.max(0, Math.min(1, draft.musicVolume ?? 0.8)));
+        setMusicStartSec(Math.max(0, draft.musicStartSec ?? 0));
+        setMusicEndSec(Math.max(0, draft.musicEndSec ?? 20));
+        setAudioDuration(Math.max(0, draft.audioDuration ?? 0));
+        setSelectedTrackId(draft.selectedTrackId ?? null);
+        setAudioSourceLabel(draft.audioSourceLabel ?? null);
+
+        if (draft.musicBlob) {
+          const restoredAudio = new File(
+            [draft.musicBlob],
+            draft.musicName || 'saved_audio.mp3',
+            { type: draft.musicMime || draft.musicBlob.type || 'audio/mpeg' }
+          );
+          setMusicFile(restoredAudio);
+          if (musicUrlRef.current) URL.revokeObjectURL(musicUrlRef.current);
+          musicUrlRef.current = URL.createObjectURL(restoredAudio);
+        }
+
+        if (draft.photos && draft.photos.length > 0) {
+          for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
+          const restoredPhotos: StudioPhoto[] = draft.photos.map((p) => ({
+            id: p.id,
+            name: p.name,
+            blob: p.blob,
+            previewUrl: URL.createObjectURL(p.blob),
+          }));
+          previewUrlsRef.current = restoredPhotos.map((p) => p.previewUrl);
+          setAvailable(restoredPhotos);
+          const validIds = new Set(restoredPhotos.map((p) => p.id));
+          const orderedIds = (draft.selectedIds || []).filter((id) => validIds.has(id));
+          setSelectedIds(orderedIds.length > 0 ? orderedIds : restoredPhotos.map((p) => p.id));
+          setNotice(`Restored Studio draft (${restoredPhotos.length} photo${restoredPhotos.length === 1 ? '' : 's'}).`);
+        }
+      } catch {
+        // ignore IndexedDB restore error
+      } finally {
+        if (active) draftLoadedRef.current = true;
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist Studio draft (debounced) so refreshing keeps photos, audio, order, and settings
+  useEffect(() => {
+    if (!draftLoadedRef.current) return;
+    const t = window.setTimeout(() => {
+      const totalPhotoBytes = available.reduce((acc, p) => acc + (p.blob?.size ?? 0), 0);
+      const savePhotos = totalPhotoBytes <= 40 * 1024 * 1024;
+      const saveMusic = Boolean(musicFile && musicFile.size <= 20 * 1024 * 1024);
+      const payload: StudioDraftRecord = {
+        id: 'studio_draft',
+        updatedAt: Date.now(),
+        title,
+        secondsPerImage,
+        fadeSeconds,
+        resolution,
+        selectedTrackId,
+        audioSourceLabel,
+        audioDuration,
+        musicStartSec,
+        musicEndSec,
+        musicVolume,
+        musicName: saveMusic && musicFile ? musicFile.name : null,
+        musicMime: saveMusic && musicFile ? musicFile.type : null,
+        musicBlob: saveMusic && musicFile ? musicFile : null,
+        selectedIds: savePhotos ? selectedIds : [],
+        photos: savePhotos
+          ? available.map((p) => ({
+              id: p.id,
+              name: p.name,
+              mime: p.blob.type || 'image/jpeg',
+              blob: p.blob,
+            }))
+          : [],
+      };
+      void saveDraftRecord(payload).catch(() => {});
+    }, 350);
+    return () => window.clearTimeout(t);
+  }, [
+    available,
+    selectedIds,
+    title,
+    secondsPerImage,
+    fadeSeconds,
+    resolution,
+    selectedTrackId,
+    audioSourceLabel,
+    audioDuration,
+    musicStartSec,
+    musicEndSec,
+    musicVolume,
+    musicFile,
+  ]);
 
   // Reopen a saved Studio export when tapped in History
   useEffect(() => {
@@ -520,7 +633,7 @@ export function StudioView({
     });
   };
 
-  const handleExportBrowserWebM = async () => {
+  const handleExportBrowserVideo = async () => {
     if (selectedPhotos.length === 0) {
       setError('Choose photos or a folder first.');
       return;
@@ -531,30 +644,66 @@ export function StudioView({
     setBusy(true);
     setPausedState(false);
     cancelExportRef.current = false;
+    setExportLabel('Exporting seekable MP4');
     setExportProgress({ pct: 0, done: 0, total: selectedPhotos.length, etaSec: null });
 
     try {
-      const out = await renderBrowserSlideshowWebM(
-        selectedPhotos.map((p) => p.blob),
-        {
-          secondsPerImage,
-          fadeSeconds,
-          resolution,
-          musicFile,
-          musicVolume,
-          musicStartSec,
-          musicEndSec: musicFile && musicEndSec > musicStartSec ? musicEndSec : null,
-          waitIfPaused,
-          shouldCancel: () => cancelExportRef.current,
-          onProgress: (pct, done, total, etaSeconds) =>
-            setExportProgress({
-              pct,
-              done: done ?? 0,
-              total: total ?? selectedPhotos.length,
-              etaSec: etaSeconds ?? null,
-            }),
+      let out: { blob: Blob; durationSeconds: number; mimeType: string; cancelled?: boolean };
+      let usedFallbackNotice: string | null = null;
+
+      try {
+        out = await renderBrowserSlideshowMp4Ffmpeg(
+          selectedPhotos.map((p) => p.blob),
+          {
+            secondsPerImage,
+            fadeSeconds,
+            resolution,
+            musicFile,
+            musicVolume,
+            musicStartSec,
+            musicEndSec: musicFile && musicEndSec > musicStartSec ? musicEndSec : null,
+            waitIfPaused,
+            shouldCancel: () => cancelExportRef.current,
+            onProgress: (pct, done, total, etaSeconds) =>
+              setExportProgress({
+                pct,
+                done: done ?? 0,
+                total: total ?? selectedPhotos.length,
+                etaSec: etaSeconds ?? null,
+              }),
+          }
+        );
+      } catch (mp4Err) {
+        if (cancelExportRef.current) {
+          setNotice('Export cancelled.');
+          return;
         }
-      );
+        const reason = mp4Err instanceof Error ? mp4Err.message : String(mp4Err);
+        usedFallbackNotice = `Fast MP4 encoder unavailable (${reason}). Switched to real-time browser recording.`;
+        setExportLabel('Exporting video (fallback)');
+        setExportProgress({ pct: 0, done: 0, total: selectedPhotos.length, etaSec: null });
+        out = await renderBrowserSlideshowWebM(
+          selectedPhotos.map((p) => p.blob),
+          {
+            secondsPerImage,
+            fadeSeconds,
+            resolution,
+            musicFile,
+            musicVolume,
+            musicStartSec,
+            musicEndSec: musicFile && musicEndSec > musicStartSec ? musicEndSec : null,
+            waitIfPaused,
+            shouldCancel: () => cancelExportRef.current,
+            onProgress: (pct, done, total, etaSeconds) =>
+              setExportProgress({
+                pct,
+                done: done ?? 0,
+                total: total ?? selectedPhotos.length,
+                etaSec: etaSeconds ?? null,
+              }),
+          }
+        );
+      }
 
       if (out.cancelled) {
         setNotice('Export cancelled.');
@@ -565,10 +714,11 @@ export function StudioView({
       const blobUrl = URL.createObjectURL(out.blob);
       resultBlobUrlRef.current = blobUrl;
       const safeBase = sanitizeFilename(title || 'facenest_slideshow', 'facenest_slideshow');
-      const ext = out.mimeType?.includes('mp4') ? 'mp4' : 'webm';
+      const isMp4 = out.mimeType?.includes('mp4');
+      const ext = isMp4 ? 'mp4' : 'webm';
       const filename = `${safeBase}.${ext}`;
       setResult({
-        kind: 'browser-webm',
+        kind: isMp4 ? 'browser-mp4' : 'browser-webm',
         filename,
         durationSeconds: out.durationSeconds,
         resolution,
@@ -591,14 +741,18 @@ export function StudioView({
         sizeBytes: out.blob.size,
         durationSeconds: out.durationSeconds,
         resolution,
-        mimeType: out.mimeType || 'video/webm',
+        mimeType: out.mimeType || (isMp4 ? 'video/mp4' : 'video/webm'),
         blob: out.blob,
         thumbnail: thumb,
       });
       onExportSavedToHistory?.();
 
       triggerBlobDownload(out.blob, filename);
-      setNotice(`Exported ${filename}, saved to History, and started download.`);
+      setNotice(
+        usedFallbackNotice
+          ? `${usedFallbackNotice} Exported ${filename} and saved to History.`
+          : `Exported seekable ${filename}${musicFile ? ' with sound' : ''}, saved to History, and started download.`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Browser video export failed.');
     } finally {
@@ -704,7 +858,7 @@ export function StudioView({
           Preview, reorder, add audio, then export.
         </h1>
         <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-          Pick or drag photos onto the studio, search 15 built-in CC0 soundtracks (or add your own audio / extract from a video), then export with sound for phones and PCs. Saved exports reopen right here.
+          Pick or drag photos onto the studio, search {ROYALTY_FREE_TRACKS.length} built-in CC0 soundtracks (or add your own audio / extract from a video), then export a seekable MP4 with sound for phones and PCs. Saved drafts and exports reopen right here.
         </p>
       </section>
 
@@ -1010,7 +1164,7 @@ export function StudioView({
             </select>
           </div>
 
-          {/* Audio section: 15 Royalty-free tracks with search, mood filter & preview */}
+          {/* Audio section: Royalty-free tracks with search, mood filter & preview */}
           <div className="space-y-3 pt-3 border-t border-[var(--fn-border)]">
             <div className="flex items-center justify-between gap-2">
               <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
@@ -1080,12 +1234,12 @@ export function StudioView({
                         type="button"
                         onClick={() => toggleCatalogPreview(track)}
                         aria-label={isPreviewing ? `Stop preview of ${track.title}` : `Preview ${track.title}`}
-                        className="w-7 h-7 border border-[var(--fn-border)] bg-[var(--fn-bg)] flex items-center justify-center shrink-0 cursor-pointer hover:border-[var(--fn-accent)]"
+                        className="w-9 h-9 border border-[var(--fn-border)] bg-[var(--fn-bg)] flex items-center justify-center shrink-0 cursor-pointer hover:border-[var(--fn-accent)]"
                       >
                         {isPreviewing ? (
-                          <Square className="w-3 h-3 text-[var(--fn-accent)]" />
+                          <Square className="w-3.5 h-3.5 text-[var(--fn-accent)]" />
                         ) : (
-                          <Play className="w-3 h-3" />
+                          <Play className="w-3.5 h-3.5" />
                         )}
                       </button>
                       <button
@@ -1239,13 +1393,13 @@ export function StudioView({
             <button
               type="button"
               disabled={busy || selectedPhotos.length === 0}
-              onClick={() => void handleExportBrowserWebM()}
-              className="w-full py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+              onClick={() => void handleExportBrowserVideo()}
+              className="w-full min-h-[44px] py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
             >
               <Video className="w-4 h-4" />
               {busy
                 ? `Exporting${exportProgress ? ` (${exportProgress.pct}%)` : '...'}`
-                : 'Export & download video'}
+                : 'Export seekable MP4'}
             </button>
             {selectedPhotos.length === 0 && (
               <p className="text-[11px] text-[var(--fn-muted)]">
@@ -1254,7 +1408,7 @@ export function StudioView({
             )}
             {busy && exportProgress && (
               <ProgressPanel
-                label="Exporting WebM"
+                label={exportLabel}
                 message={`Rendering slide ${exportProgress.done} / ${exportProgress.total}`}
                 done={exportProgress.done}
                 total={exportProgress.total}

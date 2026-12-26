@@ -70,7 +70,7 @@ export default function App() {
     const saved = localStorage.getItem('facenest_run');
     const latest = saved
       ? Promise.resolve(saved)
-      : listBrowserRunSummaries().then((all) => [...all].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0]?.id);
+      : listBrowserRunSummaries().then((all) => [...all].sort((a, b) => b.createdAt - a.createdAt)[0]?.id);
     void latest.then((id) => (id ? getBrowserRun(id) : null)).then((run) => {
       if (!run) return;
       setActiveBrowserRun(run);

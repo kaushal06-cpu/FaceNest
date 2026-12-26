@@ -212,20 +212,55 @@ export interface BrowserExtractedFrame extends BrowserExtractedFrameMeta {
   blob: Blob;
 }
 
+function normalizeVideoBlobForPlayback(file: File): Blob {
+  if (file.type && file.type.startsWith('video/') && file.type !== 'application/octet-stream') {
+    return file;
+  }
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) return file.slice(0, file.size, 'video/mp4');
+  if (lower.endsWith('.mov')) return file.slice(0, file.size, 'video/quicktime');
+  if (lower.endsWith('.webm')) return file.slice(0, file.size, 'video/webm');
+  if (lower.endsWith('.3gp')) return file.slice(0, file.size, 'video/3gpp');
+  return file;
+}
+
 export async function probeBrowserVideo(file: File): Promise<{
   width: number;
   height: number;
   durationSeconds: number;
   estimatedSourceFps: number;
 }> {
-  const url = URL.createObjectURL(file);
+  const playable = normalizeVideoBlobForPlayback(file);
+  const url = URL.createObjectURL(playable);
   const video = document.createElement('video');
   video.preload = 'metadata';
   video.muted = true;
   video.playsInline = true;
+  video.setAttribute('playsinline', '');
+  video.setAttribute('webkit-playsinline', '');
   try {
     await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        video.onloadedmetadata = null;
+        video.onloadeddata = null;
+        video.onerror = null;
+        fn();
+      };
+      const timeoutId = window.setTimeout(() => {
+        done(() =>
+          reject(
+            new Error(
+              'Timed out waiting for video metadata on this device. Switching to direct/backup decoder.'
+            )
+          )
+        );
+      }, 12_000);
+      video.onloadedmetadata = () => done(resolve);
+      video.onloadeddata = () => done(resolve);
       video.onerror = () => {
         const code = video.error?.code;
         const msg = video.error?.message;
@@ -240,15 +275,18 @@ export async function probeBrowserVideo(file: File): Promise<{
                   ? 'MEDIA_ERR_SRC_NOT_SUPPORTED'
                   : '';
         const detail = [codeLabel, msg].filter(Boolean).join(': ');
-        reject(
-          new Error(
-            detail
-              ? `Browser could not decode this video format (${detail}).`
-              : 'Browser could not decode this video format.'
+        done(() =>
+          reject(
+            new Error(
+              detail
+                ? `Browser could not decode this video format (${detail}).`
+                : 'Browser could not decode this video format.'
+            )
           )
         );
       };
       video.src = url;
+      video.load();
     });
     const durationSeconds = Number.isFinite(video.duration) ? video.duration : 0;
     return {
@@ -258,7 +296,8 @@ export async function probeBrowserVideo(file: File): Promise<{
       estimatedSourceFps: 30,
     };
   } finally {
-    video.src = '';
+    video.removeAttribute('src');
+    video.load();
     URL.revokeObjectURL(url);
   }
 }
@@ -286,17 +325,35 @@ export async function streamBrowserVideoFrames(
 ): Promise<{ extractedCount: number; durationSeconds: number; cancelled: boolean }> {
   const maxEdge = options.maxEdge ?? 800;
   const jpegQuality = Math.max(0.45, Math.min(0.95, options.jpegQuality ?? 0.82));
-  const url = URL.createObjectURL(file);
+  const playable = normalizeVideoBlobForPlayback(file);
+  const url = URL.createObjectURL(playable);
   const video = document.createElement('video');
   video.muted = true;
   video.playsInline = true;
+  video.setAttribute('playsinline', '');
+  video.setAttribute('webkit-playsinline', '');
   video.preload = 'auto';
 
   try {
     await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error('Browser could not read this video file.'));
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        video.onloadedmetadata = null;
+        video.onloadeddata = null;
+        video.onerror = null;
+        fn();
+      };
+      const timeoutId = window.setTimeout(() => {
+        done(() => reject(new Error('Timed out loading video for frame extraction.')));
+      }, 15_000);
+      video.onloadedmetadata = () => done(resolve);
+      video.onloadeddata = () => done(resolve);
+      video.onerror = () => done(() => reject(new Error('Browser could not read this video file.')));
       video.src = url;
+      video.load();
     });
 
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
@@ -422,16 +479,20 @@ export async function streamBrowserVideoFrames(
       }
       const t = timestamps[i];
       await new Promise<void>((resolve, reject) => {
-        const onSeeked = () => {
+        let settled = false;
+        const finishSeek = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(seekTimer);
           video.removeEventListener('seeked', onSeeked);
           video.removeEventListener('error', onError);
-          resolve();
+          fn();
         };
-        const onError = () => {
-          video.removeEventListener('seeked', onSeeked);
-          video.removeEventListener('error', onError);
-          reject(new Error(`Failed to read frame at ${t.toFixed(2)}s.`));
-        };
+        const seekTimer = window.setTimeout(() => {
+          finishSeek(() => reject(new Error(`Timed out seeking to ${t.toFixed(2)}s on this device.`)));
+        }, 8_000);
+        const onSeeked = () => finishSeek(resolve);
+        const onError = () => finishSeek(() => reject(new Error(`Failed to read frame at ${t.toFixed(2)}s.`)));
         video.addEventListener('seeked', onSeeked);
         video.addEventListener('error', onError);
         video.currentTime = Math.min(t, Math.max(0, duration - 0.001));

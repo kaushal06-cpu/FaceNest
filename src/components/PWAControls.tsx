@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
 import { Check, Download, Smartphone, WifiOff, X } from 'lucide-react';
 import { publicAssetUrl } from '../utils/assetUrl';
+import { ROYALTY_FREE_TRACKS } from '../data/royaltyFreeTracks';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const OFFLINE_CACHE_NAME = 'facenest-offline-assets-v2';
+const OFFLINE_CACHE_NAME = 'facenest-offline-assets-v3';
 
 export const OFFLINE_ASSET_PATHS = [
   'models/det_500m.onnx',
@@ -17,9 +18,7 @@ export const OFFLINE_ASSET_PATHS = [
   'ort/ort-wasm-simd-threaded.jsep.mjs',
   'ort/ort-wasm-simd-threaded.jsep.wasm',
   'pdfjs/pdf.worker.min.mjs',
-  'audio/warm_paper_morning.mp3',
-  'audio/quiet_courtyard.mp3',
-  'audio/sunlit_reel.mp3',
+  ...ROYALTY_FREE_TRACKS.map((t) => t.assetPath),
 ];
 
 export function usePWAInstall() {

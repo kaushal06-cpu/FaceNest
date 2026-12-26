@@ -29,6 +29,7 @@ import {
 import {
   clearClusteringConstraints,
   countClusteringConstraints,
+  loadClusteringConstraints,
   recordMergeConstraint,
   recordSplitConstraint,
 } from '../utils/clusteringConstraints';
@@ -181,7 +182,8 @@ export function SortView({
   const [showKnownPeople, setShowKnownPeople] = useState(false);
   const [showSuggestedMerges, setShowSuggestedMerges] = useState(false);
   const [showReviewScreen, setShowReviewScreen] = useState(false);
-  const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(false);
+  const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(true);
+  const [brokenPreviewUrls, setBrokenPreviewUrls] = useState<Set<string>>(() => new Set());
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -276,7 +278,9 @@ export function SortView({
         setFastMode(draft.fastMode);
         setCrowdMode(Boolean(draft.crowdMode));
         setRetryCloseup(draft.retryCloseup);
-        setIncludeGroupInPersonZip(draft.includeGroupInPersonZip);
+        setIncludeGroupInPersonZip(
+          typeof draft.includeGroupInPersonZip === 'boolean' ? draft.includeGroupInPersonZip : true
+        );
       }
     }).catch(() => {});
 
@@ -348,7 +352,7 @@ export function SortView({
   const [runItemUrlMap, setRunItemUrlMap] = useState<Map<string, string>>(() => new Map());
   const runItemsRef = useRef<StoredBrowserRun['items']>([]);
   const runItemsSignature = activeBrowserRun
-    ? `${activeBrowserRun.id}:${activeBrowserRun.items.length}:${activeBrowserRun.items[0]?.id ?? ''}`
+    ? `${activeBrowserRun.id}:${activeBrowserRun.items.length}:${activeBrowserRun.items[0]?.id ?? ''}:${activeBrowserRun.items[activeBrowserRun.items.length - 1]?.id ?? ''}`
     : '';
   runItemsRef.current = activeBrowserRun?.items ?? [];
 
@@ -362,6 +366,7 @@ export function SortView({
       map.set(item.id, URL.createObjectURL(item.blob));
     }
     setRunItemUrlMap(map);
+    setBrokenPreviewUrls(new Set());
     return () => {
       for (const u of map.values()) URL.revokeObjectURL(u);
     };
@@ -789,6 +794,49 @@ export function SortView({
     const next = mergeEngineClusters(activeBrowserRun.result, targetId, sourceId);
     applyBrowserMutation(label, next);
     setNotice(`Merged "${sourceCluster.name}" into "${targetCluster.name}" and remembered this correction.`);
+  };
+
+  const handleMergeAllSuggested = () => {
+    if (!activeBrowserRun || suggestedMerges.length === 0) return;
+    let current = activeBrowserRun.result;
+    let mergedCount = 0;
+    const allFaces = activeBrowserRun.result.all_faces ?? [];
+    const redirected = new Map<string, string>();
+    const resolveId = (id: string) => {
+      let cur = id;
+      const seen = new Set<string>();
+      while (redirected.has(cur) && !seen.has(cur)) {
+        seen.add(cur);
+        cur = redirected.get(cur)!;
+      }
+      return cur;
+    };
+    let latestConstraints = loadClusteringConstraints();
+    for (const pair of suggestedMerges) {
+      const targetId = resolveId(pair.targetClusterId);
+      const sourceId = resolveId(pair.sourceClusterId);
+      if (targetId === sourceId) continue;
+      const targetCluster = current.clusters.find((c) => c.cluster_id === targetId);
+      const sourceCluster = current.clusters.find((c) => c.cluster_id === sourceId);
+      if (!targetCluster || !sourceCluster) continue;
+      const targetKeys = targetCluster.face_ids
+        .map((fid) => allFaces.find((f) => f.face_id === fid))
+        .filter((f): f is NonNullable<typeof f> => Boolean(f))
+        .map(faceConstraintKey);
+      const sourceKeys = sourceCluster.face_ids
+        .map((fid) => allFaces.find((f) => f.face_id === fid))
+        .filter((f): f is NonNullable<typeof f> => Boolean(f))
+        .map(faceConstraintKey);
+      latestConstraints = recordMergeConstraint(targetKeys, sourceKeys);
+      current = mergeEngineClusters(current, targetId, sourceId);
+      redirected.set(sourceId, targetId);
+      mergedCount += 1;
+    }
+    if (mergedCount === 0) return;
+    setSavedCorrectionsCount(countClusteringConstraints(latestConstraints));
+    applyBrowserMutation(`Merge ${mergedCount} split group(s)`, current);
+    setShowSuggestedMerges(false);
+    setNotice(`Merged ${mergedCount} split group(s) and remembered these corrections.`);
   };
 
   const handleAssignUnclearFace = (faceId: string, targetClusterId: string | '__new__') => {
@@ -1748,13 +1796,22 @@ export function SortView({
                 <p className="text-xs font-medium">
                   Possible split groups for the same person — tap Merge to keep each person in one folder.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setShowSuggestedMerges(false)}
-                  className="text-xs text-[var(--fn-muted)] cursor-pointer"
-                >
-                  Close
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleMergeAllSuggested}
+                    className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium cursor-pointer"
+                  >
+                    Merge all ({suggestedMerges.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSuggestedMerges(false)}
+                    className="text-xs text-[var(--fn-muted)] cursor-pointer px-1"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                 {suggestedMerges.map((pair) => (
@@ -2022,12 +2079,13 @@ export function SortView({
           )}
 
           {/* People Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3 sm:gap-4">
             {activeResult.clusters.map((cluster) => {
               const firstPath = cluster.photo_paths?.[0];
               const thumbSrc = firstPath
                 ? itemById.get(firstPath)?.previewUrl || (health?.ok ? mediaUrl(firstPath) : '')
                 : '';
+              const canShowImg = Boolean(thumbSrc && !brokenPreviewUrls.has(thumbSrc));
               const isSelected = activeCluster?.cluster_id === cluster.cluster_id;
               return (
                 <button
@@ -2037,17 +2095,31 @@ export function SortView({
                     setSelectedClusterId(cluster.cluster_id);
                     setShowMergePicker(false);
                   }}
-                  className={`text-left border p-2 fn-transition cursor-pointer ${
+                  className={`text-left border p-2 fn-transition cursor-pointer min-w-0 ${
                     isSelected
                       ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
                       : 'border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-ink)]'
                   }`}
                 >
                   <div className="aspect-[4/5] bg-[var(--fn-surface)] overflow-hidden mb-2 flex items-center justify-center">
-                    {thumbSrc ? (
-                      <img src={thumbSrc} alt={cluster.name} decoding="async" className="w-full h-full object-cover" />
+                    {canShowImg ? (
+                      <img
+                        src={thumbSrc}
+                        alt={cluster.name}
+                        decoding="async"
+                        className="w-full h-full object-cover"
+                        onError={() =>
+                          setBrokenPreviewUrls((prev) => {
+                            const next = new Set(prev);
+                            next.add(thumbSrc);
+                            return next;
+                          })
+                        }
+                      />
                     ) : (
-                      <span className="fn-serif text-xl text-[var(--fn-muted)]">{cluster.name.slice(0, 2)}</span>
+                      <span className="fn-serif text-xl text-[var(--fn-muted)]">
+                        {cluster.name.slice(0, 2).toUpperCase()}
+                      </span>
                     )}
                   </div>
                   <p className="text-xs font-medium truncate">{cluster.name}</p>
@@ -2059,113 +2131,198 @@ export function SortView({
             })}
           </div>
 
-          {/* Selected Person Detail */}
+          {/* Selected Person Detail — Always-visible list of ALL people beside Rename & Merge */}
           {activeCluster && (
-            <div className="fn-card p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[var(--fn-border)]">
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={renameDraft}
-                    onChange={(e) => setRenameDraft(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && handleRenameSelected()}
-                    aria-label="Person name"
-                    className="bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-1.5 text-sm font-medium min-w-[160px]"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleRenameSelected}
-                    className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Pencil className="w-3 h-3" /> Rename
-                  </button>
-                  {activeResult.clusters.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowMergePicker((s) => !s)}
-                      className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <GitMerge className="w-3.5 h-3.5" /> Merge with...
-                    </button>
-                  )}
-                </div>
-
-                {activeBrowserRun && (
-                  <button
-                    type="button"
-                    onClick={() => handleDownloadPersonZip(activeCluster.cluster_id)}
-                    className="px-3.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
-                  >
-                    <Download className="w-3.5 h-3.5" /> ZIP for {activeCluster.name}
-                  </button>
-                )}
-              </div>
-
-              {showMergePicker && (
-                <div className="bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium">Tap a person to merge into {activeCluster.name}:</span>
-                    <button
-                      type="button"
-                      onClick={() => setShowMergePicker(false)}
-                      className="text-[var(--fn-muted)] cursor-pointer"
-                      aria-label="Close merge picker"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+            <div className="fn-card p-4 sm:p-5">
+              <div className="flex flex-col lg:flex-row gap-5">
+                {/* All People Sidebar (always visible beside Rename and Merge) */}
+                <div className="lg:w-64 xl:w-72 shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--fn-border)] pb-4 lg:pb-0 lg:pr-4 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
+                    <span>All people ({activeResult.clusters.length})</span>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {activeResult.clusters
-                      .filter((c) => c.cluster_id !== activeCluster.cluster_id)
-                      .map((c) => (
+                  <div className="max-h-56 lg:max-h-[420px] overflow-y-auto space-y-1 pr-1">
+                    {activeResult.clusters.map((c) => {
+                      const cFirst = c.photo_paths?.[0];
+                      const cThumb = cFirst
+                        ? itemById.get(cFirst)?.previewUrl || (health?.ok ? mediaUrl(cFirst) : '')
+                        : '';
+                      const cOk = Boolean(cThumb && !brokenPreviewUrls.has(cThumb));
+                      const selected = c.cluster_id === activeCluster.cluster_id;
+                      const count = c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length;
+                      return (
                         <button
                           key={c.cluster_id}
                           type="button"
-                          onClick={() => handleMergeIntoSelected(c.cluster_id)}
-                          className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-xs font-medium cursor-pointer"
+                          onClick={() => {
+                            setSelectedClusterId(c.cluster_id);
+                            setShowMergePicker(false);
+                          }}
+                          className={`w-full min-h-[44px] flex items-center gap-2.5 p-2 text-left border fn-transition cursor-pointer ${
+                            selected
+                              ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
+                              : 'border-transparent hover:border-[var(--fn-border)] bg-transparent'
+                          }`}
                         >
-                          {c.name} ({c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length})
+                          <div className="w-9 h-9 shrink-0 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden flex items-center justify-center">
+                            {cOk ? (
+                              <img
+                                src={cThumb}
+                                alt=""
+                                decoding="async"
+                                className="w-full h-full object-cover"
+                                onError={() =>
+                                  setBrokenPreviewUrls((prev) => {
+                                    const next = new Set(prev);
+                                    next.add(cThumb);
+                                    return next;
+                                  })
+                                }
+                              />
+                            ) : (
+                              <span className="text-[10px] font-medium text-[var(--fn-muted)]">
+                                {c.name.slice(0, 2).toUpperCase()}
+                              </span>
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium truncate">{c.name}</p>
+                            <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                              {count} item(s)
+                            </p>
+                          </div>
                         </button>
-                      ))}
+                      );
+                    })}
                   </div>
                 </div>
-              )}
 
-              {(activeCluster.photo_paths?.length ?? 0) > 0 && (
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
-                  {(activeCluster.photo_paths ?? []).slice(0, 48).map((pid) => {
-                    const src = itemById.get(pid)?.previewUrl || (health?.ok ? mediaUrl(pid) : '');
-                    const label = itemById.get(pid)?.name || pid;
-                    const isGroup = groupPhotoIds.has(pid);
-                    return (
-                      <div key={pid} className="group relative border border-[var(--fn-border)] bg-[var(--fn-surface)]">
-                        <div className="aspect-square overflow-hidden relative">
-                          {src ? (
-                            <img src={src} alt={label} decoding="async" className="w-full h-full object-cover" />
-                          ) : (
-                            <span className="text-[10px] p-2 block truncate text-[var(--fn-muted)]">{label}</span>
-                          )}
-                          {isGroup && (
-                            <span className="absolute bottom-1 left-1 bg-[var(--fn-ink)]/85 text-[var(--fn-bg)] text-[9px] px-1 uppercase tracking-wider">
-                              Group
-                            </span>
-                          )}
-                        </div>
-                        {activeBrowserRun && (activeCluster.photo_paths?.length ?? 0) > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => handleSplitPhoto(activeCluster.cluster_id, pid)}
-                            title="Split this photo into a new person"
-                            className="w-full py-1 text-[10px] border-t border-[var(--fn-border)] bg-[var(--fn-card)] hover:text-[var(--fn-accent)] inline-flex items-center justify-center gap-1 cursor-pointer"
-                          >
-                            <Scissors className="w-2.5 h-2.5" /> Split
-                          </button>
-                        )}
+                {/* Right Pane: Rename, Merge (with visible inline list), ZIP, and Photos */}
+                <div className="flex-1 min-w-0 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[var(--fn-border)]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={renameDraft}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onKeyDown={(e) => e.key === 'Enter' && handleRenameSelected()}
+                        aria-label="Person name"
+                        className="bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-2 text-sm font-medium min-w-[160px] flex-1 sm:flex-none min-h-[42px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleRenameSelected}
+                        className="px-3.5 py-2 min-h-[42px] bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" /> Rename
+                      </button>
+                      {activeResult.clusters.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowMergePicker((s) => !s)}
+                          className={`px-3.5 py-2 min-h-[42px] border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                            showMergePicker
+                              ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)]'
+                              : 'border-[var(--fn-border)] hover:border-[var(--fn-ink)]'
+                          }`}
+                        >
+                          <GitMerge className="w-3.5 h-3.5" /> Merge
+                        </button>
+                      )}
+                    </div>
+
+                    {activeBrowserRun && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadPersonZip(activeCluster.cluster_id)}
+                        className="px-3.5 py-2 min-h-[42px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
+                      >
+                        <Download className="w-3.5 h-3.5" /> ZIP for {activeCluster.name}
+                      </button>
+                    )}
+                  </div>
+
+                  {showMergePicker && activeResult.clusters.length > 1 && (
+                    <div className="bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium">Tap a person to merge into {activeCluster.name}:</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowMergePicker(false)}
+                          className="text-[var(--fn-muted)] cursor-pointer p-1"
+                          aria-label="Close merge picker"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
                       </div>
-                    );
-                  })}
+                      <div className="flex flex-wrap gap-2">
+                        {activeResult.clusters
+                          .filter((c) => c.cluster_id !== activeCluster.cluster_id)
+                          .map((c) => (
+                            <button
+                              key={c.cluster_id}
+                              type="button"
+                              onClick={() => handleMergeIntoSelected(c.cluster_id)}
+                              className="px-3 py-2 min-h-[38px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-xs font-medium cursor-pointer"
+                            >
+                              {c.name} ({c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length})
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {(activeCluster.photo_paths?.length ?? 0) > 0 && (
+                    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2.5">
+                      {(activeCluster.photo_paths ?? []).slice(0, 48).map((pid) => {
+                        const src = itemById.get(pid)?.previewUrl || (health?.ok ? mediaUrl(pid) : '');
+                        const ok = Boolean(src && !brokenPreviewUrls.has(src));
+                        const label = itemById.get(pid)?.name || pid;
+                        const isGroup = groupPhotoIds.has(pid);
+                        return (
+                          <div key={pid} className="group relative border border-[var(--fn-border)] bg-[var(--fn-surface)] min-w-0">
+                            <div className="aspect-square overflow-hidden relative flex items-center justify-center">
+                              {ok ? (
+                                <img
+                                  src={src}
+                                  alt={label}
+                                  decoding="async"
+                                  className="w-full h-full object-cover"
+                                  onError={() =>
+                                    setBrokenPreviewUrls((prev) => {
+                                      const next = new Set(prev);
+                                      next.add(src);
+                                      return next;
+                                    })
+                                  }
+                                />
+                              ) : (
+                                <span className="text-[10px] p-2 block text-center break-all text-[var(--fn-muted)]">
+                                  {label}
+                                </span>
+                              )}
+                              {isGroup && (
+                                <span className="absolute bottom-1 left-1 bg-[var(--fn-ink)]/85 text-[var(--fn-bg)] text-[9px] px-1 uppercase tracking-wider">
+                                  Group
+                                </span>
+                              )}
+                            </div>
+                            {activeBrowserRun && (activeCluster.photo_paths?.length ?? 0) > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleSplitPhoto(activeCluster.cluster_id, pid)}
+                                title="Split this photo into a new person"
+                                className="w-full py-1.5 min-h-[34px] text-[10px] border-t border-[var(--fn-border)] bg-[var(--fn-card)] hover:text-[var(--fn-accent)] inline-flex items-center justify-center gap-1 cursor-pointer"
+                              >
+                                <Scissors className="w-2.5 h-2.5" /> Split
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
             </div>
           )}
 

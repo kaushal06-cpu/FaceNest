@@ -428,7 +428,7 @@ export function buildResultFromObservations(
   const { clusters: rawClusters, review } = clusterByAverageLink(
     allFaces,
     matchThreshold,
-    0.55,
+    0.58,
     45.0,
     40.0,
     effectiveConstraints
@@ -685,7 +685,7 @@ export async function runBrowserFaceSort(
               inputSize,
               retryCloseup: options.retryCloseup,
               crowdMode: options.crowdMode,
-              detScoreThreshold: 0.45,
+              detScoreThreshold: 0.5,
               recModel,
             },
             [decoded.rgba]

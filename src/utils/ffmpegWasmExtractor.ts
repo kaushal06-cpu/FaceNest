@@ -471,3 +471,261 @@ export async function extractFramesWithFfmpegWasm(
     }
   }
 }
+
+export interface BrowserSlideshowMp4Options {
+  secondsPerImage: number;
+  fadeSeconds: number;
+  resolution: string;
+  musicFile?: File | null;
+  musicVolume?: number;
+  musicStartSec?: number;
+  musicEndSec?: number | null;
+  waitIfPaused?: () => Promise<void>;
+  shouldCancel?: () => boolean;
+  onProgress?: (pct: number, done: number, total: number, etaSeconds: number | null) => void;
+}
+
+export interface BrowserSlideshowMp4Result {
+  blob: Blob;
+  durationSeconds: number;
+  mimeType: string;
+  cancelled: boolean;
+}
+
+function getSlideshowDimensions(resolution: string): { width: number; height: number } {
+  if (resolution === '1080p') return { width: 1920, height: 1080 };
+  if (resolution === 'vertical') return { width: 720, height: 1280 };
+  return { width: 1280, height: 720 };
+}
+
+async function renderSlideToJpegBytes(
+  blob: Blob,
+  targetW: number,
+  targetH: number
+): Promise<Uint8Array> {
+  let drawSource: ImageBitmap | HTMLImageElement;
+  let srcW = 1;
+  let srcH = 1;
+  let cleanup: () => void = () => {};
+
+  if (typeof createImageBitmap === 'function') {
+    const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' } as ImageBitmapOptions);
+    drawSource = bmp;
+    srcW = bmp.width || 1;
+    srcH = bmp.height || 1;
+    cleanup = () => bmp.close();
+  } else {
+    const url = URL.createObjectURL(blob);
+    cleanup = () => URL.revokeObjectURL(url);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not decode slide image.'));
+      el.src = url;
+    });
+    drawSource = img;
+    srcW = img.naturalWidth || 1;
+    srcH = img.naturalHeight || 1;
+  }
+
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Could not create canvas context for slideshow frame.');
+    ctx.fillStyle = '#0A0A0B';
+    ctx.fillRect(0, 0, targetW, targetH);
+    const scale = Math.min(targetW / srcW, targetH / srcH);
+    const drawW = Math.round(srcW * scale);
+    const drawH = Math.round(srcH * scale);
+    const dx = Math.round((targetW - drawW) / 2);
+    const dy = Math.round((targetH - drawH) / 2);
+    ctx.drawImage(drawSource, dx, dy, drawW, drawH);
+
+    const jpegBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Failed to encode slideshow slide JPEG.'))),
+        'image/jpeg',
+        0.88
+      );
+    });
+    return new Uint8Array(await jpegBlob.arrayBuffer());
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * Renders a fast, non-real-time, seekable H.264/AAC MP4 slideshow (`-movflags +faststart`)
+ * using the self-hosted single-thread ffmpeg.wasm engine.
+ */
+export async function renderBrowserSlideshowMp4Ffmpeg(
+  blobs: Blob[],
+  options: BrowserSlideshowMp4Options
+): Promise<BrowserSlideshowMp4Result> {
+  const total = blobs.length;
+  if (total === 0) {
+    throw new Error('No photos provided for slideshow export.');
+  }
+
+  const secPerImg = Math.max(0.5, options.secondsPerImage || 2);
+  const totalDuration = Number((total * secPerImg).toFixed(2));
+  const { width, height } = getSlideshowDimensions(options.resolution);
+  const workDir = `/studio_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const startWall = performance.now();
+
+  options.onProgress?.(2, 0, total, null);
+  const ffmpeg = await loadFfmpegIfNeeded();
+  clearRecentLogs();
+
+  const createdFiles: string[] = [];
+  const outputPath = `${workDir}/output.mp4`;
+  const concatPath = `${workDir}/concat.txt`;
+  let aborted = false;
+
+  try {
+    await ffmpeg.createDir(workDir).catch(() => {});
+
+    const concatLines: string[] = [];
+    for (let i = 0; i < total; i++) {
+      if (options.waitIfPaused) await options.waitIfPaused();
+      if (options.shouldCancel?.()) {
+        return { blob: new Blob(), durationSeconds: 0, mimeType: 'video/mp4', cancelled: true };
+      }
+
+      const jpgBytes = await renderSlideToJpegBytes(blobs[i], width, height);
+      const slideName = `slide_${String(i + 1).padStart(4, '0')}.jpg`;
+      const slidePath = `${workDir}/${slideName}`;
+      await ffmpeg.writeFile(slidePath, jpgBytes);
+      createdFiles.push(slidePath);
+      concatLines.push(`file '${slidePath}'`);
+      concatLines.push(`duration ${secPerImg.toFixed(3)}`);
+
+      const done = i + 1;
+      const elapsedSec = (performance.now() - startWall) / 1000;
+      const eta = done > 0 ? Math.max(1, Math.round((elapsedSec / done) * (total - done) + total * 0.35)) : null;
+      options.onProgress?.(Math.min(45, Math.round((done / total) * 45)), done, total, eta);
+    }
+
+    // FFmpeg concat demuxer requires repeating the final file without a duration line
+    const lastSlideName = `slide_${String(total).padStart(4, '0')}.jpg`;
+    concatLines.push(`file '${workDir}/${lastSlideName}'`);
+    const concatBytes = new TextEncoder().encode(`${concatLines.join('\n')}\n`);
+    await ffmpeg.writeFile(concatPath, concatBytes);
+    createdFiles.push(concatPath);
+
+    if (options.waitIfPaused) await options.waitIfPaused();
+    if (options.shouldCancel?.()) {
+      return { blob: new Blob(), durationSeconds: 0, mimeType: 'video/mp4', cancelled: true };
+    }
+
+    const args: string[] = ['-y', '-f', 'concat', '-safe', '0', '-i', concatPath];
+
+    let hasAudio = false;
+    let audioPath = '';
+    if (options.musicFile && (options.musicVolume ?? 0.8) > 0) {
+      const extMatch = /\.([a-zA-Z0-9]+)$/.exec(options.musicFile.name);
+      const ext = extMatch ? extMatch[1].toLowerCase() : 'mp3';
+      audioPath = `${workDir}/audio_in.${ext}`;
+      const audioBytes = new Uint8Array(await options.musicFile.arrayBuffer());
+      await ffmpeg.writeFile(audioPath, audioBytes);
+      createdFiles.push(audioPath);
+
+      const startSec = Math.max(0, options.musicStartSec ?? 0);
+      const endSec = options.musicEndSec && options.musicEndSec > startSec ? options.musicEndSec : null;
+      const vol = Math.max(0, Math.min(1, options.musicVolume ?? 0.8));
+
+      args.push('-stream_loop', '-1');
+      if (startSec > 0) args.push('-ss', startSec.toFixed(2));
+      if (endSec !== null) args.push('-t', Math.max(0.5, endSec - startSec).toFixed(2));
+      args.push('-i', audioPath);
+      args.push('-filter:a', `volume=${vol.toFixed(2)}`);
+      hasAudio = true;
+    }
+
+    const fade = Math.max(0, Math.min(secPerImg * 0.45, options.fadeSeconds || 0));
+    const vfParts = [`scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p`];
+    if (fade >= 0.1 && totalDuration > fade * 2) {
+      vfParts.push(`fade=t=in:st=0:d=${fade.toFixed(2)}`);
+      vfParts.push(`fade=t=out:st=${(totalDuration - fade).toFixed(2)}:d=${fade.toFixed(2)}`);
+    }
+
+    args.push(
+      '-vf', vfParts.join(','),
+      '-r', '25',
+      '-c:v', 'libx264',
+      '-preset', 'ultrafast',
+      '-tune', 'stillimage',
+      '-crf', '26',
+      '-pix_fmt', 'yuv420p',
+      '-t', totalDuration.toFixed(2),
+      '-movflags', '+faststart'
+    );
+
+    if (hasAudio) {
+      args.push('-c:a', 'aac', '-b:a', '128k', '-shortest');
+    }
+
+    args.push(outputPath);
+
+    const onFfmpegProgress = ({ progress }: { progress: number }) => {
+      const clamped = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+      const pct = Math.min(98, 45 + Math.round(clamped * 53));
+      const doneSlides = Math.min(total, Math.max(1, Math.round(clamped * total)));
+      const elapsedSec = (performance.now() - startWall) / 1000;
+      const eta = clamped > 0.05 ? Math.max(1, Math.round((elapsedSec / Math.max(0.1, 0.45 + clamped * 0.55)) * (1 - clamped))) : null;
+      options.onProgress?.(pct, doneSlides, total, eta);
+    };
+
+    ffmpeg.on('progress', onFfmpegProgress);
+    let ret = -1;
+    try {
+      ret = await ffmpeg.exec(args, 240_000);
+    } finally {
+      ffmpeg.off('progress', onFfmpegProgress);
+    }
+
+    if (options.shouldCancel?.()) {
+      return { blob: new Blob(), durationSeconds: 0, mimeType: 'video/mp4', cancelled: true };
+    }
+
+    if (ret !== 0) {
+      const detail = getLastErrorDetail();
+      throw new Error(detail ? `MP4 encoder failed: ${detail}` : `MP4 encoder exited with code ${ret}.`);
+    }
+
+    const outData = await ffmpeg.readFile(outputPath);
+    createdFiles.push(outputPath);
+    if (!(outData instanceof Uint8Array) || outData.byteLength === 0) {
+      throw new Error('MP4 encoder produced an empty file.');
+    }
+
+    const copy = new Uint8Array(outData.byteLength);
+    copy.set(outData);
+    options.onProgress?.(100, total, total, 0);
+
+    return {
+      blob: new Blob([copy], { type: 'video/mp4' }),
+      durationSeconds: totalDuration,
+      mimeType: 'video/mp4',
+      cancelled: false,
+    };
+  } catch (err) {
+    if (options.shouldCancel?.()) {
+      aborted = true;
+      return { blob: new Blob(), durationSeconds: 0, mimeType: 'video/mp4', cancelled: true };
+    }
+    throw err;
+  } finally {
+    if (aborted) {
+      disposeFfmpegWasm();
+    } else {
+      for (const f of createdFiles) {
+        await ffmpeg.deleteFile(f).catch(() => {});
+      }
+      await ffmpeg.deleteDir(workDir).catch(() => {});
+    }
+  }
+}
+

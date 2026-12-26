@@ -4,6 +4,7 @@ import { computeLaplacianVariance } from '../engine/facenestEngine';
 import {
   decodeScrfdStrides,
   generateCrowdTiles,
+  isPlausibleHumanFaceDetection,
   l2NormalizeFloat32,
   mergeTiledDetections,
   remapDetectionToImage,
@@ -487,6 +488,9 @@ self.onmessage = async (event: MessageEvent) => {
           dets = retryDets;
         }
       }
+
+      const minHumanScore = Math.max(0.45, Math.min(scoreThresh, 0.5));
+      dets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore));
 
       if (!recSession) throw new Error('Recognition session not initialized.');
       const recInputName = recSession.inputNames[0];
