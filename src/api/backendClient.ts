@@ -27,6 +27,14 @@ export function mediaUrl(absPath: string): string {
   return `/api/file?path=${encodeURIComponent(absPath)}`;
 }
 
+export function mediaDownloadUrl(absPath: string): string {
+  return `/api/file?path=${encodeURIComponent(absPath)}&download=1`;
+}
+
+export function runZipUrl(runId: string): string {
+  return `/api/runs/${encodeURIComponent(runId)}/download-zip`;
+}
+
 export const backendApi = {
   health: () => requestJson<BackendHealth>('/api/health'),
 
@@ -52,6 +60,20 @@ export const backendApi = {
     requestJson<{ folder: string; count: number; photos: string[] }>(
       `/api/folder/photos?path=${encodeURIComponent(path)}`
     ),
+  uploadFiles: (files: File[], folderName = 'browser_upload') => {
+    const fd = new FormData();
+    fd.append('folder_name', folderName);
+    for (const file of files) {
+      fd.append('files', file, file.name);
+    }
+    return requestJson<{
+      session_id: string;
+      upload_dir: string;
+      count: number;
+      files: Array<{ name: string; path: string; size: number }>;
+      skipped: string[];
+    }>('/api/uploads', { method: 'POST', body: fd });
+  },
 
   startSort: (body: {
     folder_path: string;

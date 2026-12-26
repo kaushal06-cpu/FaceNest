@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ArrowUpRight, Pencil, Trash2 } from 'lucide-react';
-import { backendApi, mediaUrl } from '../api/backendClient';
+import { Download, Pencil, Trash2 } from 'lucide-react';
+import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
+import { triggerUrlDownload } from '../utils/browserMedia';
 import type { BackendHealth, BackendRunSummary, EngineImportResult } from '../types/facenest';
 
 interface HistoryViewProps {
@@ -204,12 +205,12 @@ export function HistoryView({ health, onReopenRun }: HistoryViewProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => backendApi.openFolder(run.output_dir)}
+                    onClick={() => triggerUrlDownload(runZipUrl(run.id), `facenest_${run.id}.zip`)}
                     className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] cursor-pointer"
-                    aria-label="Open output folder"
-                    title="Open folder"
+                    aria-label="Download run results as ZIP"
+                    title="Download ZIP"
                   >
-                    <ArrowUpRight className="w-3.5 h-3.5" />
+                    <Download className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"

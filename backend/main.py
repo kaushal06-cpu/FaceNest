@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -225,13 +226,89 @@ def open_folder(body: dict[str, str]) -> dict[str, Any]:
 
 
 @app.get("/api/file")
-def serve_local_media(path: str = Query(...)):
+def serve_local_media(path: str = Query(...), download: bool = Query(False)):
     target = Path(path).resolve()
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found.")
     if target.suffix.lower() not in ALLOWED_MEDIA_EXT:
         raise HTTPException(status_code=403, detail="Only media and PDF files can be previewed.")
+    if download:
+        return FileResponse(str(target), filename=target.name)
     return FileResponse(str(target))
+
+
+def _unique_upload_path(dest_dir: Path, raw_name: str) -> Path:
+    safe_name = Path(raw_name or "file").name.strip() or "file"
+    safe_name = safe_name.replace("\x00", "")
+    candidate = dest_dir / safe_name
+    stem = candidate.stem
+    ext = candidate.suffix
+    idx = 1
+    while candidate.exists():
+        candidate = dest_dir / f"{stem}_{idx}{ext}"
+        idx += 1
+    return candidate
+
+
+@app.post("/api/uploads")
+async def upload_browser_files(
+    files: list[UploadFile] = File(...),
+    folder_name: str = Form("browser_upload"),
+) -> dict[str, Any]:
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+    session_id = uuid.uuid4().hex[:12]
+    safe_label = "".join(c if (c.isalnum() or c in "-_") else "_" for c in (folder_name or "upload"))[:40] or "upload"
+    upload_dir = Path(tempfile.gettempdir()) / "facenest_uploads" / f"{safe_label}_{session_id}"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    saved: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    for f in files:
+        raw_name = Path(f.filename or "").name
+        ext = Path(raw_name).suffix.lower()
+        if ext not in ALLOWED_MEDIA_EXT:
+            skipped.append(raw_name or "(unnamed)")
+            continue
+        dest = _unique_upload_path(upload_dir, raw_name)
+        size = 0
+        with dest.open("wb") as out:
+            while True:
+                chunk = await f.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                size += len(chunk)
+        saved.append({"name": dest.name, "path": str(dest), "size": size})
+
+    if not saved:
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail="No supported media files found in upload.")
+
+    return {
+        "session_id": session_id,
+        "upload_dir": str(upload_dir),
+        "count": len(saved),
+        "files": saved,
+        "skipped": skipped,
+    }
+
+
+@app.get("/api/runs/{run_id}/download-zip")
+def download_run_zip(run_id: str):
+    run = DB.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    out_dir = Path(run.get("output_dir") or "").resolve()
+    if not out_dir.exists() or not out_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Run output folder does not exist on disk.")
+
+    zip_path = Path(tempfile.gettempdir()) / f"facenest_{run_id}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        for item in sorted(out_dir.rglob("*")):
+            if item.is_file():
+                zf.write(item, arcname=str(item.relative_to(out_dir)))
+    return FileResponse(str(zip_path), filename=f"facenest_{run_id}.zip", media_type="application/zip")
 
 
 @app.get("/api/folder/photos")

@@ -9,12 +9,17 @@ const BACKEND_HOST = '127.0.0.1';
 const BACKEND_PORT = 8765;
 const DEFAULT_PROXY_TIMEOUT_MS = 1500;
 
-function isInteractivePickerRoute(pathname: string): boolean {
+function isInteractiveOrLongRoute(pathname: string): boolean {
   return (
     pathname.startsWith('/pick-') ||
     pathname === '/save-file' ||
     pathname.startsWith('/system/pick-') ||
-    pathname === '/system/save-file'
+    pathname === '/system/save-file' ||
+    pathname === '/uploads' ||
+    pathname.endsWith('/download-zip') ||
+    pathname === '/make-video' ||
+    pathname === '/contact-sheet-pdf' ||
+    pathname.endsWith('/export-video')
   );
 }
 
@@ -35,7 +40,7 @@ export default defineConfig(() => {
             const pathname = rawReqUrl.split('?')[0];
             const urlPath = `/api${rawReqUrl}`;
             const isHealth = pathname === '/health';
-            const isPicker = isInteractivePickerRoute(pathname);
+            const isPicker = isInteractiveOrLongRoute(pathname);
             let timedOut = false;
 
             const proxyReq = http.request(

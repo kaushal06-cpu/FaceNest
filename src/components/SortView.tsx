@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import {
   AlertCircle,
-  ArrowUpRight,
+  Download,
   FolderOpen,
   Images,
   Pause,
@@ -11,8 +11,22 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { backendApi, mediaUrl } from '../api/backendClient';
+import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
 import type { BackendHealth, BackendJobSnapshot, EngineImportResult } from '../types/facenest';
+import {
+  createZipBlob,
+  isImageFile,
+  triggerBlobDownload,
+  triggerUrlDownload,
+} from '../utils/browserMedia';
+
+interface PickedBrowserPhoto {
+  id: string;
+  file: File;
+  name: string;
+  relPath: string;
+  previewUrl: string;
+}
 
 interface SortViewProps {
   health: BackendHealth | null;
@@ -31,25 +45,43 @@ export function SortView({
   onResultReady,
   onRefreshHealth,
 }: SortViewProps) {
-  const [selectedFolder, setSelectedFolder] = useState<string | null>(null);
-  const [pickedPhotos, setPickedPhotos] = useState<string[]>([]);
-  const [checkedPhotos, setCheckedPhotos] = useState<string[]>([]);
+  const [sourceLabel, setSourceLabel] = useState<string | null>(null);
+  const [pickedPhotos, setPickedPhotos] = useState<PickedBrowserPhoto[]>([]);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [job, setJob] = useState<BackendJobSnapshot | null>(null);
   const [busyRegroup, setBusyRegroup] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
 
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const photosInputRef = useRef<HTMLInputElement | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const previewUrlsRef = useRef<string[]>([]);
 
   const backendOnline = Boolean(health?.ok);
   const engineReady = Boolean(health?.engine_ready);
   const missingItems = health?.missing ?? [
     'Local Python backend not running (run: python3 start_facenest.py)',
   ];
+
+  const revokePreviousPreviews = (next: PickedBrowserPhoto[]) => {
+    for (const url of previewUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    previewUrlsRef.current = next.map((p) => p.previewUrl);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
+      for (const url of previewUrlsRef.current) URL.revokeObjectURL(url);
+    };
+  }, []);
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -84,73 +116,95 @@ export function SortView({
     }, 350);
   };
 
-  const handleChooseFolder = async () => {
+  const ingestFileList = (fileList: FileList | null, fromFolder: boolean) => {
     setError(null);
     setNotice(null);
-    try {
-      const { path } = await backendApi.pickFolder('Choose photo folder to sort');
-      if (path) {
-        setSelectedFolder(path);
-        const list = await backendApi.listFolderPhotos(path);
-        setPickedPhotos(list.photos);
-        setCheckedPhotos(list.photos);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not open OS folder picker.');
+    if (!fileList || fileList.length === 0) return;
+
+    const all = Array.from(fileList);
+    const images = all.filter(isImageFile);
+    if (images.length === 0) {
+      setError('No supported image files (JPG, PNG, WEBP, HEIC, BMP) found in your selection.');
+      return;
+    }
+
+    const next: PickedBrowserPhoto[] = images.map((file, idx) => {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      return {
+        id: `${file.name}-${file.size}-${file.lastModified}-${idx}`,
+        file,
+        name: file.name,
+        relPath: rel,
+        previewUrl: URL.createObjectURL(file),
+      };
+    });
+
+    revokePreviousPreviews(next);
+    setPickedPhotos(next);
+    setCheckedIds(new Set(next.map((p) => p.id)));
+
+    if (fromFolder) {
+      const rootFolder = next[0].relPath.includes('/')
+        ? next[0].relPath.split('/')[0]
+        : 'Selected folder';
+      setSourceLabel(`Folder: ${rootFolder}`);
+    } else {
+      setSourceLabel(`${next.length} selected photo${next.length === 1 ? '' : 's'}`);
+    }
+
+    if (!engineReady) {
+      setNotice(
+        `Loaded ${next.length} photo preview${next.length === 1 ? '' : 's'} in the browser. ` +
+          `Face sorting requires the local Python backend (python3 start_facenest.py).`
+      );
     }
   };
 
-  const handleChoosePhotos = async () => {
-    setError(null);
-    setNotice(null);
-    try {
-      const { paths } = await backendApi.pickFiles('image');
-      if (paths.length > 0) {
-        setSelectedFolder(null);
-        setPickedPhotos(paths);
-        setCheckedPhotos(paths);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not open OS photo picker.');
-    }
+  const handleFolderPicked = (e: ChangeEvent<HTMLInputElement>) => {
+    ingestFileList(e.target.files, true);
+    e.currentTarget.value = '';
   };
 
-  const togglePhoto = (p: string) => {
-    setCheckedPhotos((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]));
+  const handlePhotosPicked = (e: ChangeEvent<HTMLInputElement>) => {
+    ingestFileList(e.target.files, false);
+    e.currentTarget.value = '';
   };
+
+  const togglePhoto = (id: string) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const checkedPhotos = pickedPhotos.filter((p) => checkedIds.has(p.id));
 
   const handleStartSort = async () => {
     setError(null);
     setNotice(null);
-    if (!engineReady) return;
-    if (!selectedFolder) {
-      if (checkedPhotos.length === 0) {
-        setError('Use Choose folder or Choose photos first.');
-        return;
-      }
-      // Derive common parent directory from chosen photos
-      const parts = checkedPhotos[0].split(/[\\/]/);
-      parts.pop();
-      const parentDir = parts.join('/') || '/';
-      try {
-        const snap = await backendApi.startSort({
-          folder_path: parentDir,
-          match_threshold: matchThreshold,
-          fast: fastMode,
-          retry_closeup: retryCloseup,
-          copy_files: true,
-        });
-        setJob(snap);
-        pollJob(snap.job_id);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to start sorting.');
-      }
+    if (!engineReady) {
+      setError('Face sorting requires the local Python backend and InsightFace/ONNX Runtime (run: python3 start_facenest.py).');
+      return;
+    }
+    if (checkedPhotos.length === 0) {
+      setError('Use Choose folder or Choose photos first.');
       return;
     }
 
+    setUploading(true);
     try {
+      const label = (sourceLabel ?? 'photos').replace(/[^a-zA-Z0-9_-]+/g, '_');
+      const uploaded = await backendApi.uploadFiles(
+        checkedPhotos.map((p) => p.file),
+        label
+      );
+      setUploading(false);
+      setNotice(`Uploaded ${uploaded.count} photo(s) to local backend. Starting face sort...`);
+
       const snap = await backendApi.startSort({
-        folder_path: selectedFolder,
+        folder_path: uploaded.upload_dir,
         match_threshold: matchThreshold,
         fast: fastMode,
         retry_closeup: retryCloseup,
@@ -159,7 +213,26 @@ export function SortView({
       setJob(snap);
       pollJob(snap.job_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to start sorting.');
+      setUploading(false);
+      setError(err instanceof Error ? err.message : 'Failed to upload or start sorting.');
+    }
+  };
+
+  const handleDownloadSelectedZip = async () => {
+    if (checkedPhotos.length === 0) return;
+    setError(null);
+    try {
+      const entries = await Promise.all(
+        checkedPhotos.map(async (p) => ({
+          name: p.relPath || p.name,
+          data: new Uint8Array(await p.file.arrayBuffer()),
+        }))
+      );
+      const zip = createZipBlob(entries);
+      triggerBlobDownload(zip, 'facenest_selected_photos.zip');
+      setNotice(`Downloaded ${entries.length} selected photo(s) as facenest_selected_photos.zip.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not build ZIP download.');
     }
   };
 
@@ -204,6 +277,26 @@ export function SortView({
 
   return (
     <div className="space-y-10">
+      {/* Hidden real browser file inputs (work on PC & mobile browsers, even offline) */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="sr-only"
+        aria-label="Choose photo folder input"
+        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+        onChange={handleFolderPicked}
+      />
+      <input
+        ref={photosInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="sr-only"
+        aria-label="Choose photos input"
+        onChange={handlePhotosPicked}
+      />
+
       {/* Editorial Header */}
       <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
         <div className="max-w-2xl">
@@ -214,7 +307,7 @@ export function SortView({
             Sort every photo by person, offline.
           </h1>
           <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-            Pick a folder or individual photos using your system picker. Originals are only read and copied into Person 1..N, Review, and No Face.
+            Pick a folder (on PC browsers) or select multiple photos (works on phones too). When the local Python backend is running, photos upload to it and sort into Person 1..N, Review, and No Face.
           </p>
         </div>
 
@@ -228,7 +321,7 @@ export function SortView({
             <span className="text-[var(--fn-ink)] font-medium">
               {engineReady
                 ? `Ready · ${health?.active_provider}`
-                : 'Engine not ready'}
+                : 'Preview mode (face sorting needs Python)'}
             </span>
           </div>
           {backendOnline && (
@@ -240,12 +333,12 @@ export function SortView({
         </div>
       </section>
 
-      {/* Honest Missing Dependencies Banner (replaces preview-only mode) */}
+      {/* Honest Missing Dependencies Banner */}
       {!engineReady && (
         <section className="fn-card border-l-2 border-l-[var(--fn-accent)] p-5 space-y-3">
           <div className="flex items-center gap-2 text-sm font-medium text-[var(--fn-ink)]">
             <AlertCircle className="w-4 h-4 text-[var(--fn-accent)]" />
-            <span>Sorting is disabled until these required components are ready:</span>
+            <span>You can still pick, preview, and download photos here. Face sorting needs:</span>
           </div>
           <ul className="list-disc pl-6 space-y-1 text-xs text-[var(--fn-muted)]">
             {missingItems.map((item) => (
@@ -253,46 +346,45 @@ export function SortView({
             ))}
           </ul>
           <p className="text-xs text-[var(--fn-muted)] pt-1">
-            Run one command on your PC to check dependencies, rebuild the UI, and start FaceNest:{' '}
+            Run locally for full offline face sorting:{' '}
             <code className="font-mono text-[var(--fn-accent)]">python3 start_facenest.py</code>
           </p>
         </section>
       )}
 
-      {/* Picker Controls (buttons only — ZERO typed path boxes) */}
+      {/* Picker Controls (ALWAYS enabled — browser file inputs work on phone & PC) */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         <div className="lg:col-span-7 space-y-5">
           <div className="fn-card p-6 space-y-5">
             <div>
               <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium mb-3">
-                Select source using your OS picker
+                Pick photos from your device
               </p>
               <div className="flex flex-wrap gap-3">
                 <button
                   type="button"
-                  disabled={!backendOnline}
-                  onClick={handleChooseFolder}
-                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer disabled:cursor-not-allowed"
+                  onClick={() => folderInputRef.current?.click()}
+                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer"
                 >
                   <FolderOpen className="w-4 h-4" />
                   Choose folder
                 </button>
                 <button
                   type="button"
-                  disabled={!backendOnline}
-                  onClick={handleChoosePhotos}
-                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-45 text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer disabled:cursor-not-allowed"
+                  onClick={() => photosInputRef.current?.click()}
+                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer"
                 >
                   <Images className="w-4 h-4" />
                   Choose photos
                 </button>
               </div>
+              <p className="text-[11px] text-[var(--fn-muted)] mt-2">
+                On phone browsers where folder picking is unsupported, use <strong>Choose photos</strong> for multi-selection.
+              </p>
 
-              {(selectedFolder || pickedPhotos.length > 0) && (
+              {(sourceLabel || pickedPhotos.length > 0) && (
                 <div className="mt-4 bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 text-xs space-y-1">
-                  {selectedFolder && (
-                    <p className="font-medium break-all">{selectedFolder}</p>
-                  )}
+                  {sourceLabel && <p className="font-medium break-all">{sourceLabel}</p>}
                   <p className="text-[var(--fn-muted)] tabular-nums">
                     {checkedPhotos.length} of {pickedPhotos.length} photos selected
                   </p>
@@ -334,13 +426,23 @@ export function SortView({
                 disabled={
                   !engineReady ||
                   checkedPhotos.length === 0 ||
+                  uploading ||
                   job?.status === 'running' ||
                   job?.status === 'paused'
                 }
                 className="px-5 py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium fn-transition cursor-pointer disabled:cursor-not-allowed"
               >
-                Sort photos
+                {uploading ? 'Uploading to backend...' : 'Sort photos'}
               </button>
+              {checkedPhotos.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleDownloadSelectedZip}
+                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download selected (.zip)
+                </button>
+              )}
             </div>
           </div>
 
@@ -354,14 +456,14 @@ export function SortView({
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => setCheckedPhotos(pickedPhotos)}
+                    onClick={() => setCheckedIds(new Set(pickedPhotos.map((p) => p.id)))}
                     className="font-medium text-[var(--fn-accent)] cursor-pointer"
                   >
                     Select All
                   </button>
                   <button
                     type="button"
-                    onClick={() => setCheckedPhotos([])}
+                    onClick={() => setCheckedIds(new Set())}
                     className="text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
                   >
                     Clear
@@ -369,13 +471,13 @@ export function SortView({
                 </div>
               </div>
               <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 max-h-64 overflow-y-auto">
-                {pickedPhotos.slice(0, 60).map((p) => {
-                  const isChecked = checkedPhotos.includes(p);
+                {pickedPhotos.slice(0, 120).map((p) => {
+                  const isChecked = checkedIds.has(p.id);
                   return (
                     <button
-                      key={p}
+                      key={p.id}
                       type="button"
-                      onClick={() => togglePhoto(p)}
+                      onClick={() => togglePhoto(p.id)}
                       className={`relative border p-0.5 cursor-pointer fn-transition ${
                         isChecked
                           ? 'border-[var(--fn-accent)]'
@@ -383,8 +485,8 @@ export function SortView({
                       }`}
                     >
                       <img
-                        src={mediaUrl(p)}
-                        alt={p.split(/[\\/]/).pop() ?? ''}
+                        src={p.previewUrl}
+                        alt={p.name}
                         loading="lazy"
                         className="aspect-square w-full object-cover"
                       />
@@ -542,7 +644,7 @@ export function SortView({
               Copy-only &amp; SQLite cache
             </p>
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Originals are never moved or deleted. Output folders are always excluded from future scans, and duplicate filenames across subfolders are preserved.
+              Browser uploads are copied into a local session folder; your originals are never moved or deleted. Download sorted results as a ZIP file right from the browser.
             </p>
             {backendOnline && (
               <div className="flex items-center justify-between pt-2 border-t border-[var(--fn-border)] text-xs">
@@ -583,13 +685,13 @@ export function SortView({
                   : ''}
               </p>
             </div>
-            {backendOnline && activeResult.output_dir && (
+            {backendOnline && activeRunId && (
               <button
                 type="button"
-                onClick={() => backendApi.openFolder(activeResult.output_dir)}
+                onClick={() => triggerUrlDownload(runZipUrl(activeRunId), `facenest_${activeRunId}.zip`)}
                 className="px-4 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
               >
-                Open output folder <ArrowUpRight className="w-3.5 h-3.5" />
+                <Download className="w-3.5 h-3.5" /> Download sorted ZIP
               </button>
             )}
           </div>

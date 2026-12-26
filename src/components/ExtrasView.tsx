@@ -1,19 +1,31 @@
-import { useState } from 'react';
+import { useRef, useState, type ChangeEvent } from 'react';
 import {
   Clock,
   Copy,
+  Download,
   FileText,
   Film,
   FolderOpen,
   GitMerge,
+  Images,
   RotateCcw,
   Search,
   Sparkles,
   Trash2,
   Users,
 } from 'lucide-react';
-import { backendApi, mediaUrl } from '../api/backendClient';
+import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
+import {
+  findBrowserDuplicates,
+  formatBytes,
+  generateBrowserContactSheetPdf,
+  isImageFile,
+  sanitizeFilename,
+  triggerBlobDownload,
+  triggerUrlDownload,
+  type BrowserDuplicateGroup,
+} from '../utils/browserMedia';
 
 interface ExtrasViewProps {
   health: BackendHealth | null;
@@ -42,13 +54,16 @@ export function ExtrasView({
       best_shot: { photo_path: string; quality_score: number; blur_score: number; det_score: number } | null;
     }>
   >([]);
-  const [dupFolder, setDupFolder] = useState<string | null>(null);
-  const [dupGroups, setDupGroups] = useState<
-    Array<{ sha256: string; count: number; wasted_bytes: number; paths: string[] }>
-  >([]);
+
+  const [browserDupGroups, setBrowserDupGroups] = useState<BrowserDuplicateGroup[]>([]);
+  const [dupCountScanned, setDupCountScanned] = useState(0);
   const [blurThreshold, setBlurThreshold] = useState(45);
   const [blurry, setBlurry] = useState<Array<{ photo_path: string; blur_score: number }>>([]);
   const [lastManifest, setLastManifest] = useState<string | null>(null);
+
+  const [pdfFiles, setPdfFiles] = useState<File[]>([]);
+  const [pdfTitle, setPdfTitle] = useState('FaceNest Contact Sheet');
+  const [pdfBusy, setPdfBusy] = useState(false);
 
   const [togetherAlbums, setTogetherAlbums] = useState<
     Array<{ album_id: string; title: string; photo_count: number; photo_paths: string[] }>
@@ -74,15 +89,39 @@ export function ExtrasView({
   const [mergeSource, setMergeSource] = useState('');
   const [selectedPersonId, setSelectedPersonId] = useState('');
   const [renameText, setRenameText] = useState('');
-  const [pdfTitle, setPdfTitle] = useState('FaceNest Contact Sheet');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const selfieInputRef = useRef<HTMLInputElement | null>(null);
+  const dupFolderRef = useRef<HTMLInputElement | null>(null);
+  const dupPhotosRef = useRef<HTMLInputElement | null>(null);
+  const pdfPhotosRef = useRef<HTMLInputElement | null>(null);
 
   const backendOnline = Boolean(health?.ok);
   const clusters = activeResult?.clusters ?? [];
 
+  const handleSelfiePicked = (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0] ?? null;
+    e.currentTarget.value = '';
+    if (!f) return;
+    setError(null);
+    setSelfieFile(f);
+    if (!backendOnline || !activeRunId) {
+      setNotice(
+        `Selected selfie "${f.name}". Matching faces requires the local Python backend and a completed sort run.`
+      );
+    }
+  };
+
   const handleSelfieSearch = async () => {
-    if (!activeRunId || !selfieFile) return;
+    if (!selfieFile) {
+      setError('Choose a selfie image first.');
+      return;
+    }
+    if (!backendOnline || !activeRunId) {
+      setError('Selfie face matching requires the local Python backend and an active sort run.');
+      return;
+    }
     setError(null);
     setNotice(null);
     try {
@@ -94,34 +133,39 @@ export function ExtrasView({
     }
   };
 
-  const handleChooseDupFolder = async () => {
+  const runBrowserDuplicates = async (files: File[]) => {
+    if (files.length === 0) return;
     setError(null);
+    setNotice(null);
+    const images = files.filter(isImageFile);
+    if (images.length === 0) {
+      setError('No supported images found in your selection.');
+      return;
+    }
     try {
-      const { path } = await backendApi.pickFolder('Choose folder to scan for duplicates');
-      if (!path) return;
-      setDupFolder(path);
-      const res = await backendApi.duplicates(path);
-      setDupGroups(res.groups);
-      setNotice(`Found ${res.groups.length} exact duplicate group(s).`);
+      const groups = await findBrowserDuplicates(images);
+      setDupCountScanned(images.length);
+      setBrowserDupGroups(groups);
+      setNotice(
+        `Scanned ${images.length} photo(s) in the browser: found ${groups.length} exact duplicate group(s).`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Duplicate scan failed.');
     }
   };
 
-  const handleMoveDuplicateCopies = async () => {
-    if (!dupFolder || dupGroups.length === 0) return;
-    const extras = dupGroups.flatMap((g) => g.paths.slice(1));
-    if (extras.length === 0) return;
-    setError(null);
-    try {
-      const res = await backendApi.cleanupMove(extras, `${dupFolder}/_FaceNest_Cleanup_Trash`);
-      setLastManifest(res.manifest_path);
-      setNotice(`Moved ${res.moved_count} duplicate copy(ies) to reversible Trash folder.`);
-      const refreshed = await backendApi.duplicates(dupFolder);
-      setDupGroups(refreshed.groups);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Cleanup failed.');
-    }
+  const handleDownloadDuplicateReport = () => {
+    const report = browserDupGroups.map((g) => ({
+      sha256: g.sha256,
+      count: g.count,
+      wasted_bytes: g.wastedBytes,
+      files: g.files.map((f) => f.name),
+    }));
+    triggerBlobDownload(
+      new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }),
+      'facenest_duplicates_report.json'
+    );
+    setNotice('Downloaded duplicate report JSON.');
   };
 
   const handleMoveBlurry = async () => {
@@ -152,36 +196,68 @@ export function ExtrasView({
     }
   };
 
+  const handlePdfFilesPicked = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.currentTarget.value = '';
+    if (files.length === 0) return;
+    const imgs = files.filter(isImageFile);
+    if (imgs.length === 0) {
+      setError('No supported images found for the PDF.');
+      return;
+    }
+    setError(null);
+    setPdfFiles(imgs);
+    setNotice(`Selected ${imgs.length} photo(s) for Contact Sheet PDF.`);
+  };
+
   const handleContactSheetPdf = async () => {
     setError(null);
-    try {
-      let imagePaths: string[] = [];
-      if (selectedPersonId && activeResult) {
-        const c = activeResult.clusters.find((x) => x.cluster_id === selectedPersonId);
-        imagePaths = c?.photo_paths ?? [];
-      } else if (activeResult) {
-        imagePaths = activeResult.clusters.flatMap((c) => c.photo_paths ?? []).slice(0, 200);
-      } else {
-        const { paths } = await backendApi.pickFiles('image');
-        imagePaths = paths;
+    setNotice(null);
+    const safeName = `${sanitizeFilename(pdfTitle || 'facenest_contact_sheet', 'facenest_contact_sheet')}.pdf`;
+
+    if (pdfFiles.length > 0) {
+      setPdfBusy(true);
+      try {
+        const out = await generateBrowserContactSheetPdf(pdfFiles, pdfTitle.trim() || 'FaceNest Contact Sheet', 4, 5);
+        triggerBlobDownload(out.blob, safeName);
+        setNotice(`Generated & downloaded ${out.pages}-page PDF (${out.imageCount} images) right in the browser.`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Browser PDF generation failed.');
+      } finally {
+        setPdfBusy(false);
       }
+      return;
+    }
+
+    if (backendOnline && activeResult) {
+      const imagePaths = selectedPersonId
+        ? activeResult.clusters.find((x) => x.cluster_id === selectedPersonId)?.photo_paths ?? []
+        : activeResult.clusters.flatMap((c) => c.photo_paths ?? []).slice(0, 200);
       if (imagePaths.length === 0) {
-        setError('No images available for the contact sheet PDF.');
+        setError('No images available. Use Choose photos for PDF first.');
         return;
       }
-      const { path: savePath } = await backendApi.saveFile('facenest_contact_sheet.pdf', '.pdf');
-      if (!savePath) return;
-      const out = await backendApi.contactSheetPdf({
-        image_paths: imagePaths,
-        output_path: savePath,
-        title: pdfTitle.trim() || 'FaceNest Contact Sheet',
-        cols: 4,
-        rows: 5,
-      });
-      setNotice(`Saved ${out.pages}-page PDF (${out.image_count} images) to ${out.output_path}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'PDF generation failed.');
+      setPdfBusy(true);
+      try {
+        const savePath = `${activeResult.output_dir}/${safeName}`;
+        const out = await backendApi.contactSheetPdf({
+          image_paths: imagePaths,
+          output_path: savePath,
+          title: pdfTitle.trim() || 'FaceNest Contact Sheet',
+          cols: 4,
+          rows: 5,
+        });
+        triggerUrlDownload(mediaDownloadUrl(out.output_path), safeName);
+        setNotice(`Downloaded ${out.pages}-page PDF (${out.image_count} images).`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Backend PDF generation failed.');
+      } finally {
+        setPdfBusy(false);
+      }
+      return;
     }
+
+    setError('Click "Choose photos for PDF" first to build a downloadable contact sheet in the browser.');
   };
 
   const handleUndo = async () => {
@@ -200,6 +276,50 @@ export function ExtrasView({
 
   return (
     <div className="space-y-10">
+      <input
+        ref={selfieInputRef}
+        type="file"
+        accept="image/*"
+        className="sr-only"
+        aria-label="Choose selfie input"
+        onChange={handleSelfiePicked}
+      />
+      <input
+        ref={dupFolderRef}
+        type="file"
+        multiple
+        className="sr-only"
+        aria-label="Choose duplicate folder input"
+        {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.currentTarget.value = '';
+          void runBrowserDuplicates(files);
+        }}
+      />
+      <input
+        ref={dupPhotosRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="sr-only"
+        aria-label="Choose duplicate photos input"
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.currentTarget.value = '';
+          void runBrowserDuplicates(files);
+        }}
+      />
+      <input
+        ref={pdfPhotosRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="sr-only"
+        aria-label="Choose PDF photos input"
+        onChange={handlePdfFilesPicked}
+      />
+
       <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="max-w-2xl">
           <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
@@ -209,7 +329,7 @@ export function ExtrasView({
             Find, clean, print, and curate.
           </h1>
           <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-            Selfie search, best shots, reversible duplicate &amp; blur cleanup, who-appears-together albums, video person timelines, highlight reels, and contact sheet PDFs.
+            Exact duplicate detection (SHA-256) and Contact Sheet PDFs run right in your browser with downloads. Face-embedding tools (selfie match, best shots, together albums, video timelines, highlight reels) use the local Python backend.
           </p>
         </div>
         <div className="flex flex-wrap gap-2 self-start">
@@ -252,12 +372,16 @@ export function ExtrasView({
             <Search className="w-4 h-4 text-[var(--fn-accent)]" />
             <h2 className="fn-serif text-2xl font-medium">Find person by selfie</h2>
           </div>
-          <input
-            type="file"
-            accept="image/*"
-            onChange={(e) => setSelfieFile(e.target.files?.[0] ?? null)}
-            className="block w-full text-xs file:mr-3 file:py-2 file:px-3 file:border file:border-[var(--fn-border)] file:bg-[var(--fn-surface)] file:text-[var(--fn-ink)] cursor-pointer"
-          />
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => selfieInputRef.current?.click()}
+              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Images className="w-3.5 h-3.5" /> Choose selfie
+            </button>
+            {selfieFile && <span className="text-xs text-[var(--fn-muted)] truncate max-w-[200px]">{selfieFile.name}</span>}
+          </div>
           <div className="flex items-center justify-between gap-4">
             <div className="flex items-center gap-2 text-xs">
               <span className="text-[var(--fn-muted)]">Match</span>
@@ -281,6 +405,11 @@ export function ExtrasView({
               Search
             </button>
           </div>
+          {!backendOnline && (
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              Face matching requires the local Python backend and a sorted run.
+            </p>
+          )}
           {selfieMatches.length > 0 && (
             <div className="grid grid-cols-4 gap-2 pt-2">
               {selfieMatches.slice(0, 8).map((m) => (
@@ -293,63 +422,79 @@ export function ExtrasView({
           )}
         </section>
 
-        {/* Duplicate & Blur Cleanup (button picker only) */}
+        {/* Duplicate & Blur Cleanup (works in browser via SHA-256!) */}
         <section className="fn-card p-6 space-y-4">
           <div className="flex items-center gap-2">
             <Copy className="w-4 h-4 text-[var(--fn-accent)]" />
-            <h2 className="fn-serif text-2xl font-medium">Duplicate &amp; blur cleanup</h2>
+            <h2 className="fn-serif text-2xl font-medium">Duplicate &amp; blur finder</h2>
           </div>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={!backendOnline}
-              onClick={handleChooseDupFolder}
-              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              onClick={() => dupFolderRef.current?.click()}
+              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <FolderOpen className="w-3.5 h-3.5" /> Choose folder for duplicates
+              <FolderOpen className="w-3.5 h-3.5" /> Choose folder
             </button>
-            <div className="flex items-center gap-2 text-xs">
-              <span className="text-[var(--fn-muted)]">Blur &lt;</span>
-              <input
-                type="number"
-                value={blurThreshold}
-                onChange={(e) => setBlurThreshold(Number(e.target.value))}
-                className="w-16 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1.5 text-xs tabular-nums"
-              />
-              <button
-                type="button"
-                disabled={!backendOnline || !activeRunId}
-                onClick={async () => {
-                  if (!activeRunId) return;
+            <button
+              type="button"
+              onClick={() => dupPhotosRef.current?.click()}
+              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Images className="w-3.5 h-3.5" /> Choose photos
+            </button>
+          </div>
+          <div className="flex items-center gap-2 text-xs pt-1">
+            <span className="text-[var(--fn-muted)]">Blur &lt;</span>
+            <input
+              type="number"
+              value={blurThreshold}
+              onChange={(e) => setBlurThreshold(Number(e.target.value))}
+              className="w-16 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1.5 text-xs tabular-nums"
+            />
+            <button
+              type="button"
+              disabled={!backendOnline || !activeRunId}
+              onClick={async () => {
+                if (!activeRunId) return;
+                try {
                   const res = await backendApi.blurryItems(activeRunId, blurThreshold);
                   setBlurry(res.blurry);
-                }}
-                className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
-              >
-                Find blurry
-              </button>
-            </div>
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Could not scan blurry photos.');
+                }
+              }}
+              className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
+            >
+              Find blurry
+            </button>
           </div>
 
-          {dupGroups.length > 0 && (
+          {dupCountScanned > 0 && (
             <div className="space-y-2 text-xs border-t border-[var(--fn-border)] pt-3">
-              <div className="flex items-center justify-between">
-                <span className="font-medium">{dupGroups.length} duplicate group(s)</span>
-                <button
-                  type="button"
-                  onClick={handleMoveDuplicateCopies}
-                  className="text-[var(--fn-accent)] inline-flex items-center gap-1 font-medium cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> Move extra copies to Trash
-                </button>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium">
+                  {browserDupGroups.length} duplicate group(s) in {dupCountScanned} scanned photo(s)
+                </span>
+                {browserDupGroups.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadDuplicateReport}
+                    className="text-[var(--fn-accent)] inline-flex items-center gap-1 font-medium cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download report
+                  </button>
+                )}
               </div>
-              <div className="max-h-32 overflow-y-auto space-y-1 text-[var(--fn-muted)]">
-                {dupGroups.map((g) => (
-                  <p key={g.sha256} className="truncate">
-                    {g.count}× {g.paths.map((p) => p.split(/[\\/]/).pop()).join(' · ')}
-                  </p>
-                ))}
-              </div>
+              {browserDupGroups.length > 0 && (
+                <div className="max-h-32 overflow-y-auto space-y-1 text-[var(--fn-muted)]">
+                  {browserDupGroups.map((g) => (
+                    <p key={g.sha256} className="truncate">
+                      {g.count}× {g.files.map((f) => f.name).join(' · ')} ({formatBytes(g.wastedBytes)} extra)
+                    </p>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -369,6 +514,80 @@ export function ExtrasView({
           )}
         </section>
 
+        {/* Contact Sheet PDF (works directly in browser with download!) */}
+        <section className="fn-card p-6 space-y-4">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[var(--fn-accent)]" />
+            <h2 className="fn-serif text-2xl font-medium">Best shots &amp; contact sheet PDF</h2>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => pdfPhotosRef.current?.click()}
+              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Images className="w-3.5 h-3.5" /> Choose photos for PDF
+            </button>
+            <button
+              type="button"
+              disabled={!backendOnline || !activeRunId}
+              onClick={async () => {
+                if (!activeRunId) return;
+                try {
+                  const res = await backendApi.bestShots(activeRunId);
+                  setBestShots(res.best_shots);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Best shots failed.');
+                }
+              }}
+              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
+            >
+              Rank best shots
+            </button>
+          </div>
+          {pdfFiles.length > 0 && (
+            <p className="text-xs text-[var(--fn-muted)] tabular-nums">
+              {pdfFiles.length} photo(s) ready for browser PDF export.
+            </p>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={pdfTitle}
+              onChange={(e) => setPdfTitle(e.target.value)}
+              placeholder="PDF title"
+              className="flex-1 min-w-[140px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-1.5 text-xs"
+            />
+            <button
+              type="button"
+              disabled={pdfBusy || (pdfFiles.length === 0 && !(backendOnline && activeResult))}
+              onClick={handleContactSheetPdf}
+              className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" /> {pdfBusy ? 'Building PDF...' : 'Download PDF'}
+            </button>
+          </div>
+          {bestShots.length > 0 && (
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
+              {bestShots.map((b) =>
+                b.best_shot ? (
+                  <div key={b.cluster_id} className="border border-[var(--fn-border)] p-1">
+                    <img
+                      src={mediaUrl(b.best_shot.photo_path)}
+                      alt={b.name}
+                      className="aspect-[4/5] object-cover w-full"
+                    />
+                    <p className="text-[11px] font-medium truncate mt-1">{b.name}</p>
+                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                      Score {b.best_shot.quality_score.toFixed(2)}
+                    </p>
+                  </div>
+                ) : null
+              )}
+            </div>
+          )}
+        </section>
+
         {/* Who Appears Together Albums */}
         <section className="fn-card p-6 space-y-4">
           <div className="flex items-center justify-between gap-2">
@@ -381,8 +600,12 @@ export function ExtrasView({
               disabled={!backendOnline || !activeRunId}
               onClick={async () => {
                 if (!activeRunId) return;
-                const res = await backendApi.togetherAlbums(activeRunId);
-                setTogetherAlbums(res.albums);
+                try {
+                  const res = await backendApi.togetherAlbums(activeRunId);
+                  setTogetherAlbums(res.albums);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Failed to build albums.');
+                }
               }}
               className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
             >
@@ -391,7 +614,7 @@ export function ExtrasView({
           </div>
           {togetherAlbums.length === 0 ? (
             <p className="text-xs text-[var(--fn-muted)]">
-              Groups photos containing two or more people into shared pair albums.
+              Groups photos containing two or more people into shared pair albums (requires Python backend sort run).
             </p>
           ) : (
             <div className="grid grid-cols-2 gap-3 max-h-60 overflow-y-auto">
@@ -434,8 +657,12 @@ export function ExtrasView({
                 disabled={!backendOnline || !activeRunId}
                 onClick={async () => {
                   if (!activeRunId) return;
-                  const res = await backendApi.personTimeline(activeRunId, timelineFps);
-                  setTimelines(res.timelines);
+                  try {
+                    const res = await backendApi.personTimeline(activeRunId, timelineFps);
+                    setTimelines(res.timelines);
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Timeline failed.');
+                  }
                 }}
                 className="px-3.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
               >
@@ -445,7 +672,7 @@ export function ExtrasView({
           </div>
           {timelines.length === 0 ? (
             <p className="text-xs text-[var(--fn-muted)]">
-              Shows timestamp ranges when each person appears in a sorted video run.
+              Shows timestamp ranges when each person appears in a sorted video run (requires Python backend).
             </p>
           ) : (
             <div className="space-y-3 max-h-56 overflow-y-auto text-xs">
@@ -462,62 +689,6 @@ export function ExtrasView({
                   </p>
                 </div>
               ))}
-            </div>
-          )}
-        </section>
-
-        {/* Best Shots & Contact Sheet PDF */}
-        <section className="fn-card p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-[var(--fn-accent)]" />
-            <h2 className="fn-serif text-2xl font-medium">Best shots &amp; contact sheet PDF</h2>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={!backendOnline || !activeRunId}
-              onClick={async () => {
-                if (!activeRunId) return;
-                const res = await backendApi.bestShots(activeRunId);
-                setBestShots(res.best_shots);
-              }}
-              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
-            >
-              Rank best shots
-            </button>
-            <input
-              type="text"
-              value={pdfTitle}
-              onChange={(e) => setPdfTitle(e.target.value)}
-              placeholder="PDF title"
-              className="flex-1 min-w-[140px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-1.5 text-xs"
-            />
-            <button
-              type="button"
-              disabled={!backendOnline}
-              onClick={handleContactSheetPdf}
-              className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <FileText className="w-3.5 h-3.5" /> Export PDF
-            </button>
-          </div>
-          {bestShots.length > 0 && (
-            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
-              {bestShots.map((b) =>
-                b.best_shot ? (
-                  <div key={b.cluster_id} className="border border-[var(--fn-border)] p-1">
-                    <img
-                      src={mediaUrl(b.best_shot.photo_path)}
-                      alt={b.name}
-                      className="aspect-[4/5] object-cover w-full"
-                    />
-                    <p className="text-[11px] font-medium truncate mt-1">{b.name}</p>
-                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
-                      Score {b.best_shot.quality_score.toFixed(2)}
-                    </p>
-                  </div>
-                ) : null
-              )}
             </div>
           )}
         </section>
@@ -554,10 +725,14 @@ export function ExtrasView({
               disabled={!backendOnline || !activeRunId || !selectedPersonId || !renameText.trim()}
               onClick={async () => {
                 if (!activeRunId || !selectedPersonId) return;
-                const res = await backendApi.renameCluster(activeRunId, selectedPersonId, renameText.trim());
-                onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
-                setRenameText('');
-                setNotice('Renamed person.');
+                try {
+                  const res = await backendApi.renameCluster(activeRunId, selectedPersonId, renameText.trim());
+                  onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
+                  setRenameText('');
+                  setNotice('Renamed person.');
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Rename failed.');
+                }
               }}
               className="px-3 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] font-medium disabled:opacity-40 cursor-pointer"
             >
@@ -595,9 +770,13 @@ export function ExtrasView({
               disabled={!backendOnline || !activeRunId || !mergeTarget || !mergeSource}
               onClick={async () => {
                 if (!activeRunId) return;
-                const res = await backendApi.mergeClusters(activeRunId, mergeTarget, mergeSource);
-                onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
-                setNotice('Merged people.');
+                try {
+                  const res = await backendApi.mergeClusters(activeRunId, mergeTarget, mergeSource);
+                  onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
+                  setNotice('Merged people.');
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Merge failed.');
+                }
               }}
               className="px-3 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] font-medium disabled:opacity-40 cursor-pointer"
             >
@@ -610,20 +789,24 @@ export function ExtrasView({
             disabled={!backendOnline || !activeRunId || clusters.length === 0}
             onClick={async () => {
               if (!activeRunId || clusters.length === 0) return;
-              const target = selectedPersonId || clusters[0].cluster_id;
-              const saved = await backendApi.saveFile(`${target}_highlight.mp4`, '.mp4');
-              if (!saved.path) return;
-              const out = await backendApi.exportPersonVideo(activeRunId, target, {
-                output_path: saved.path,
-                resolution: '1080p',
-                seconds_per_image: 1.8,
-                fade_seconds: 0.35,
-              });
-              setNotice(`Saved highlight video: ${out.output_path}`);
+              setError(null);
+              try {
+                const target = selectedPersonId || clusters[0].cluster_id;
+                const out = await backendApi.exportPersonVideo(activeRunId, target, {
+                  resolution: '1080p',
+                  seconds_per_image: 1.8,
+                  fade_seconds: 0.35,
+                });
+                const fname = `${sanitizeFilename(target)}_highlight.mp4`;
+                triggerUrlDownload(mediaDownloadUrl(out.output_path), fname);
+                setNotice(`Downloaded highlight video: ${fname}`);
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Highlight video export failed.');
+              }
             }}
             className="w-full py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
           >
-            <Film className="w-3.5 h-3.5" /> Export one-person highlight video
+            <Film className="w-3.5 h-3.5" /> Download one-person highlight video
           </button>
         </section>
       </div>
