@@ -158,7 +158,7 @@ export function SortView({
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
-  const [retryCloseup, setRetryCloseup] = useState(false);
+  const [retryCloseup, setRetryCloseup] = useState(true);
   const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(false);
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -787,13 +787,14 @@ export function SortView({
     setNotice(`Downloaded ${entries.length} photo(s) for ${cluster.name}.`);
   };
 
-  const handleDownloadAllSortedZip = async () => {
+  const handleDownloadAllSortedZip = async (only?: unknown) => {
     if (activeBrowserRun && activeResult) {
       const entries: Array<{ name: string; data: Uint8Array }> = [];
       const addFromList = async (folder: string, ids: string[]) => {
         const clean = sanitizeFolderName(folder);
         const used = new Set<string>();
         for (const pid of ids) {
+          if (only instanceof Set && !only.has(pid)) continue;
           const rec = itemById.get(pid);
           if (!rec) continue;
           let nm = rec.name;
@@ -860,6 +861,11 @@ export function SortView({
 
   const handleDownloadSelectedZip = async () => {
     if (checkedItems.length === 0) return;
+    // After sorting, the selection is downloaded in person folders.
+    if (activeResult && activeBrowserRun) {
+      await handleDownloadAllSortedZip(new Set(checkedItems.map((p) => p.id)));
+      return;
+    }
     const entries = await Promise.all(
       checkedItems.map(async (p) => ({
         name: p.relPath || p.name,
@@ -1173,7 +1179,7 @@ export function SortView({
                   onClick={handleDownloadSelectedZip}
                   className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Download className="w-3.5 h-3.5" /> Download selected (.zip)
+                  <Download className="w-3.5 h-3.5" /> {activeResult ? 'Download selected, sorted (.zip)' : 'Download originals, unsorted (.zip)'}
                 </button>
               )}
               {checkedItems.length === 0 && (
