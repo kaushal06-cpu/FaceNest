@@ -1,3 +1,4 @@
+import { getBrowserRun } from './utils/facenestDb';
 import { useCallback, useEffect, useState } from 'react';
 import { Moon, Sun } from 'lucide-react';
 import { backendApi } from './api/backendClient';
@@ -34,7 +35,9 @@ const TABS: Array<{ id: AppTab; label: string }> = [
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('sort');
+  const [activeTab, setActiveTab] = useState<AppTab>(
+    () => (localStorage.getItem('facenest_tab') as AppTab | null) ?? 'sort'
+  );
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
@@ -59,6 +62,25 @@ export default function App() {
   const [activeResult, setActiveResult] = useState<EngineImportResult | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeBrowserRun, setActiveBrowserRun] = useState<StoredBrowserRun | null>(null);
+
+  // Reopen the last tab and sorted run after a reload or a phone closing the page.
+  useEffect(() => {
+    const rid = localStorage.getItem('facenest_run');
+    if (!rid) return;
+    void getBrowserRun(rid).then((run) => {
+      if (!run) return;
+      setActiveBrowserRun(run);
+      setActiveResult(run.result);
+      setUndoDepth(run.undoStack.length);
+      setActiveRunId(run.id);
+    });
+  }, []);
+  useEffect(() => {
+    localStorage.setItem('facenest_tab', activeTab);
+  }, [activeTab]);
+  useEffect(() => {
+    if (activeRunId) localStorage.setItem('facenest_run', activeRunId);
+  }, [activeRunId]);
   const [undoDepth, setUndoDepth] = useState(0);
 
   // Reopen triggers for Video extraction sessions & Studio exports stored in History
