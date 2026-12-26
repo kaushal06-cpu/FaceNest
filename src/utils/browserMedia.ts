@@ -695,41 +695,63 @@ export async function renderBrowserSlideshowWebM(
 
   const imgs = await Promise.all(blobs.map((b, i) => loadImageElementFromBlob(b, `slide_${i + 1}`)));
   const stream = canvas.captureStream(24);
-  const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+  const hasAudioWanted = Boolean(options.musicFile && (options.musicVolume ?? 0.8) > 0);
+  const mimeCandidates = hasAudioWanted
+    ? [
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4',
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+      ]
+    : [
+        'video/mp4;codecs=avc1.42E01E',
+        'video/mp4',
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm',
+      ];
   const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? 'video/webm';
 
   let audioCtx: AudioContext | null = null;
-  let audioEl: HTMLAudioElement | null = null;
-  let trimTimer: number | null = null;
+  let bufferSource: AudioBufferSourceNode | null = null;
+  let gainNode: GainNode | null = null;
   const musicStart = Math.max(0, options.musicStartSec ?? 0);
   const musicEnd = options.musicEndSec ?? null;
   const musicVol = Math.max(0, Math.min(1, options.musicVolume ?? 0.8));
 
   if (options.musicFile && musicVol > 0) {
     try {
-      audioCtx = new AudioContext();
-            // Phones start audio suspended, which records a silent track.
-      await audioCtx.resume().catch(() => {});
-      audioEl = new Audio(URL.createObjectURL(options.musicFile));
-      audioEl.currentTime = musicStart;
-      audioEl.loop = false;
-      const src = audioCtx.createMediaElementSource(audioEl);
-      const gainNode = audioCtx.createGain();
-      gainNode.gain.value = musicVol;
-      const dest = audioCtx.createMediaStreamDestination();
-      src.connect(gainNode);
-      gainNode.connect(dest);
-      for (const track of dest.stream.getAudioTracks()) stream.addTrack(track);
-      await audioEl.play().catch(() => {});
-      trimTimer = window.setInterval(() => {
-        if (!audioEl) return;
-        const limit = musicEnd !== null && musicEnd > musicStart ? musicEnd : audioEl.duration;
-        if (Number.isFinite(limit) && limit > musicStart && audioEl.currentTime >= limit) {
-          audioEl.currentTime = musicStart;
-        }
-      }, 150);
+      const AudioCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtor) {
+        audioCtx = new AudioCtor();
+        // Mobile browsers start AudioContext suspended until resumed inside user gesture chain
+        await audioCtx.resume().catch(() => {});
+        const rawBytes = await options.musicFile.arrayBuffer();
+        const audioBuffer = await audioCtx.decodeAudioData(rawBytes.slice(0));
+        const dest = audioCtx.createMediaStreamDestination();
+        gainNode = audioCtx.createGain();
+        gainNode.gain.value = musicVol;
+        gainNode.connect(dest);
+
+        bufferSource = audioCtx.createBufferSource();
+        bufferSource.buffer = audioBuffer;
+        const clampedStart = Math.min(musicStart, Math.max(0, audioBuffer.duration - 0.1));
+        const clampedEnd =
+          musicEnd !== null && musicEnd > clampedStart
+            ? Math.min(musicEnd, audioBuffer.duration)
+            : audioBuffer.duration;
+        bufferSource.loop = true;
+        bufferSource.loopStart = clampedStart;
+        bufferSource.loopEnd = Math.max(clampedStart + 0.1, clampedEnd);
+        bufferSource.connect(gainNode);
+        for (const track of dest.stream.getAudioTracks()) stream.addTrack(track);
+        bufferSource.start(0, clampedStart);
+      }
     } catch {
-      // Proceed silently without audio if blocked
+      // Proceed without audio only if decoding truly fails
     }
   }
 
@@ -768,7 +790,9 @@ export async function renderBrowserSlideshowWebM(
         break;
       }
       if (options.waitIfPaused) {
-        audioEl?.pause();
+        if (audioCtx && audioCtx.state === 'running') {
+          await audioCtx.suspend().catch(() => {});
+        }
         if (recorder.state === 'recording') recorder.pause();
         await options.waitIfPaused();
         if (options.shouldCancel?.()) {
@@ -776,7 +800,9 @@ export async function renderBrowserSlideshowWebM(
           break;
         }
         if (recorder.state === 'paused') recorder.resume();
-        void audioEl?.play().catch(() => {});
+        if (audioCtx && audioCtx.state === 'suspended') {
+          await audioCtx.resume().catch(() => {});
+        }
       }
 
       const img = imgs[i];
@@ -809,11 +835,13 @@ export async function renderBrowserSlideshowWebM(
       }
     }
   } finally {
-    if (trimTimer !== null) window.clearInterval(trimTimer);
     if (recorder.state !== 'inactive') recorder.stop();
-    if (audioEl) {
-      audioEl.pause();
-      URL.revokeObjectURL(audioEl.src);
+    try {
+      bufferSource?.stop();
+      bufferSource?.disconnect();
+      gainNode?.disconnect();
+    } catch {
+      // ignore already stopped
     }
     if (audioCtx) {
       await audioCtx.close().catch(() => {});

@@ -170,7 +170,7 @@ test('computeRecommendedWorkers respects WebGPU, memory, cores, and high-accurac
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: true }), 2);
 });
 
-test('average-link sends blurry ambiguous face between two close clusters to Unclear', async () => {
+test('average-link sends blurry ambiguous face between two close clusters to Review', async () => {
   const { clusterByAverageLink } = await import('./facenestEngine');
   const vec = (a: number, b: number) => {
     const n = Math.hypot(a, b);

@@ -103,20 +103,27 @@ export interface SortDraftRecord {
   includeGroupInPersonZip: boolean;
   checkedIds: string[];
   items: DraftSortItem[];
-  // Partial job checkpoint for resume after reload
-  pendingJob?: {
-    runId: string;
-    total: number;
-    completedIds: string[];
-    allFaces: EngineFaceObservation[];
-    noFacePaths: string[];
-    unreadableFiles: Array<{ path: string; reason: string }>;
-    storedItems: StoredRunItem[];
-    thumbnails: string[];
-    elapsedBeforeMs: number;
-    cacheHits: number;
-    faceSeq: number;
-  } | null;
+  pendingJob?: SortJobCheckpointPayload | null;
+}
+
+export interface SortJobCheckpointPayload {
+  runId: string;
+  total: number;
+  completedIds: string[];
+  allFaces: EngineFaceObservation[];
+  noFacePaths: string[];
+  unreadableFiles: Array<{ path: string; reason: string }>;
+  storedItems: StoredRunItem[];
+  thumbnails: string[];
+  elapsedBeforeMs: number;
+  cacheHits: number;
+  faceSeq: number;
+}
+
+export interface SortJobCheckpointRecord {
+  id: 'sort_job_checkpoint';
+  updatedAt: number;
+  pendingJob: SortJobCheckpointPayload;
 }
 
 export interface VideoDraftRecord {
@@ -142,6 +149,7 @@ export interface VideoDraftRecord {
     sizeBytes: number;
   }>;
   sourceBlob?: Blob | null;
+  opfsFileKey?: string | null;
 }
 
 export interface MediaHistoryRecord {
@@ -159,6 +167,7 @@ export interface MediaHistoryRecord {
   mimeType?: string;
   blob?: Blob; // for Studio WebM exports (reopen & replay/download)
   thumbnail?: string; // small JPEG data URL
+  opfsFileKey?: string | null;
   videoFramesMeta?: Array<{
     index: number;
     timestampSeconds: number;
@@ -177,8 +186,11 @@ export interface StorageEstimateInfo {
   persistedBytesEstimate: number;
 }
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (cachedDbPromise) return cachedDbPromise;
+  const p = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -199,9 +211,24 @@ function openDb(): Promise<IDBDatabase> {
         db.createObjectStore(STORE_MEDIA_HISTORY, { keyPath: 'id' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('Could not open local browser storage.'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        db.close();
+        if (cachedDbPromise === p) cachedDbPromise = null;
+      };
+      db.onclose = () => {
+        if (cachedDbPromise === p) cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      if (cachedDbPromise === p) cachedDbPromise = null;
+      reject(req.error ?? new Error('Could not open local browser storage.'));
+    };
   });
+  cachedDbPromise = p;
+  return p;
 }
 
 function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
@@ -213,58 +240,46 @@ function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
 
 export async function saveBrowserRun(run: StoredBrowserRun): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_RUNS, 'readwrite');
-    tx.objectStore(STORE_RUNS).put(run);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save run in browser storage.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_RUNS, 'readwrite');
+  tx.objectStore(STORE_RUNS).put(run);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to save run in browser storage.'));
+  });
 }
 
 export async function getBrowserRun(id: string): Promise<StoredBrowserRun | null> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_RUNS, 'readonly');
-    const val = await reqToPromise(tx.objectStore(STORE_RUNS).get(id));
-    return (val as StoredBrowserRun | undefined) ?? null;
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_RUNS, 'readonly');
+  const val = await reqToPromise(tx.objectStore(STORE_RUNS).get(id));
+  return (val as StoredBrowserRun | undefined) ?? null;
 }
 
 export async function listBrowserRunSummaries(): Promise<StoredBrowserRunSummary[]> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_RUNS, 'readonly');
-    const all = (await reqToPromise(tx.objectStore(STORE_RUNS).getAll())) as StoredBrowserRun[];
-    return all
-      .map((r) => ({
-        id: r.id,
-        name: r.name,
-        runType: r.runType,
-        sourceLabel: r.sourceLabel,
-        createdAt: r.createdAt,
-        matchThreshold: r.matchThreshold,
-        provider: r.provider,
-        elapsedSeconds: r.elapsedSeconds,
-        imagesPerSec: r.imagesPerSec,
-        cacheHits: r.cacheHits,
-        totalItems: r.result.total_images_scanned,
-        peopleCount: r.result.clusters.length,
-        reviewCount: r.result.review_paths?.length ?? r.result.review_faces.length,
-        noFaceCount: r.result.no_face_paths.length,
-        unreadableCount: r.result.unreadable_files.length,
-        storageBytes: r.items.reduce((acc, it) => acc + (it.blob?.size ?? it.sizeBytes ?? 0), 0),
-        thumbnails: r.thumbnails ?? [],
-      }))
-      .sort((a, b) => b.createdAt - a.createdAt);
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_RUNS, 'readonly');
+  const all = (await reqToPromise(tx.objectStore(STORE_RUNS).getAll())) as StoredBrowserRun[];
+  return all
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      runType: r.runType,
+      sourceLabel: r.sourceLabel,
+      createdAt: r.createdAt,
+      matchThreshold: r.matchThreshold,
+      provider: r.provider,
+      elapsedSeconds: r.elapsedSeconds,
+      imagesPerSec: r.imagesPerSec,
+      cacheHits: r.cacheHits,
+      totalItems: r.result.total_images_scanned,
+      peopleCount: r.result.clusters.length,
+      reviewCount: r.result.review_paths?.length ?? r.result.review_faces.length,
+      noFaceCount: r.result.no_face_paths.length,
+      unreadableCount: r.result.unreadable_files.length,
+      storageBytes: r.items.reduce((acc, it) => acc + (it.blob?.size ?? it.sizeBytes ?? 0), 0),
+      thumbnails: r.thumbnails ?? [],
+    }))
+    .sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export async function renameBrowserRun(id: string, newName: string): Promise<void> {
@@ -276,69 +291,49 @@ export async function renameBrowserRun(id: string, newName: string): Promise<voi
 
 export async function deleteBrowserRun(id: string): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_RUNS, 'readwrite');
-    tx.objectStore(STORE_RUNS).delete(id);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to delete run.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_RUNS, 'readwrite');
+  tx.objectStore(STORE_RUNS).delete(id);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to delete run.'));
+  });
 }
 
 export async function getCachedFaces(key: string): Promise<CachedFaceRecord | null> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_CACHE, 'readonly');
-    const val = await reqToPromise(tx.objectStore(STORE_CACHE).get(key));
-    return (val as CachedFaceRecord | undefined) ?? null;
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_CACHE, 'readonly');
+  const val = await reqToPromise(tx.objectStore(STORE_CACHE).get(key));
+  return (val as CachedFaceRecord | undefined) ?? null;
 }
 
 export async function setCachedFaces(record: CachedFaceRecord): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_CACHE, 'readwrite');
-    tx.objectStore(STORE_CACHE).put(record);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to cache photo data.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_CACHE, 'readwrite');
+  tx.objectStore(STORE_CACHE).put(record);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to cache photo data.'));
+  });
 }
 
 export async function clearFaceCache(): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_CACHE, 'readwrite');
-    tx.objectStore(STORE_CACHE).clear();
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear cache.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_CACHE, 'readwrite');
+  tx.objectStore(STORE_CACHE).clear();
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to clear cache.'));
+  });
 }
 
 export async function saveVideoFrameBlob(record: StoredVideoFrameRecord): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_VIDEO_FRAMES, 'readwrite');
-    tx.objectStore(STORE_VIDEO_FRAMES).put(record);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save video frame.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_VIDEO_FRAMES, 'readwrite');
+  tx.objectStore(STORE_VIDEO_FRAMES).put(record);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to save video frame.'));
+  });
 }
 
 export async function getVideoFrameBlob(
@@ -346,113 +341,89 @@ export async function getVideoFrameBlob(
   index: number
 ): Promise<StoredVideoFrameRecord | null> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_VIDEO_FRAMES, 'readonly');
-    const val = await reqToPromise(tx.objectStore(STORE_VIDEO_FRAMES).get(`${videoRunId}:${index}`));
-    return (val as StoredVideoFrameRecord | undefined) ?? null;
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_VIDEO_FRAMES, 'readonly');
+  const val = await reqToPromise(tx.objectStore(STORE_VIDEO_FRAMES).get(`${videoRunId}:${index}`));
+  return (val as StoredVideoFrameRecord | undefined) ?? null;
 }
 
 export async function clearVideoRunFrames(videoRunId: string): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_VIDEO_FRAMES, 'readwrite');
-    const idx = tx.objectStore(STORE_VIDEO_FRAMES).index('by_run');
-    const keys = await reqToPromise(idx.getAllKeys(videoRunId));
-    for (const k of keys) tx.objectStore(STORE_VIDEO_FRAMES).delete(k);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear video frames.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_VIDEO_FRAMES, 'readwrite');
+  const idx = tx.objectStore(STORE_VIDEO_FRAMES).index('by_run');
+  const keys = await reqToPromise(idx.getAllKeys(videoRunId));
+  for (const k of keys) tx.objectStore(STORE_VIDEO_FRAMES).delete(k);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to clear video frames.'));
+  });
 }
 
-export async function saveDraftRecord(record: SortDraftRecord | VideoDraftRecord): Promise<void> {
+export async function saveDraftRecord(
+  record: SortDraftRecord | VideoDraftRecord | SortJobCheckpointRecord
+): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_DRAFTS, 'readwrite');
-    tx.objectStore(STORE_DRAFTS).put(record);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save session draft.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_DRAFTS, 'readwrite');
+  tx.objectStore(STORE_DRAFTS).put(record);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to save session draft.'));
+  });
 }
 
-export async function getDraftRecord<T extends SortDraftRecord | VideoDraftRecord>(
-  id: T['id']
-): Promise<T | null> {
+export async function getDraftRecord<
+  T extends SortDraftRecord | VideoDraftRecord | SortJobCheckpointRecord,
+>(id: T['id']): Promise<T | null> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_DRAFTS, 'readonly');
-    const val = await reqToPromise(tx.objectStore(STORE_DRAFTS).get(id));
-    return (val as T | undefined) ?? null;
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_DRAFTS, 'readonly');
+  const val = await reqToPromise(tx.objectStore(STORE_DRAFTS).get(id));
+  return (val as T | undefined) ?? null;
 }
 
-export async function deleteDraftRecord(id: 'sort_draft' | 'video_draft'): Promise<void> {
+export async function deleteDraftRecord(
+  id: 'sort_draft' | 'video_draft' | 'sort_job_checkpoint'
+): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_DRAFTS, 'readwrite');
-    tx.objectStore(STORE_DRAFTS).delete(id);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear draft.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_DRAFTS, 'readwrite');
+  tx.objectStore(STORE_DRAFTS).delete(id);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to clear draft.'));
+  });
 }
 
 export async function saveMediaHistoryEntry(entry: MediaHistoryRecord): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_MEDIA_HISTORY, 'readwrite');
-    tx.objectStore(STORE_MEDIA_HISTORY).put(entry);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to save item to history.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_MEDIA_HISTORY, 'readwrite');
+  tx.objectStore(STORE_MEDIA_HISTORY).put(entry);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to save item to history.'));
+  });
 }
 
 export async function listMediaHistoryEntries(): Promise<MediaHistoryRecord[]> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_MEDIA_HISTORY, 'readonly');
-    const all = (await reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).getAll())) as MediaHistoryRecord[];
-    return all.sort((a, b) => b.createdAt - a.createdAt);
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_MEDIA_HISTORY, 'readonly');
+  const all = (await reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).getAll())) as MediaHistoryRecord[];
+  return all.sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export async function getMediaHistoryEntry(id: string): Promise<MediaHistoryRecord | null> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_MEDIA_HISTORY, 'readonly');
-    const val = await reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).get(id));
-    return (val as MediaHistoryRecord | undefined) ?? null;
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_MEDIA_HISTORY, 'readonly');
+  const val = await reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).get(id));
+  return (val as MediaHistoryRecord | undefined) ?? null;
 }
 
 export async function renameMediaHistoryEntry(id: string, title: string): Promise<void> {
   const entry = await getMediaHistoryEntry(id);
   if (!entry) return;
-  entry.title = title.trim() || entry.title;
+  entry.title = title.trim() || existingTitle(entry.title);
   await saveMediaHistoryEntry(entry);
+}
+
+function existingTitle(t: string): string {
+  return t;
 }
 
 export async function deleteMediaHistoryEntry(id: string): Promise<void> {
@@ -461,16 +432,12 @@ export async function deleteMediaHistoryEntry(id: string): Promise<void> {
     await clearVideoRunFrames(entry.videoRunId).catch(() => {});
   }
   const db = await openDb();
-  try {
-    const tx = db.transaction(STORE_MEDIA_HISTORY, 'readwrite');
-    tx.objectStore(STORE_MEDIA_HISTORY).delete(id);
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to delete history entry.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(STORE_MEDIA_HISTORY, 'readwrite');
+  tx.objectStore(STORE_MEDIA_HISTORY).delete(id);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to delete history entry.'));
+  });
 }
 
 export async function getStorageEstimateInfo(): Promise<StorageEstimateInfo> {
@@ -486,50 +453,42 @@ export async function getStorageEstimateInfo(): Promise<StorageEstimateInfo> {
     }
   }
   const db = await openDb();
-  try {
-    const tx = db.transaction(
-      [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_MEDIA_HISTORY],
-      'readonly'
-    );
-    const [runsCount, cacheCount, videoFramesCount, mediaHistoryCount] = await Promise.all([
-      reqToPromise(tx.objectStore(STORE_RUNS).count()),
-      reqToPromise(tx.objectStore(STORE_CACHE).count()),
-      reqToPromise(tx.objectStore(STORE_VIDEO_FRAMES).count()),
-      reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).count()),
-    ]);
-    return {
-      usedBytes,
-      quotaBytes,
-      runsCount,
-      cacheCount,
-      videoFramesCount,
-      mediaHistoryCount,
-      persistedBytesEstimate: usedBytes,
-    };
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(
+    [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_MEDIA_HISTORY],
+    'readonly'
+  );
+  const [runsCount, cacheCount, videoFramesCount, mediaHistoryCount] = await Promise.all([
+    reqToPromise(tx.objectStore(STORE_RUNS).count()),
+    reqToPromise(tx.objectStore(STORE_CACHE).count()),
+    reqToPromise(tx.objectStore(STORE_VIDEO_FRAMES).count()),
+    reqToPromise(tx.objectStore(STORE_MEDIA_HISTORY).count()),
+  ]);
+  return {
+    usedBytes,
+    quotaBytes,
+    runsCount,
+    cacheCount,
+    videoFramesCount,
+    mediaHistoryCount,
+    persistedBytesEstimate: usedBytes,
+  };
 }
 
 export async function clearAllBrowserData(): Promise<void> {
   const db = await openDb();
-  try {
-    const tx = db.transaction(
-      [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_DRAFTS, STORE_MEDIA_HISTORY],
-      'readwrite'
-    );
-    tx.objectStore(STORE_RUNS).clear();
-    tx.objectStore(STORE_CACHE).clear();
-    tx.objectStore(STORE_VIDEO_FRAMES).clear();
-    tx.objectStore(STORE_DRAFTS).clear();
-    tx.objectStore(STORE_MEDIA_HISTORY).clear();
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear saved browser data.'));
-    });
-  } finally {
-    db.close();
-  }
+  const tx = db.transaction(
+    [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_DRAFTS, STORE_MEDIA_HISTORY],
+    'readwrite'
+  );
+  tx.objectStore(STORE_RUNS).clear();
+  tx.objectStore(STORE_CACHE).clear();
+  tx.objectStore(STORE_VIDEO_FRAMES).clear();
+  tx.objectStore(STORE_DRAFTS).clear();
+  tx.objectStore(STORE_MEDIA_HISTORY).clear();
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to clear saved browser data.'));
+  });
 }
 
 export async function makeThumbnailDataUrl(blob: Blob, maxEdge = 128): Promise<string> {

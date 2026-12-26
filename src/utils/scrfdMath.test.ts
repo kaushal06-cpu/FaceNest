@@ -245,3 +245,21 @@ test('crowd tiled detection remaps and deduplicates 100, 500, and 1200 synthetic
   }
 });
 
+test('royaltyFreeTracks provides 15 CC0 tracks with search and category filtering', async () => {
+  const { ROYALTY_FREE_TRACKS, filterRoyaltyFreeTracks } = await import('../data/royaltyFreeTracks');
+  assert.equal(ROYALTY_FREE_TRACKS.length, 15);
+  const ids = new Set<string>();
+  for (const t of ROYALTY_FREE_TRACKS) {
+    assert.ok(!ids.has(t.id), `duplicate track id ${t.id}`);
+    ids.add(t.id);
+    assert.ok(t.licenseName.includes('CC0'), `missing CC0 license on ${t.id}`);
+    assert.ok(t.licenseUrl.startsWith('https://'), `missing license URL on ${t.id}`);
+    assert.ok(t.assetPath.startsWith('audio/') && t.assetPath.endsWith('.mp3'));
+    assert.ok(t.durationSeconds > 0);
+  }
+  assert.equal(filterRoyaltyFreeTracks('', 'All').length, 15);
+  assert.ok(filterRoyaltyFreeTracks('piano', 'All').some((t) => t.id === 'candlelight_piano'));
+  assert.ok(filterRoyaltyFreeTracks('', 'Calm').every((t) => t.category === 'Calm'));
+  assert.equal(filterRoyaltyFreeTracks('nonexistent-xyz-query', 'All').length, 0);
+});
+

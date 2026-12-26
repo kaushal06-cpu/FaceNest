@@ -58,6 +58,13 @@ import {
   verifyFileIsReadable,
 } from '../utils/ffmpegWasmExtractor';
 import { estimateVideoExtraction, estimateVideoFrameCount, formatDuration } from '../utils/scrfdMath';
+import {
+  copyFileToOpfsChunked,
+  deleteOpfsFile,
+  getAvailableStorageBytes,
+  isOpfsSupported,
+  readFileFromOpfs,
+} from '../utils/opfsStorage';
 
 interface VideoExtractViewProps {
   health: BackendHealth | null;
@@ -145,6 +152,10 @@ export function VideoExtractView({
   const lastFlushMsRef = useRef(0);
   const draftLoadedRef = useRef(false);
   const currentHistoryIdRef = useRef<string | null>(null);
+  const opfsFileKeyRef = useRef<string | null>(null);
+  const [opfsCopyProgress, setOpfsCopyProgress] = useState<{ copied: number; total: number } | null>(null);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [hasOpfsCopy, setHasOpfsCopy] = useState(false);
 
   const setPausedState = (next: boolean) => {
     pausedRef.current = next;
@@ -212,10 +223,22 @@ export function VideoExtractView({
             durationSeconds: draft.durationSeconds,
             estimatedSourceFps: draft.fps || 30,
           });
-          if (draft.sourceBlob) {
-            const restoredFile = new File([draft.sourceBlob], draft.videoName, {
+          let restoredFile: File | null = null;
+          if (draft.opfsFileKey) {
+            opfsFileKeyRef.current = draft.opfsFileKey;
+            restoredFile = await readFileFromOpfs(
+              draft.opfsFileKey,
+              draft.videoName,
+              draft.videoMime || 'video/mp4'
+            );
+            if (restoredFile) setHasOpfsCopy(true);
+          }
+          if (!restoredFile && draft.sourceBlob) {
+            restoredFile = new File([draft.sourceBlob], draft.videoName, {
               type: draft.videoMime || 'video/mp4',
             });
+          }
+          if (restoredFile) {
             setVideoFile(restoredFile);
             if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
             const url = URL.createObjectURL(restoredFile);
@@ -225,7 +248,7 @@ export function VideoExtractView({
           const incomplete = draft.completedCount < draft.expectedTotal;
           setNotice(
             incomplete
-              ? `Restored ${draft.completedCount.toLocaleString()} / ~${draft.expectedTotal.toLocaleString()} saved frame(s) from "${draft.videoName}" (up to ${draft.lastTimestampSeconds.toFixed(1)}s). Tap Resume to continue.`
+              ? `Restored ${draft.completedCount.toLocaleString()} / ~${draft.expectedTotal.toLocaleString()} saved frame(s) from "${draft.videoName}" (up to ${draft.lastTimestampSeconds.toFixed(1)}s). ${restoredFile ? 'Tap Resume to continue right from where it stopped.' : 'Re-pick the video file to resume.'}`
               : `Restored ${draft.completedCount.toLocaleString()} extracted frame(s) from "${draft.videoName}".`
           );
         }
@@ -279,6 +302,22 @@ export function VideoExtractView({
         durationSeconds: reopenEntry.durationSeconds || 0,
         estimatedSourceFps: reopenEntry.fps || 30,
       });
+      if (reopenEntry.opfsFileKey) {
+        const storedFile = await readFileFromOpfs(
+          reopenEntry.opfsFileKey,
+          reopenEntry.title,
+          reopenEntry.mimeType || 'video/mp4'
+        );
+        if (storedFile && active) {
+          opfsFileKeyRef.current = reopenEntry.opfsFileKey;
+          setHasOpfsCopy(true);
+          setVideoFile(storedFile);
+          if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+          const url = URL.createObjectURL(storedFile);
+          previewUrlRef.current = url;
+          setVideoPreviewUrl(url);
+        }
+      }
       setNotice(
         `Reopened "${reopenEntry.title}" with ${metas.length.toLocaleString()} saved frame(s) from History.`
       );
@@ -562,7 +601,8 @@ export function VideoExtractView({
     lastTs: number
   ) => {
     try {
-      const storeBlob = file.size <= MAX_DRAFT_SOURCE_BLOB_BYTES ? file : null;
+      // Prefer OPFS copy so reloads/History resume even huge 10-90 min videos without "could not read".
+      const storeBlob = !opfsFileKeyRef.current && file.size <= MAX_DRAFT_SOURCE_BLOB_BYTES ? file : null;
       const draft: VideoDraftRecord = {
         id: 'video_draft',
         updatedAt: Date.now(),
@@ -581,6 +621,7 @@ export function VideoExtractView({
         lastTimestampSeconds: lastTs,
         frameMetas: metasRef.current,
         sourceBlob: storeBlob,
+        opfsFileKey: opfsFileKeyRef.current,
       };
       await saveDraftRecord(draft);
       setSavedDraft(draft);
@@ -619,6 +660,7 @@ export function VideoExtractView({
       mode,
       fps: browserFps,
       thumbnail: thumb,
+      opfsFileKey: opfsFileKeyRef.current,
       videoFramesMeta: metas,
     });
     onVideoSavedToHistory?.();
@@ -646,9 +688,62 @@ export function VideoExtractView({
 
     activeRunIdRef.current = nextRunId;
     setVideoRunId(nextRunId);
+    setStorageWarning(null);
     setExtracting(true);
     setPausedState(false);
     cancelExtractRef.current = false;
+
+    // Check available device storage before copying into OPFS & saving frames
+    const estFramesBytes = extractionEstimate?.estimatedStorageBytes ?? 0;
+    const estInfo = await getAvailableStorageBytes();
+    if (estInfo) {
+      setFreeStorageBytes(estInfo.freeBytes);
+      const neededWithVideo = estFramesBytes + (opfsFileKeyRef.current ? 0 : videoFile.size);
+      if (estInfo.freeBytes > 0 && neededWithVideo > estInfo.freeBytes * 0.9) {
+        setStorageWarning(
+          `Storage is tight: this video plus ~${formatBytes(estFramesBytes)} of frames needs ~${formatBytes(neededWithVideo)}, with ~${formatBytes(estInfo.freeBytes)} free. Use 1 frame/sec or 480 px if saving stops early.`
+        );
+      }
+    }
+
+    // Copy source video into OPFS in 4 MB chunks if supported and enough space exists
+    if (!opfsFileKeyRef.current && isOpfsSupported()) {
+      const hasRoomForVideo = !estInfo || estInfo.freeBytes === 0 || videoFile.size < estInfo.freeBytes * 0.85;
+      if (hasRoomForVideo) {
+        try {
+          setDecoderLabel('Saving safe local copy for resume');
+          setDecoderStatus('Copying video into private browser storage (OPFS) in small chunks...');
+          const key = await copyFileToOpfsChunked(
+            nextRunId,
+            videoFile,
+            (copied, total) => setOpfsCopyProgress({ copied, total }),
+            () => cancelExtractRef.current
+          );
+          opfsFileKeyRef.current = key;
+          setHasOpfsCopy(true);
+          setOpfsCopyProgress(null);
+        } catch (copyErr) {
+          setOpfsCopyProgress(null);
+          if (!cancelExtractRef.current) {
+            setStorageWarning(
+              `Could not store a full offline copy in OPFS (${copyErr instanceof Error ? copyErr.message : 'storage full'}). Extraction will still run directly from the file you picked.`
+            );
+          }
+        }
+      } else {
+        setStorageWarning(
+          `Not enough free browser storage to keep a private OPFS copy (${formatBytes(videoFile.size)} video, ~${formatBytes(estInfo.freeBytes)} free). Extraction will still stream directly from the file; keep it available if you reload.`
+        );
+      }
+    }
+
+    if (cancelExtractRef.current) {
+      setExtracting(false);
+      setDecoderLabel(null);
+      setDecoderStatus(null);
+      return;
+    }
+
     const t0 = performance.now();
     let lastTs = startTimeSeconds;
     const preferred =
@@ -834,19 +929,29 @@ export function VideoExtractView({
     cancelExtractRef.current = true;
     setPausedState(false);
     const draftRunId = savedDraft?.videoRunId ?? null;
+    const oldOpfsKey = savedDraft?.opfsFileKey ?? opfsFileKeyRef.current;
     await deleteDraftRecord('video_draft').catch(() => {});
+    if (oldOpfsKey) await deleteOpfsFile(oldOpfsKey).catch(() => {});
+    opfsFileKeyRef.current = null;
+    setHasOpfsCopy(false);
+    setStorageWarning(null);
     setSavedDraft(null);
     await resetFrames(draftRunId ?? videoRunId, true);
     setVideoRunId(null);
     activeRunIdRef.current = null;
-    setNotice('Cleared saved video draft.');
+    setNotice('Cleared saved video draft and private copy.');
   };
 
   const handleDeleteTemporaryData = async () => {
     cancelExtractRef.current = true;
     setPausedState(false);
     const targetRunId = videoRunId ?? savedDraft?.videoRunId ?? null;
+    const oldOpfsKey = savedDraft?.opfsFileKey ?? opfsFileKeyRef.current;
     await deleteDraftRecord('video_draft').catch(() => {});
+    if (oldOpfsKey) await deleteOpfsFile(oldOpfsKey).catch(() => {});
+    opfsFileKeyRef.current = null;
+    setHasOpfsCopy(false);
+    setStorageWarning(null);
     setSavedDraft(null);
     if (targetRunId) {
       await clearVideoRunFrames(targetRunId).catch(() => {});
@@ -854,7 +959,7 @@ export function VideoExtractView({
     await resetFrames(null, true);
     setVideoRunId(null);
     activeRunIdRef.current = null;
-    setNotice('Deleted temporary frames and freed local browser storage.');
+    setNotice('Deleted temporary frames and OPFS copy to free browser storage.');
   };
 
   const totalZipBatches = Math.max(1, Math.ceil(frameMetas.length / ZIP_BATCH_SIZE));
@@ -1256,6 +1361,23 @@ export function VideoExtractView({
           </div>
         )}
 
+        {storageWarning && (
+          <div className="border-l-2 border-amber-500 bg-[var(--fn-surface)] px-4 py-3 text-xs leading-relaxed">
+            {storageWarning}
+          </div>
+        )}
+        {opfsCopyProgress && (
+          <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-xs tabular-nums">
+            Saving private local copy (OPFS): {formatBytes(opfsCopyProgress.copied)} /{' '}
+            {formatBytes(opfsCopyProgress.total)} (
+            {Math.round((opfsCopyProgress.copied / Math.max(1, opfsCopyProgress.total)) * 100)}%)
+          </div>
+        )}
+        {hasOpfsCopy && !opfsCopyProgress && (
+          <p className="text-[11px] text-[var(--fn-muted)]">
+            A private device copy is stored in OPFS so History &amp; reloads can resume cleanly from the last second.
+          </p>
+        )}
         {error && (
           <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <span>{error}</span>
@@ -1418,7 +1540,7 @@ export function VideoExtractView({
                 >
                   <div className="relative aspect-video bg-[var(--fn-surface)] overflow-hidden flex items-center justify-center">
                     {thumbUrl ? (
-                      <img loading="lazy" decoding="async" src={thumbUrl} alt={frame.name} className="w-full h-full object-cover" />
+                      <img decoding="async" src={thumbUrl} alt={frame.name} className="w-full h-full object-cover" />
                     ) : (
                       <span className="text-[10px] text-[var(--fn-muted)]">...</span>
                     )}
@@ -1478,7 +1600,7 @@ export function VideoExtractView({
               <ChevronLeft className="w-5 h-5" />
             </button>
             {viewerUrl ? (
-              <img loading="lazy" decoding="async"
+              <img decoding="async"
                 src={viewerUrl}
                 alt={viewerMeta.name}
                 className="max-h-[80vh] max-w-full object-contain"

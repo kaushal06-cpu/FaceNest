@@ -56,6 +56,7 @@ import {
   getStorageEstimateInfo,
   saveDraftRecord,
   type SortDraftRecord,
+  type SortJobCheckpointRecord,
   type StorageEstimateInfo,
   type StoredBrowserRun,
 } from '../utils/facenestDb';
@@ -173,7 +174,6 @@ export function SortView({
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
-  const [highAccuracy, setHighAccuracy] = useState(false);
   const [crowdMode, setCrowdMode] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(true);
   const [savedCorrectionsCount, setSavedCorrectionsCount] = useState(() => countClusteringConstraints());
@@ -213,7 +213,13 @@ export function SortView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
+  const [selectedClusterId, setSelectedClusterId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('facenest_selected_cluster') || null;
+    } catch {
+      return null;
+    }
+  });
   const [renameDraft, setRenameDraft] = useState('');
   const [showMergePicker, setShowMergePicker] = useState(false);
   const [suspiciousFlags, setSuspiciousFlags] = useState<SuspiciousMatchFlag[] | null>(null);
@@ -242,9 +248,16 @@ export function SortView({
   useEffect(() => {
     void refreshStorage();
     void checkOfflineReady().then(setOfflineStatus);
-    void getDraftRecord<SortDraftRecord>('sort_draft').then((draft) => {
+    void Promise.all([
+      getDraftRecord<SortDraftRecord>('sort_draft'),
+      getDraftRecord<SortJobCheckpointRecord>('sort_job_checkpoint'),
+    ]).then(([draft, jobCp]) => {
       if (draft && draft.items.length > 0) {
-        setSavedDraft(draft);
+        const mergedDraft: SortDraftRecord = {
+          ...draft,
+          pendingJob: jobCp?.pendingJob ?? draft.pendingJob ?? null,
+        };
+        setSavedDraft(mergedDraft);
         // Restore settings & items silently so work is never lost after reload
         const restored: PickedSortItem[] = draft.items.map((it) => ({
           id: it.id,
@@ -261,7 +274,6 @@ export function SortView({
         setSourceLabel(draft.sourceLabel);
         setMatchThreshold(draft.matchThreshold);
         setFastMode(draft.fastMode);
-        setHighAccuracy(Boolean(draft.highAccuracy));
         setCrowdMode(Boolean(draft.crowdMode));
         setRetryCloseup(draft.retryCloseup);
         setIncludeGroupInPersonZip(draft.includeGroupInPersonZip);
@@ -297,7 +309,6 @@ export function SortView({
         sourceLabel,
         matchThreshold,
         fastMode,
-        highAccuracy,
         crowdMode,
         retryCloseup,
         includeGroupInPersonZip,
@@ -310,11 +321,20 @@ export function SortView({
           sourcePdfName: p.sourcePdfName,
           blob: p.blob,
         })),
-        pendingJob: savedDraft?.pendingJob ?? null,
+        pendingJob: null,
       }).catch(() => {});
     }, 500);
     return () => window.clearTimeout(t);
-  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, highAccuracy, crowdMode, retryCloseup, includeGroupInPersonZip]);
+  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, crowdMode, retryCloseup, includeGroupInPersonZip]);
+
+  useEffect(() => {
+    try {
+      if (selectedClusterId) localStorage.setItem('facenest_selected_cluster', selectedClusterId);
+      else localStorage.removeItem('facenest_selected_cluster');
+    } catch {
+      // ignore
+    }
+  }, [selectedClusterId]);
 
   useEffect(() => {
     if (activeResult?.match_threshold) {
@@ -323,23 +343,29 @@ export function SortView({
     setSuspiciousFlags(null);
   }, [activeRunId]);
 
-  // StrictMode-safe Object URLs for reopened runs
+  // StrictMode-safe Object URLs for reopened runs — only rebuild when the run or its item list changes,
+  // NOT on rename/merge/split/regroup mutations (prevents blank flashing previews on phones).
   const [runItemUrlMap, setRunItemUrlMap] = useState<Map<string, string>>(() => new Map());
+  const runItemsRef = useRef<StoredBrowserRun['items']>([]);
+  const runItemsSignature = activeBrowserRun
+    ? `${activeBrowserRun.id}:${activeBrowserRun.items.length}:${activeBrowserRun.items[0]?.id ?? ''}`
+    : '';
+  runItemsRef.current = activeBrowserRun?.items ?? [];
 
   useEffect(() => {
-    if (!activeBrowserRun) {
+    if (!runItemsSignature) {
       setRunItemUrlMap(new Map());
       return;
     }
     const map = new Map<string, string>();
-    for (const item of activeBrowserRun.items) {
+    for (const item of runItemsRef.current) {
       map.set(item.id, URL.createObjectURL(item.blob));
     }
     setRunItemUrlMap(map);
     return () => {
       for (const u of map.values()) URL.revokeObjectURL(u);
     };
-  }, [activeBrowserRun]);
+  }, [runItemsSignature]);
 
   const itemById = useMemo(() => {
     const map = new Map<string, { name: string; relPath: string; blob: Blob; previewUrl: string }>();
@@ -599,40 +625,22 @@ export function SortView({
     }));
 
     try {
-      let fallbackWarning: string | null = null;
       const savedRun = await runBrowserFaceSort(inputItems, {
         runType: 'photos',
         sourceLabel: sourceLabel ?? `${inputItems.length} items`,
         matchThreshold,
         fastMode,
-        highAccuracy,
         crowdMode,
         retryCloseup,
         resumeCheckpoint: checkpoint,
         onFallbackNotice: (reason) => {
-          fallbackWarning = reason;
           setError(reason);
         },
         onCheckpoint: async (cp) => {
+          // Write ONLY the lightweight job checkpoint (never rewrite the pickedItems Blob array!)
           await saveDraftRecord({
-            id: 'sort_draft',
+            id: 'sort_job_checkpoint',
             updatedAt: Date.now(),
-            sourceLabel,
-            matchThreshold,
-            fastMode,
-            highAccuracy,
-            crowdMode,
-            retryCloseup,
-            includeGroupInPersonZip,
-            checkedIds: Array.from(checkedIds),
-            items: pickedItems.map((p) => ({
-              id: p.id,
-              name: p.name,
-              relPath: p.relPath,
-              sourceKind: p.sourceKind,
-              sourcePdfName: p.sourcePdfName,
-              blob: p.blob,
-            })),
             pendingJob: cp,
           }).catch(() => {});
         },
@@ -641,41 +649,25 @@ export function SortView({
       });
       wasRunningRef.current = false;
       setSavedDraft(null);
-      await saveDraftRecord({
-        id: 'sort_draft',
-        updatedAt: Date.now(),
-        sourceLabel,
-        matchThreshold,
-        fastMode,
-        highAccuracy,
-        crowdMode,
-        retryCloseup,
-        includeGroupInPersonZip,
-        checkedIds: Array.from(checkedIds),
-        items: pickedItems.map((p) => ({
-          id: p.id,
-          name: p.name,
-          relPath: p.relPath,
-          sourceKind: p.sourceKind,
-          sourcePdfName: p.sourcePdfName,
-          blob: p.blob,
-        })),
-        pendingJob: null,
-      }).catch(() => {});
+      await deleteDraftRecord('sort_job_checkpoint').catch(() => {});
       onBrowserRunReady(savedRun);
       setSelectedClusterId(savedRun.result.clusters[0]?.cluster_id ?? null);
       void refreshStorage();
       setNotice(
-        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · saved to History).` +
-          (fallbackWarning ? ' Used standard model because ResNet-50 was unavailable.' : '')
+        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · saved to History).`
       );
     } catch (err) {
       wasRunningRef.current = false;
       const msg = err instanceof Error ? err.message : 'Sorting failed.';
       if (msg !== 'Sorting cancelled.') setError(msg);
       else {
-        const refreshed = await getDraftRecord<SortDraftRecord>('sort_draft').catch(() => null);
-        if (refreshed?.pendingJob) setSavedDraft(refreshed);
+        const [refreshedDraft, refreshedCp] = await Promise.all([
+          getDraftRecord<SortDraftRecord>('sort_draft').catch(() => null),
+          getDraftRecord<SortJobCheckpointRecord>('sort_job_checkpoint').catch(() => null),
+        ]);
+        if (refreshedDraft && refreshedCp?.pendingJob) {
+          setSavedDraft({ ...refreshedDraft, pendingJob: refreshedCp.pendingJob });
+        }
       }
     }
   };
@@ -817,13 +809,13 @@ export function SortView({
         face_ids: [faceId],
         centroid: face.embedding,
       };
-      applyBrowserMutation('Create person from Unclear face', {
+      applyBrowserMutation('Create person from Review face', {
         ...activeBrowserRun.result,
         clusters: [...activeBrowserRun.result.clusters, newCluster],
         review_faces: remainingReview,
         review_paths: remainingReviewPaths,
       });
-      setNotice(`Created "${newCluster.name}" from Unclear face.`);
+      setNotice(`Created "${newCluster.name}" from Review face.`);
       return;
     }
 
@@ -841,13 +833,13 @@ export function SortView({
         ? { ...c, face_ids: Array.from(new Set([...c.face_ids, faceId])) }
         : c
     );
-    applyBrowserMutation(`Assign Unclear face to ${targetCluster.name}`, {
+    applyBrowserMutation(`Assign Review face to ${targetCluster.name}`, {
       ...activeBrowserRun.result,
       clusters: updatedClusters,
       review_faces: remainingReview,
       review_paths: remainingReviewPaths,
     });
-    setNotice(`Assigned Unclear face to "${targetCluster.name}" and remembered this correction.`);
+    setNotice(`Assigned Review face to "${targetCluster.name}" and remembered this correction.`);
   };
 
   const handleMergeIntoSelected = async (sourceId: string) => {
@@ -969,7 +961,7 @@ export function SortView({
       }
       const reviewIds = (activeResult.review_paths ?? Array.from(new Set(activeResult.review_faces.map((f) => f.photo_path))))
         .filter((p) => !groupPhotoIds.has(p));
-      await addFromList('Unclear', reviewIds);
+      await addFromList('Review', reviewIds);
       await addFromList('No Face', activeResult.no_face_paths);
 
       if (entries.length === 0) {
@@ -1155,7 +1147,10 @@ export function SortView({
               type="button"
               onClick={async () => {
                 setSavedDraft(null);
-                await deleteDraftRecord('sort_draft').catch(() => {});
+                await Promise.all([
+                  deleteDraftRecord('sort_draft').catch(() => {}),
+                  deleteDraftRecord('sort_job_checkpoint').catch(() => {}),
+                ]);
               }}
               className="px-3 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
             >
@@ -1308,20 +1303,6 @@ export function SortView({
                   </span>
                 </span>
               </label>
-              <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
-                <input
-                  type="checkbox"
-                  checked={highAccuracy}
-                  onChange={(e) => setHighAccuracy(e.target.checked)}
-                  className="mt-0.5 accent-[var(--fn-accent)]"
-                />
-                <span>
-                  <span className="font-medium block">High-accuracy mode (ResNet-50)</span>
-                  <span className="text-xs text-[var(--fn-muted)]">
-                    Uses InsightFace w600k_r50 if installed (~167 MB optional split parts). Automatically falls back to the standard model if unavailable.
-                  </span>
-                </span>
-              </label>
               {acceleratorReady && (
                 <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
                   <input
@@ -1403,7 +1384,7 @@ export function SortView({
                       <img
                         src={p.previewUrl}
                         alt={p.name}
-                        loading="lazy"
+                        decoding="async"
                         className="aspect-square w-full object-cover"
                       />
                       {p.sourceKind === 'pdf-page' && (
@@ -1685,7 +1666,7 @@ export function SortView({
                 {activeResult.clusters.length} people across {activeResult.total_images_scanned} items
               </h2>
               <p className="text-xs text-[var(--fn-muted)] mt-1 tabular-nums">
-                Group photos: {groupPhotoIds.size} · Unclear:{' '}
+                Group photos: {groupPhotoIds.size} · Review:{' '}
                 {activeResult.review_paths?.length ?? activeResult.review_faces.length} · No Face:{' '}
                 {activeResult.no_face_paths.length} · Unreadable: {activeResult.unreadable_files.length}
                 {typeof activeResult.images_per_sec === 'number' && activeResult.images_per_sec > 0
@@ -1730,7 +1711,7 @@ export function SortView({
                     }`}
                   >
                     <AlertTriangle className="w-3.5 h-3.5" />
-                    Review Unclear ({activeResult.review_faces.length})
+                    Review ({activeResult.review_faces.length})
                   </button>
                 )}
                 {activeBrowserRun && suggestedMerges.length > 0 && (
@@ -1807,9 +1788,9 @@ export function SortView({
             <div className="fn-card p-5 space-y-5 border-l-2 border-[var(--fn-accent)]">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--fn-border)] pb-3">
                 <div>
-                  <h3 className="fn-serif text-2xl font-medium">Review uncertain matches &amp; Unclear faces</h3>
+                  <h3 className="fn-serif text-2xl font-medium">Review uncertain matches &amp; blurry faces</h3>
                   <p className="text-xs text-[var(--fn-muted)]">
-                    Blurry, tiny, low-confidence, or ambiguous faces stay in Unclear instead of guessing. Assign them once and FaceNest remembers.
+                    Blurry, tiny, low-confidence, or ambiguous faces stay in Review instead of guessing. Assign them once and FaceNest remembers.
                   </p>
                 </div>
                 <button
@@ -1823,7 +1804,7 @@ export function SortView({
 
               <div className="space-y-3">
                 <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)]">
-                  Unclear faces ({activeResult.review_faces.length})
+                  Review faces ({activeResult.review_faces.length})
                 </p>
                 {activeResult.review_faces.length === 0 ? (
                   <p className="text-xs text-[var(--fn-muted)]">No blurry or unclear faces left to review.</p>
@@ -1837,7 +1818,7 @@ export function SortView({
                         <div key={face.face_id} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 text-xs space-y-2">
                           <div className="flex items-center gap-2.5">
                             {src && (
-                              <img loading="lazy" decoding="async" src={src} alt={label} className="w-14 h-14 object-cover shrink-0 border border-[var(--fn-border)]" />
+                              <img decoding="async" src={src} alt={label} className="w-14 h-14 object-cover shrink-0 border border-[var(--fn-border)]" />
                             )}
                             <div className="min-w-0">
                               <p className="font-medium truncate">{label}</p>
@@ -1846,12 +1827,12 @@ export function SortView({
                               </p>
                               <p className="text-[10px] text-[var(--fn-accent)]">
                                 {face.blur_score < 45
-                                  ? 'Blurry face — kept in Unclear'
+                                  ? 'Blurry face — kept in Review'
                                   : face.det_score < 0.55
-                                    ? 'Low confidence — kept in Unclear'
+                                    ? 'Low confidence — kept in Review'
                                     : face.face_size_px < 40
-                                      ? 'Very small face — kept in Unclear'
-                                      : 'Ambiguous match — kept in Unclear'}
+                                      ? 'Very small face — kept in Review'
+                                      : 'Ambiguous match — kept in Review'}
                               </p>
                             </div>
                           </div>
@@ -1894,7 +1875,7 @@ export function SortView({
                       const label = itemById.get(flag.photoPath)?.name || flag.photoPath;
                       return (
                         <div key={`rv-${flag.faceId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
-                          {src && <img loading="lazy" decoding="async" src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
+                          {src && <img decoding="async" src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
                           <div className="min-w-0 flex-1 space-y-1">
                             <p className="font-medium truncate">{label}</p>
                             <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
@@ -1961,7 +1942,7 @@ export function SortView({
                     const label = itemById.get(flag.photoPath)?.name || flag.photoPath;
                     return (
                       <div key={`${flag.faceId}-${flag.clusterId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
-                        {src && <img loading="lazy" decoding="async" src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
+                        {src && <img decoding="async" src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
                         <div className="min-w-0 flex-1 space-y-1">
                           <p className="font-medium truncate">{label}</p>
                           <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
@@ -2064,7 +2045,7 @@ export function SortView({
                 >
                   <div className="aspect-[4/5] bg-[var(--fn-surface)] overflow-hidden mb-2 flex items-center justify-center">
                     {thumbSrc ? (
-                      <img src={thumbSrc} alt={cluster.name} loading="lazy" className="w-full h-full object-cover" />
+                      <img src={thumbSrc} alt={cluster.name} decoding="async" className="w-full h-full object-cover" />
                     ) : (
                       <span className="fn-serif text-xl text-[var(--fn-muted)]">{cluster.name.slice(0, 2)}</span>
                     )}
@@ -2160,7 +2141,7 @@ export function SortView({
                       <div key={pid} className="group relative border border-[var(--fn-border)] bg-[var(--fn-surface)]">
                         <div className="aspect-square overflow-hidden relative">
                           {src ? (
-                            <img src={src} alt={label} loading="lazy" className="w-full h-full object-cover" />
+                            <img src={src} alt={label} decoding="async" className="w-full h-full object-cover" />
                           ) : (
                             <span className="text-[10px] p-2 block truncate text-[var(--fn-muted)]">{label}</span>
                           )}

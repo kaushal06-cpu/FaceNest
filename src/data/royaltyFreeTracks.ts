@@ -1,9 +1,13 @@
 import { publicAssetUrl } from '../utils/assetUrl';
 
+export type TrackCategory = 'Calm' | 'Warm' | 'Upbeat' | 'Cinematic' | 'Retro' | 'Celebration';
+
 export interface RoyaltyFreeTrack {
   id: string;
   title: string;
+  category: TrackCategory;
   mood: string;
+  tags: string[];
   durationSeconds: number;
   assetPath: string;
   licenseName: string;
@@ -11,38 +15,220 @@ export interface RoyaltyFreeTrack {
   attribution: string;
 }
 
+const CC0_NAME = 'CC0 1.0 (Public Domain)';
+const CC0_URL = 'https://creativecommons.org/publicdomain/zero/1.0/';
+const CC0_NOTE =
+  'Original synthesized instrumental loop created for FaceNest — free for personal and commercial use, no attribution required.';
+
+export const TRACK_CATEGORIES: Array<'All' | TrackCategory> = [
+  'All',
+  'Calm',
+  'Warm',
+  'Upbeat',
+  'Cinematic',
+  'Retro',
+  'Celebration',
+];
+
 export const ROYALTY_FREE_TRACKS: RoyaltyFreeTrack[] = [
   {
     id: 'warm_paper_morning',
     title: 'Warm Paper Morning',
+    category: 'Calm',
     mood: 'Calm ambient pad & soft arpeggio',
+    tags: ['ambient', 'morning', 'soft', 'slideshow'],
     durationSeconds: 20,
     assetPath: 'audio/warm_paper_morning.mp3',
-    licenseName: 'CC0 1.0 (Public Domain)',
-    licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
-    attribution: 'Original synthesized loop created for FaceNest — free for personal and commercial use, no attribution required.',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
   },
   {
     id: 'quiet_courtyard',
     title: 'Quiet Courtyard',
+    category: 'Warm',
     mood: 'Gentle plucked melody & warm bass',
+    tags: ['acoustic', 'gentle', 'garden', 'family'],
     durationSeconds: 20,
     assetPath: 'audio/quiet_courtyard.mp3',
-    licenseName: 'CC0 1.0 (Public Domain)',
-    licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
-    attribution: 'Original synthesized loop created for FaceNest — free for personal and commercial use, no attribution required.',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
   },
   {
     id: 'sunlit_reel',
     title: 'Sunlit Reel',
+    category: 'Upbeat',
     mood: 'Bright upbeat chord progression',
+    tags: ['bright', 'travel', 'summer', 'happy'],
     durationSeconds: 20,
     assetPath: 'audio/sunlit_reel.mp3',
-    licenseName: 'CC0 1.0 (Public Domain)',
-    licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
-    attribution: 'Original synthesized loop created for FaceNest — free for personal and commercial use, no attribution required.',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'soft_horizon',
+    title: 'Soft Horizon',
+    category: 'Calm',
+    mood: 'Airy G-major swell for peaceful galleries',
+    tags: ['peaceful', 'sky', 'nature', 'pad'],
+    durationSeconds: 16,
+    assetPath: 'audio/soft_horizon.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'golden_hour_drive',
+    title: 'Golden Hour Drive',
+    category: 'Upbeat',
+    mood: 'Rhythmic warm pulse for road trips & sunsets',
+    tags: ['roadtrip', 'sunset', 'pulse', 'travel'],
+    durationSeconds: 16,
+    assetPath: 'audio/golden_hour_drive.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'rainy_notebook_lofi',
+    title: 'Rainy Notebook (Lo-fi)',
+    category: 'Calm',
+    mood: 'Mellow lo-fi keys for cozy photo diaries',
+    tags: ['lofi', 'cozy', 'rain', 'study'],
+    durationSeconds: 16,
+    assetPath: 'audio/rainy_notebook_lofi.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'candlelight_piano',
+    title: 'Candlelight Piano',
+    category: 'Warm',
+    mood: 'Intimate C-major bell piano cadence',
+    tags: ['piano', 'evening', 'wedding', 'memories'],
+    durationSeconds: 16,
+    assetPath: 'audio/candlelight_piano.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'coastal_breeze',
+    title: 'Coastal Breeze',
+    category: 'Calm',
+    mood: 'Slow drifting chords inspired by ocean air',
+    tags: ['beach', 'vacation', 'drift', 'relaxing'],
+    durationSeconds: 16,
+    assetPath: 'audio/coastal_breeze.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'weekend_postcard',
+    title: 'Weekend Postcard',
+    category: 'Upbeat',
+    mood: 'Light bouncy pluck for trips & highlights',
+    tags: ['fun', 'weekend', 'friends', 'light'],
+    durationSeconds: 16,
+    assetPath: 'audio/weekend_postcard.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'cinematic_atlas',
+    title: 'Cinematic Atlas',
+    category: 'Cinematic',
+    mood: 'Deep low drone & wide harmonic shimmer',
+    tags: ['epic', 'documentary', 'wide', 'story'],
+    durationSeconds: 16,
+    assetPath: 'audio/cinematic_atlas.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'paper_lanterns',
+    title: 'Paper Lanterns',
+    category: 'Celebration',
+    mood: 'Sparkling triple-step chimes for events',
+    tags: ['festival', 'lights', 'party', 'sparkle'],
+    durationSeconds: 16,
+    assetPath: 'audio/paper_lanterns.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'retro_polaroid',
+    title: 'Retro Polaroid',
+    category: 'Retro',
+    mood: 'Nostalgic warm analog synth pulse',
+    tags: ['vintage', 'nostalgic', 'synth', 'film'],
+    durationSeconds: 16,
+    assetPath: 'audio/retro_polaroid.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'garden_vows',
+    title: 'Garden Vows',
+    category: 'Warm',
+    mood: 'Romantic gentle bells in B-major',
+    tags: ['wedding', 'anniversary', 'romantic', 'slow'],
+    durationSeconds: 16,
+    assetPath: 'audio/garden_vows.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'midnight_train',
+    title: 'Midnight Train',
+    category: 'Cinematic',
+    mood: 'Steady hypnotic pulse for night city reels',
+    tags: ['night', 'city', 'drive', 'moody'],
+    durationSeconds: 16,
+    assetPath: 'audio/midnight_train.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
+  },
+  {
+    id: 'family_table',
+    title: 'Family Table',
+    category: 'Celebration',
+    mood: 'Cheerful rolling trio for birthdays & gatherings',
+    tags: ['birthday', 'family', 'reunion', 'cheerful'],
+    durationSeconds: 16,
+    assetPath: 'audio/family_table.mp3',
+    licenseName: CC0_NAME,
+    licenseUrl: CC0_URL,
+    attribution: CC0_NOTE,
   },
 ];
+
+export function filterRoyaltyFreeTracks(
+  query: string,
+  category: 'All' | TrackCategory = 'All'
+): RoyaltyFreeTrack[] {
+  const q = query.trim().toLowerCase();
+  return ROYALTY_FREE_TRACKS.filter((t) => {
+    if (category !== 'All' && t.category !== category) return false;
+    if (!q) return true;
+    return (
+      t.title.toLowerCase().includes(q) ||
+      t.mood.toLowerCase().includes(q) ||
+      t.category.toLowerCase().includes(q) ||
+      t.tags.some((tag) => tag.toLowerCase().includes(q))
+    );
+  });
+}
 
 export async function loadRoyaltyFreeTrackAsFile(track: RoyaltyFreeTrack): Promise<File> {
   const url = publicAssetUrl(track.assetPath);

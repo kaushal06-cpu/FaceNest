@@ -1,0 +1,183 @@
+{
+  "entities": {
+    "CloudBackupRun": {
+      "title": "Cloud Backup Run",
+      "description": "Metadata summary of an opt-in FaceNest sorted run backed up by a signed-in user so groups and settings can be reopened on another device (original photos stay on device).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "runType": {
+          "type": "string",
+          "enum": ["photos", "video"]
+        },
+        "sourceLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "matchThreshold": {
+          "type": "number"
+        },
+        "totalItems": {
+          "type": "number"
+        },
+        "peopleCount": {
+          "type": "number"
+        },
+        "reviewCount": {
+          "type": "number"
+        },
+        "noFaceCount": {
+          "type": "number"
+        },
+        "unreadableCount": {
+          "type": "number"
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "videoFps": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "runType",
+        "sourceLabel",
+        "matchThreshold",
+        "totalItems",
+        "peopleCount",
+        "reviewCount",
+        "noFaceCount",
+        "unreadableCount",
+        "provider",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudBackupCluster": {
+      "title": "Cloud Backup Cluster",
+      "description": "A single person group inside a backed-up FaceNest run.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "isNamed": {
+          "type": "boolean"
+        },
+        "photoCount": {
+          "type": "number"
+        },
+        "faceCount": {
+          "type": "number"
+        },
+        "sampleNames": {
+          "type": "array",
+          "description": "Up to 40 photo filenames belonging to this person."
+        },
+        "centroid": {
+          "type": "array",
+          "description": "Normalized face embedding vector (up to 512 floats)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "isNamed",
+        "photoCount",
+        "faceCount",
+        "sampleNames",
+        "createdAt"
+      ]
+    },
+    "CloudKnownPerson": {
+      "title": "Cloud Known Person",
+      "description": "A remembered named person synced by the user across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "sampleCount": {
+          "type": "number"
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Normalized face embedding vector (up to 512 floats)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "sampleCount",
+        "embedding",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackupRun" },
+      "description": "Per-user opt-in cloud backup metadata for sorted runs."
+    },
+    "/users/{userId}/backups/{backupId}/clusters/{clusterId}": {
+      "schema": { "$ref": "#/entities/CloudBackupCluster" },
+      "description": "Person groups saved under a backed-up FaceNest run."
+    },
+    "/users/{userId}/knownPeople/{personId}": {
+      "schema": { "$ref": "#/entities/CloudKnownPerson" },
+      "description": "Per-user remembered named people synced across devices."
+    }
+  }
+}

@@ -1,9 +1,23 @@
 import { useEffect, useState } from 'react';
-import { Download, Film, HardDrive, Pencil, Trash2, Video } from 'lucide-react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { Cloud, CloudOff, Download, Film, HardDrive, LogIn, LogOut, Pencil, RefreshCw, Trash2, UploadCloud, Video } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
+import { auth } from '../firebase';
+import {
+  backupRunToCloud,
+  deleteAllCloudBackups,
+  deleteCloudBackup,
+  listCloudBackups,
+  restoreCloudBackupAsRun,
+  signInForCloudBackup,
+  signOutFromCloudBackup,
+  syncKnownPeopleWithCloud,
+  type CloudBackupSummary,
+} from '../services/cloudBackup';
 import { sanitizeFolderName } from '../engine/facenestEngine';
 import { clearClusteringConstraints } from '../utils/clusteringConstraints';
 import { clearKnownPeople } from '../utils/knownPeople';
+import { clearAllOpfsVideos, deleteOpfsFile, getOpfsVideosTotalBytes } from '../utils/opfsStorage';
 import {
   clearAllBrowserData,
   deleteBrowserRun,
@@ -61,25 +75,67 @@ export function HistoryView({
   const [draftName, setDraftName] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [includeGroupInHistoryZip, setIncludeGroupInHistoryZip] = useState(false);
+  const [opfsStats, setOpfsStats] = useState<{ count: number; totalBytes: number }>({ count: 0, totalBytes: 0 });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Opt-in Cloud Backup state
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [cloudEnabled, setCloudEnabled] = useState(() => {
+    try {
+      return localStorage.getItem('facenest_cloud_opt_in') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [cloudBackups, setCloudBackups] = useState<CloudBackupSummary[]>([]);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [confirmDeleteAllCloud, setConfirmDeleteAllCloud] = useState(false);
+
   const backendOnline = Boolean(health?.ok);
+
+  const loadCloudBackups = async (uid: string) => {
+    try {
+      const items = await listCloudBackups(uid);
+      setCloudBackups(items);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load cloud backups.');
+    }
+  };
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setCloudUser(u);
+      if (u) {
+        void loadCloudBackups(u.uid);
+      } else {
+        setCloudBackups([]);
+      }
+    });
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const loadAll = async () => {
     setLoading(true);
     setError(null);
     try {
-      const [localRuns, mediaItems, est] = await Promise.all([
+      const [localRuns, mediaItems, est, opfs] = await Promise.all([
         listBrowserRunSummaries(),
         listMediaHistoryEntries(),
         getStorageEstimateInfo(),
+        getOpfsVideosTotalBytes(),
       ]);
       setBrowserRuns(localRuns);
       setMediaHistory(mediaItems);
       setStorage(est);
+      setOpfsStats(opfs);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not read browser history.');
+    }
+
+    if (cloudUser) {
+      await loadCloudBackups(cloudUser.uid);
     }
 
     if (backendOnline) {
@@ -99,6 +155,119 @@ export function HistoryView({
     void loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [backendOnline, refreshToken]);
+
+  const handleToggleCloudOptIn = (next: boolean) => {
+    setCloudEnabled(next);
+    try {
+      localStorage.setItem('facenest_cloud_opt_in', next ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCloudSignIn = async () => {
+    setError(null);
+    setCloudBusy(true);
+    try {
+      const u = await signInForCloudBackup();
+      setCloudUser(u);
+      handleToggleCloudOptIn(true);
+      await loadCloudBackups(u.uid);
+      setNotice(`Signed in as ${u.email ?? u.displayName ?? 'Google user'}. Cloud backup is ready.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google sign-in failed or was cancelled.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleCloudSignOut = async () => {
+    setError(null);
+    await signOutFromCloudBackup();
+    setCloudUser(null);
+    setCloudBackups([]);
+    setNotice('Signed out from cloud backup. All your local runs remain on this device.');
+  };
+
+  const handleBackupRun = async (runId: string) => {
+    if (!cloudUser) return;
+    setError(null);
+    setCloudBusy(true);
+    try {
+      const full = await getBrowserRun(runId);
+      if (!full) {
+        setError('Could not read that local run for backup.');
+        return;
+      }
+      await backupRunToCloud(cloudUser.uid, full);
+      await loadCloudBackups(cloudUser.uid);
+      setNotice(`Backed up "${full.name}" metadata & embeddings to your cloud account (photos stayed on device).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Cloud backup failed.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleSyncKnownPeople = async () => {
+    if (!cloudUser) return;
+    setError(null);
+    setCloudBusy(true);
+    try {
+      const res = await syncKnownPeopleWithCloud(cloudUser.uid);
+      setNotice(`Synced remembered people: uploaded ${res.uploaded}, loaded ${res.downloaded} from cloud.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not sync remembered people.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleRestoreCloudBackup = async (summary: CloudBackupSummary) => {
+    if (!cloudUser) return;
+    setError(null);
+    setCloudBusy(true);
+    try {
+      const run = await restoreCloudBackupAsRun(cloudUser.uid, summary);
+      onReopenBrowserRun(run);
+      setNotice(`Opened cloud backup "${summary.name}" (metadata only; original photos remain on the source device).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open cloud backup.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleDeleteCloudBackup = async (backupId: string, name: string) => {
+    if (!cloudUser) return;
+    setError(null);
+    setCloudBusy(true);
+    try {
+      await deleteCloudBackup(cloudUser.uid, backupId);
+      setCloudBackups((prev) => prev.filter((b) => b.id !== backupId));
+      setNotice(`Deleted cloud backup "${name}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete cloud backup.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
+
+  const handleDeleteAllCloudData = async () => {
+    if (!cloudUser) return;
+    setError(null);
+    setCloudBusy(true);
+    try {
+      const count = await deleteAllCloudBackups(cloudUser.uid);
+      setCloudBackups([]);
+      setConfirmDeleteAllCloud(false);
+      setNotice(`Deleted ${count} cloud backup(s) and all synced people from your account.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete all cloud data.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
 
   const handleRenameBrowser = async (id: string) => {
     if (!draftName.trim()) return;
@@ -183,7 +352,7 @@ export function HistoryView({
       full.result.review_paths ??
       Array.from(new Set(full.result.review_faces.map((f) => f.photo_path)))
     ).filter((p) => !groupPhotoIds.has(p));
-    await addFolder('Unclear', reviewIds);
+    await addFolder('Review', reviewIds);
     await addFolder('No Face', full.result.no_face_paths);
 
     triggerBlobDownload(createZipBlob(entries), `${sanitizeFilename(full.name)}_sorted.zip`);
@@ -245,13 +414,18 @@ export function HistoryView({
   };
 
   const handleDeleteMedia = async (id: string) => {
+    const entry = await getMediaHistoryEntry(id);
+    if (entry?.opfsFileKey) {
+      await deleteOpfsFile(entry.opfsFileKey).catch(() => {});
+    }
     await deleteMediaHistoryEntry(id);
     setMediaHistory((prev) => prev.filter((m) => m.id !== id));
     setStorage(await getStorageEstimateInfo());
+    setOpfsStats(await getOpfsVideosTotalBytes());
   };
 
   const hasAnyItem =
-    browserRuns.length > 0 || mediaHistory.length > 0 || serverRuns.length > 0;
+    browserRuns.length > 0 || mediaHistory.length > 0 || serverRuns.length > 0 || cloudBackups.length > 0;
 
   return (
     <div className="space-y-10">
@@ -280,6 +454,7 @@ export function HistoryView({
             <p className="text-[11px] text-[var(--fn-muted)]">
               {storage.runsCount} runs · {storage.mediaHistoryCount} video/studio ·{' '}
               {storage.videoFramesCount} frames · {storage.cacheCount} cached
+              {opfsStats.count > 0 ? ` · ${opfsStats.count} OPFS video (${formatBytes(opfsStats.totalBytes)})` : ''}
             </p>
             {!confirmClearAll ? (
               <button
@@ -287,24 +462,25 @@ export function HistoryView({
                 onClick={() => setConfirmClearAll(true)}
                 className="text-[11px] text-[var(--fn-accent)] font-medium cursor-pointer"
               >
-                Clear all browser data
+                Clear all device data
               </button>
             ) : (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={async () => {
                     await clearAllBrowserData();
+                    await clearAllOpfsVideos();
                     clearClusteringConstraints();
                     clearKnownPeople();
                     onAllDataCleared();
                     setConfirmClearAll(false);
-                    setNotice('Cleared all saved runs, people memory, corrections, video sessions, exports, cache, and frames.');
+                    setNotice('Cleared all device data (runs, OPFS videos, people memory, cache, and frames). Cloud backups were not deleted.');
                     await loadAll();
                   }}
                   className="text-[11px] text-[var(--fn-accent)] font-medium underline cursor-pointer"
                 >
-                  Confirm clear
+                  Confirm clear device
                 </button>
                 <button
                   type="button"
@@ -313,6 +489,143 @@ export function HistoryView({
                 >
                   Cancel
                 </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Opt-in Cloud Backup Section */}
+      <section className="fn-card p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+          <div className="space-y-1 max-w-2xl">
+            <div className="flex items-center gap-2">
+              {cloudUser ? (
+                <Cloud className="w-4 h-4 text-[var(--fn-accent)]" />
+              ) : (
+                <CloudOff className="w-4 h-4 text-[var(--fn-muted)]" />
+              )}
+              <h2 className="fn-serif text-2xl font-medium">Optional cloud backup</h2>
+            </div>
+            <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
+              Off by default. Sign in with Google only if you want to back up group names, counts, sample filenames, and face embeddings to reopen on another device. Original photos and videos always stay on your device.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!cloudUser ? (
+              <button
+                type="button"
+                disabled={cloudBusy}
+                onClick={() => void handleCloudSignIn()}
+                className="px-4 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+              >
+                <LogIn className="w-3.5 h-3.5" /> Sign in with Google
+              </button>
+            ) : (
+              <>
+                <span className="text-xs text-[var(--fn-muted)] truncate max-w-[180px]">
+                  {cloudUser.email ?? cloudUser.displayName}
+                </span>
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={() => void handleSyncKnownPeople()}
+                  className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <RefreshCw className="w-3 h-3" /> Sync people
+                </button>
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={() => void handleCloudSignOut()}
+                  className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <LogOut className="w-3 h-3" /> Sign out
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {cloudUser && (
+          <div className="space-y-3 pt-3 border-t border-[var(--fn-border)]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cloudEnabled}
+                  onChange={(e) => handleToggleCloudOptIn(e.target.checked)}
+                  className="accent-[var(--fn-accent)]"
+                />
+                <span>Enable Back up buttons on saved runs</span>
+              </label>
+              {!confirmDeleteAllCloud ? (
+                <button
+                  type="button"
+                  disabled={cloudBusy}
+                  onClick={() => setConfirmDeleteAllCloud(true)}
+                  className="text-[11px] text-[var(--fn-accent)] font-medium cursor-pointer"
+                >
+                  Delete all cloud data
+                </button>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={cloudBusy}
+                    onClick={() => void handleDeleteAllCloudData()}
+                    className="text-[11px] text-[var(--fn-accent)] font-medium underline cursor-pointer"
+                  >
+                    Confirm delete all cloud backups
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteAllCloud(false)}
+                    className="text-[11px] text-[var(--fn-muted)] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {cloudBackups.length === 0 ? (
+              <p className="text-xs text-[var(--fn-muted)]">
+                No cloud backups yet. Use &ldquo;Back up&rdquo; on any sorted run below.
+              </p>
+            ) : (
+              <div className="divide-y divide-[var(--fn-border)] border border-[var(--fn-border)]">
+                {cloudBackups.map((b) => (
+                  <div key={b.id} className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-medium truncate">{b.name}</p>
+                      <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                        {b.totalItems} items · {b.peopleCount} people · {b.reviewCount} Review · Updated{' '}
+                        {new Date(b.updatedAtMs).toLocaleDateString()}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={cloudBusy}
+                        onClick={() => void handleRestoreCloudBackup(b)}
+                        className="px-3 py-1.5 bg-[var(--fn-ink)] text-[var(--fn-bg)] font-medium cursor-pointer disabled:opacity-40"
+                      >
+                        Open on device
+                      </button>
+                      <button
+                        type="button"
+                        disabled={cloudBusy}
+                        onClick={() => void handleDeleteCloudBackup(b.id, b.name)}
+                        aria-label={`Delete cloud backup ${b.name}`}
+                        title="Delete cloud backup"
+                        className="p-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] hover:text-[var(--fn-accent)] cursor-pointer disabled:opacity-40"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
               </div>
             )}
           </div>
@@ -373,7 +686,7 @@ export function HistoryView({
                           key={idx}
                           className="w-14 h-16 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden"
                         >
-                          <img loading="lazy" decoding="async" src={thumb} alt="" className="w-full h-full object-cover" />
+                          <img decoding="async" src={thumb} alt="" className="w-full h-full object-cover" />
                         </div>
                       ))
                     ) : (
@@ -426,7 +739,7 @@ export function HistoryView({
 
                     <p className="text-xs text-[var(--fn-muted)] truncate">{run.sourceLabel}</p>
                     <p className="text-xs text-[var(--fn-muted)] tabular-nums pt-0.5">
-                      {run.totalItems} items · {run.peopleCount} people · {run.reviewCount} Unclear ·{' '}
+                      {run.totalItems} items · {run.peopleCount} people · {run.reviewCount} Review ·{' '}
                       {run.noFaceCount} No Face
                       {run.imagesPerSec > 0 ? ` · ${run.imagesPerSec.toFixed(1)}/s` : ''}
                       {run.cacheHits > 0 ? ` · ${run.cacheHits} cached` : ''}
@@ -439,8 +752,19 @@ export function HistoryView({
                       onClick={() => void handleReopenBrowser(run.id)}
                       className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
                     >
-                      Reopen
+                      Reopen in Sort
                     </button>
+                    {cloudUser && cloudEnabled && (
+                      <button
+                        type="button"
+                        disabled={cloudBusy}
+                        onClick={() => void handleBackupRun(run.id)}
+                        title="Back up metadata & embeddings to cloud"
+                        className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                      >
+                        <UploadCloud className="w-3.5 h-3.5" /> Back up
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -497,7 +821,7 @@ export function HistoryView({
                 >
                   <div className="w-20 h-14 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden shrink-0 flex items-center justify-center">
                     {item.thumbnail ? (
-                      <img loading="lazy" decoding="async" src={item.thumbnail} alt="" className="w-full h-full object-cover" />
+                      <img decoding="async" src={item.thumbnail} alt="" className="w-full h-full object-cover" />
                     ) : isVideoExtract ? (
                       <Film className="w-5 h-5 text-[var(--fn-muted)]" />
                     ) : (
@@ -562,7 +886,7 @@ export function HistoryView({
                       onClick={() => void handleReopenMedia(item.id)}
                       className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
                     >
-                      Reopen
+                      {isVideoExtract ? 'Reopen in Video' : 'Reopen in Studio'}
                     </button>
                     <button
                       type="button"

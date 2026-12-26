@@ -469,7 +469,7 @@ export function buildResultFromObservations(
       pushCopy(p, c.name, (photoClusterCount.get(p) ?? 1) > 1 ? 'group' : 'person');
     }
   }
-  for (const rp of reviewPaths) pushCopy(rp, 'Unclear', 'review');
+  for (const rp of reviewPaths) pushCopy(rp, 'Review', 'review');
   for (const nf of noFacePaths) pushCopy(nf, 'No Face', 'no_face');
 
   return {
@@ -572,7 +572,7 @@ export async function runBrowserFaceSort(
 
   const cp = options.resumeCheckpoint ?? null;
   const completedSet = new Set<string>(cp?.completedIds ?? []);
-  const requestedModel: RecModelKind = options.highAccuracy ? 'r50' : 'mbf';
+  const requestedModel: RecModelKind = 'mbf';
   const inputSize = options.fastMode ? 320 : 640;
   // Shrink oversized phone photos before worker transfer, except keep higher detail for crowd shots
   const decodeMaxSide = options.crowdMode ? 2400 : options.fastMode ? 640 : 960;
@@ -580,6 +580,9 @@ export async function runBrowserFaceSort(
   const baseElapsedMs = cp?.elapsedBeforeMs ?? 0;
   let doneCount = completedSet.size;
   let cacheHits = cp?.cacheHits ?? 0;
+  let lastCheckpointMs = performance.now();
+  let lastCheckpointCount = doneCount;
+  let lastProgressUiMs = 0;
   const currentIps = () => {
     const s = (baseElapsedMs + (performance.now() - startMs)) / 1000;
     return s > 0.05 ? doneCount / s : 0;
@@ -596,10 +599,7 @@ export async function runBrowserFaceSort(
     etaSeconds: null,
     cacheHits,
     currentName: '',
-    message:
-      requestedModel === 'r50'
-        ? 'Preparing high-accuracy ResNet-50 face sorting (falls back to standard model if unavailable)...'
-        : 'Preparing on-device face sorting...',
+    message: 'Preparing on-device face sorting...',
   });
 
   const { slots, provider, recModelUsed: recModel, fallbackReason } = await ensureWorkerPool(requestedModel, true);
@@ -610,9 +610,7 @@ export async function runBrowserFaceSort(
     p === 'WebGPU'
       ? 'Fast graphics mode'
       : p === 'WASM'
-        ? recModel === 'r50'
-          ? 'High-accuracy mode'
-          : 'On-device mode'
+        ? 'On-device mode'
         : 'Starting...';
 
   const runId = cp?.runId ?? `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -625,6 +623,32 @@ export async function runBrowserFaceSort(
 
   const pendingItems = items.filter((it) => !completedSet.has(it.id));
   let cursor = 0;
+
+  const flushCheckpoint = async (force = false) => {
+    if (!options.onCheckpoint) return;
+    const now = performance.now();
+    const shouldWrite =
+      force ||
+      doneCount >= items.length ||
+      doneCount - lastCheckpointCount >= 10 ||
+      now - lastCheckpointMs >= 2000;
+    if (!shouldWrite) return;
+    lastCheckpointMs = now;
+    lastCheckpointCount = doneCount;
+    await options.onCheckpoint({
+      runId,
+      total: items.length,
+      completedIds: Array.from(completedSet),
+      allFaces,
+      noFacePaths,
+      unreadableFiles,
+      storedItems,
+      thumbnails,
+      elapsedBeforeMs: baseElapsedMs + (now - startMs),
+      cacheHits,
+      faceSeq,
+    });
+  };
 
   const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
@@ -716,37 +740,27 @@ export async function runBrowserFaceSort(
 
     completedSet.add(item.id);
     doneCount += 1;
-    const ips = currentIps();
-    const eta = ips > 0 ? Math.max(0, (items.length - doneCount) / ips) : null;
-    options.onProgress({
-      status: 'running',
-      provider,
-      done: doneCount,
-      total: items.length,
-      percent: items.length ? (doneCount / items.length) * 100 : 0,
-      imagesPerSec: ips,
-      elapsedSeconds: (baseElapsedMs + (performance.now() - startMs)) / 1000,
-      etaSeconds: eta,
-      cacheHits,
-      currentName: item.name,
-      message: `Scanning ${item.name} (${friendlyProvider(provider)}${slots.length > 1 ? ` · ${slots.length} workers` : ''})...`,
-    });
-
-    if (options.onCheckpoint) {
-      await options.onCheckpoint({
-        runId,
+    const nowUi = performance.now();
+    if (nowUi - lastProgressUiMs >= 80 || doneCount <= 2 || doneCount >= items.length) {
+      lastProgressUiMs = nowUi;
+      const ips = currentIps();
+      const eta = ips > 0 ? Math.max(0, (items.length - doneCount) / ips) : null;
+      options.onProgress({
+        status: 'running',
+        provider,
+        done: doneCount,
         total: items.length,
-        completedIds: Array.from(completedSet),
-        allFaces,
-        noFacePaths,
-        unreadableFiles,
-        storedItems,
-        thumbnails,
-        elapsedBeforeMs: baseElapsedMs + (performance.now() - startMs),
+        percent: items.length ? (doneCount / items.length) * 100 : 0,
+        imagesPerSec: ips,
+        elapsedSeconds: (baseElapsedMs + (nowUi - startMs)) / 1000,
+        etaSeconds: eta,
         cacheHits,
-        faceSeq,
+        currentName: item.name,
+        message: `Scanning ${item.name} (${friendlyProvider(provider)}${slots.length > 1 ? ` · ${slots.length} workers` : ''})...`,
       });
     }
+
+    await flushCheckpoint(false);
   };
 
   await Promise.all(
@@ -763,6 +777,7 @@ export async function runBrowserFaceSort(
 
   const elapsedSeconds = (baseElapsedMs + (performance.now() - startMs)) / 1000;
   if (cancelled) {
+    await flushCheckpoint(true);
     options.onProgress({
       status: 'cancelled',
       provider,

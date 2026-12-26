@@ -25,7 +25,13 @@ import { recordMergeConstraint } from '../utils/clusteringConstraints';
 import { rememberKnownPerson } from '../utils/knownPeople';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import { analyzeSingleImageInBrowser } from '../utils/browserFaceClient';
-import type { StoredBrowserRun } from '../utils/facenestDb';
+import {
+  getBrowserRun,
+  listBrowserRunSummaries,
+  sha256Blob,
+  type StoredBrowserRun,
+  type StoredBrowserRunSummary,
+} from '../utils/facenestDb';
 import {
   findBrowserDuplicates,
   formatBytes,
@@ -50,20 +56,24 @@ import {
 
 interface ExtrasViewProps {
   health: BackendHealth | null;
+  refreshToken?: number;
   activeRunId: string | null;
   activeResult: EngineImportResult | null;
   activeBrowserRun: StoredBrowserRun | null;
   undoDepth: number;
+  onBrowserRunSelected?: (run: StoredBrowserRun) => void;
   onBrowserRunUpdated: (run: StoredBrowserRun) => void;
   onResultUpdated: (result: EngineImportResult, runId: string, undoDepth: number) => void;
 }
 
 export function ExtrasView({
   health,
+  refreshToken = 0,
   activeRunId,
   activeResult,
   activeBrowserRun,
   undoDepth,
+  onBrowserRunSelected,
   onBrowserRunUpdated,
   onResultUpdated,
 }: ExtrasViewProps) {
@@ -97,10 +107,14 @@ export function ExtrasView({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [savedRuns, setSavedRuns] = useState<StoredBrowserRunSummary[]>([]);
+  const [loadingRun, setLoadingRun] = useState(false);
+
   const selfieInputRef = useRef<HTMLInputElement | null>(null);
   const dupFolderRef = useRef<HTMLInputElement | null>(null);
   const dupPhotosRef = useRef<HTMLInputElement | null>(null);
   const pdfPhotosRef = useRef<HTMLInputElement | null>(null);
+  const lastRunIdRef = useRef<string | null>(null);
 
   const backendOnline = Boolean(health?.ok);
   const clusters = activeResult?.clusters ?? [];
@@ -108,16 +122,67 @@ export function ExtrasView({
   const isVideoRun = activeBrowserRun?.runType === 'video' || Boolean(
     activeResult?.all_faces?.some((f) => /frame_\d+/i.test(f.photo_path))
   );
+  const savedRunItemCount = activeBrowserRun?.items.length ?? 0;
 
   useEffect(() => {
+    let cancelled = false;
+    void listBrowserRunSummaries()
+      .then((list) => {
+        if (!cancelled) setSavedRuns(list);
+      })
+      .catch(() => {
+        // Ignore IDB list error gracefully
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshToken, activeBrowserRun?.id]);
+
+  useEffect(() => {
+    const currentId = activeBrowserRun?.id ?? activeRunId ?? null;
+    if (lastRunIdRef.current !== currentId) {
+      lastRunIdRef.current = currentId;
+      setSelfieMatches([]);
+      setBestShots([]);
+      setBlurry([]);
+      setHiddenBlurrySnapshot(null);
+      setTogetherAlbums([]);
+      setTimelines([]);
+      setSelectedPersonId('');
+      setMergeTarget('');
+      setMergeSource('');
+    }
     if (activeBrowserRun?.videoFps) setTimelineFps(activeBrowserRun.videoFps);
-  }, [activeBrowserRun?.id]);
+  }, [activeBrowserRun?.id, activeBrowserRun?.videoFps, activeRunId]);
 
-  // Build Object URL map for activeBrowserRun items inside useEffect (StrictMode-safe)
+  const handleSelectSavedRun = async (id: string) => {
+    if (!id) return;
+    setError(null);
+    setNotice(null);
+    setLoadingRun(true);
+    try {
+      const run = await getBrowserRun(id);
+      if (!run) {
+        setError('Could not load that saved run from device storage.');
+        return;
+      }
+      onBrowserRunSelected?.(run);
+      setNotice(`Loaded saved run "${run.name}" (${run.items.length} item(s), ${run.result.clusters.length} people).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load saved run.');
+    } finally {
+      setLoadingRun(false);
+    }
+  };
+
+  // Build Object URL map keyed on stable run identity + item count so rename/merge never flicker thumbnails
   const [itemUrlMap, setItemUrlMap] = useState<Map<string, string>>(() => new Map());
+  const runItemsSignature = activeBrowserRun
+    ? `${activeBrowserRun.id}:${activeBrowserRun.items.length}:${activeBrowserRun.items[0]?.id ?? ''}`
+    : '';
 
   useEffect(() => {
-    if (!activeBrowserRun) {
+    if (!activeBrowserRun || !runItemsSignature) {
       setItemUrlMap(new Map());
       return;
     }
@@ -129,7 +194,8 @@ export function ExtrasView({
     return () => {
       for (const u of map.values()) URL.revokeObjectURL(u);
     };
-  }, [activeBrowserRun]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runItemsSignature]);
 
   const itemById = useMemo(() => {
     const map = new Map<string, { name: string; blob: Blob; url: string }>();
@@ -224,6 +290,39 @@ export function ExtrasView({
       setNotice(`Scanned ${images.length} photo(s): found ${groups.length} exact duplicate group(s).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Duplicate scan failed.');
+    }
+  };
+
+  const runSavedRunDuplicates = async () => {
+    if (!activeBrowserRun || activeBrowserRun.items.length === 0) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const buckets = new Map<string, Array<{ name: string; size: number }>>();
+      for (const it of activeBrowserRun.items) {
+        const hash = it.sha256 || (await sha256Blob(it.blob));
+        const list = buckets.get(hash) ?? [];
+        list.push({ name: it.name, size: it.blob?.size ?? it.sizeBytes });
+        buckets.set(hash, list);
+      }
+      const groups: BrowserDuplicateGroup[] = [];
+      for (const [sha256, list] of buckets.entries()) {
+        if (list.length > 1) {
+          groups.push({
+            sha256,
+            count: list.length,
+            wastedBytes: list.slice(1).reduce((acc, f) => acc + f.size, 0),
+            files: list,
+          });
+        }
+      }
+      setDupCountScanned(activeBrowserRun.items.length);
+      setBrowserDupGroups(groups);
+      setNotice(
+        `Scanned ${activeBrowserRun.items.length} item(s) in "${activeBrowserRun.name}": found ${groups.length} exact duplicate group(s).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Duplicate scan failed on saved run.');
     }
   };
 
@@ -383,7 +482,8 @@ export function ExtrasView({
           fadeSeconds: 0.35,
           resolution: '720p',
         });
-        const fname = `${sanitizeFilename(cluster.name)}_highlight.webm`;
+        const ext = out.mimeType.includes('mp4') ? 'mp4' : 'webm';
+        const fname = `${sanitizeFilename(cluster.name)}_highlight.${ext}`;
         triggerBlobDownload(out.blob, fname);
         setNotice(`Exported & downloaded highlight reel: ${fname} (${out.durationSeconds}s).`);
       } catch (err) {
@@ -517,6 +617,41 @@ export function ExtrasView({
         </div>
       </section>
 
+      {/* Saved run picker */}
+      <section className="fn-card p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
+            Active saved run
+          </p>
+          <p className="text-sm font-medium truncate mt-0.5">
+            {activeBrowserRun
+              ? `${activeBrowserRun.name} · ${activeBrowserRun.items.length} item(s) · ${activeBrowserRun.result.clusters.length} people`
+              : activeResult
+                ? `Loaded run · ${activeResult.clusters.length} people`
+                : 'No saved run selected'}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
+          <select
+            value={activeBrowserRun?.id ?? ''}
+            disabled={loadingRun || savedRuns.length === 0}
+            onChange={(e) => void handleSelectSavedRun(e.target.value)}
+            aria-label="Pick a saved run for Extras tools"
+            className="flex-1 sm:flex-none min-w-[200px] max-w-full bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-2 text-xs"
+          >
+            <option value="">
+              {savedRuns.length === 0 ? 'No saved runs yet' : 'Choose a saved run...'}
+            </option>
+            {savedRuns.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name} ({r.runType === 'video' ? 'video' : 'photos'} · {r.peopleCount} people)
+              </option>
+            ))}
+          </select>
+          {loadingRun && <span className="text-xs text-[var(--fn-muted)]">Loading...</span>}
+        </div>
+      </section>
+
       {error && (
         <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm">
           {error}
@@ -574,10 +709,10 @@ export function ExtrasView({
             </p>
           )}
           {selfieMatches.length > 0 && (
-            <div className="grid grid-cols-4 gap-2 pt-2">
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
               {selfieMatches.slice(0, 12).map((m) => (
                 <div key={m.photo_path} className="border border-[var(--fn-border)] p-1">
-                  <img loading="lazy" decoding="async" src={resolveThumbUrl(m.photo_path)} alt="" className="aspect-square object-cover w-full" />
+                  <img decoding="async" src={resolveThumbUrl(m.photo_path)} alt="" className="aspect-square object-cover w-full" />
                   <p className="text-[10px] tabular-nums text-center mt-1">{(m.similarity * 100).toFixed(0)}%</p>
                 </div>
               ))}
@@ -594,6 +729,14 @@ export function ExtrasView({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
+              disabled={!activeBrowserRun || savedRunItemCount === 0}
+              onClick={() => void runSavedRunDuplicates()}
+              className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Copy className="w-3.5 h-3.5" /> Scan saved run
+            </button>
+            <button
+              type="button"
               onClick={() => dupFolderRef.current?.click()}
               className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
@@ -607,6 +750,11 @@ export function ExtrasView({
               <Images className="w-3.5 h-3.5" /> Choose photos
             </button>
           </div>
+          {(!activeBrowserRun || savedRunItemCount === 0) && (
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              Scan saved run disabled: {noRunReason}
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-2 text-xs pt-1">
             <span className="text-[var(--fn-muted)]">Blur &lt;</span>
             <input
@@ -740,7 +888,7 @@ export function ExtrasView({
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
               {bestShots.map((b) => (
                 <div key={b.cluster_id} className="border border-[var(--fn-border)] p-1">
-                  <img loading="lazy" decoding="async"
+                  <img decoding="async"
                     src={resolveThumbUrl(b.photo_path)}
                     alt={b.name}
                     className="aspect-[4/5] object-cover w-full"
@@ -787,7 +935,7 @@ export function ExtrasView({
               {togetherAlbums.map((alb) => (
                 <div key={alb.album_id} className="border border-[var(--fn-border)] p-2">
                   {alb.photo_paths[0] && (
-                    <img loading="lazy" decoding="async"
+                    <img decoding="async"
                       src={resolveThumbUrl(alb.photo_paths[0])}
                       alt={alb.title}
                       className="aspect-video object-cover w-full mb-1.5"

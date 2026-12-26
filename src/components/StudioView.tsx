@@ -10,14 +10,24 @@ import {
   Music,
   Pause,
   Play,
+  Search,
   Square,
   Trash2,
   Upload,
   Video,
   Volume2,
+  X,
 } from 'lucide-react';
 import { backendApi, mediaDownloadUrl } from '../api/backendClient';
-import { ROYALTY_FREE_TRACKS, loadRoyaltyFreeTrackAsFile, type RoyaltyFreeTrack } from '../data/royaltyFreeTracks';
+import {
+  ROYALTY_FREE_TRACKS,
+  TRACK_CATEGORIES,
+  filterRoyaltyFreeTracks,
+  loadRoyaltyFreeTrackAsFile,
+  type RoyaltyFreeTrack,
+  type TrackCategory,
+} from '../data/royaltyFreeTracks';
+import { publicAssetUrl } from '../utils/assetUrl';
 import type { BackendHealth } from '../types/facenest';
 import {
   makeThumbnailDataUrl,
@@ -79,6 +89,10 @@ export function StudioView({
   const [musicVolume, setMusicVolume] = useState(0.8);
   const [loadingAudio, setLoadingAudio] = useState(false);
   const [previewingAudio, setPreviewingAudio] = useState(false);
+  const [trackSearch, setTrackSearch] = useState('');
+  const [trackCategory, setTrackCategory] = useState<'All' | TrackCategory>('All');
+  const [previewingTrackId, setPreviewingTrackId] = useState<string | null>(null);
+  const catalogPreviewRef = useRef<HTMLAudioElement | null>(null);
 
   // Live slideshow preview player state
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
@@ -158,6 +172,11 @@ export function StudioView({
       pausedRef.current = false;
       for (const r of pauseResolversRef.current.splice(0)) r();
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
+      if (catalogPreviewRef.current) {
+        catalogPreviewRef.current.pause();
+        catalogPreviewRef.current.src = '';
+        catalogPreviewRef.current = null;
+      }
       clearMusicAudioElement();
       for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
       if (resultBlobUrlRef.current) URL.revokeObjectURL(resultBlobUrlRef.current);
@@ -393,7 +412,38 @@ export function StudioView({
     setNotice(`Selected your audio: ${f.name}`);
   };
 
+  const stopCatalogPreview = () => {
+    if (catalogPreviewRef.current) {
+      catalogPreviewRef.current.pause();
+      catalogPreviewRef.current.src = '';
+      catalogPreviewRef.current = null;
+    }
+    setPreviewingTrackId(null);
+  };
+
+  const toggleCatalogPreview = (track: RoyaltyFreeTrack) => {
+    if (previewingTrackId === track.id) {
+      stopCatalogPreview();
+      return;
+    }
+    stopAudioPreview();
+    stopCatalogPreview();
+    const audio = new Audio(publicAssetUrl(track.assetPath));
+    audio.volume = Math.max(0.2, Math.min(1, musicVolume));
+    audio.onended = () => setPreviewingTrackId(null);
+    audio.onerror = () => {
+      setPreviewingTrackId(null);
+      setError(`Could not preview "${track.title}".`);
+    };
+    catalogPreviewRef.current = audio;
+    setPreviewingTrackId(track.id);
+    void audio.play().catch(() => {
+      setPreviewingTrackId(null);
+    });
+  };
+
   const handleSelectBuiltInTrack = async (track: RoyaltyFreeTrack) => {
+    stopCatalogPreview();
     setError(null);
     setLoadingAudio(true);
     try {
@@ -515,7 +565,8 @@ export function StudioView({
       const blobUrl = URL.createObjectURL(out.blob);
       resultBlobUrlRef.current = blobUrl;
       const safeBase = sanitizeFilename(title || 'facenest_slideshow', 'facenest_slideshow');
-      const filename = `${safeBase}.webm`;
+      const ext = out.mimeType?.includes('mp4') ? 'mp4' : 'webm';
+      const filename = `${safeBase}.${ext}`;
       setResult({
         kind: 'browser-webm',
         filename,
@@ -606,6 +657,7 @@ export function StudioView({
   const estDuration = selectedPhotos.length * secondsPerImage;
   const activePreviewPhoto = selectedPhotos[previewIdx] ?? selectedPhotos[0] ?? null;
   const selectedTrack = ROYALTY_FREE_TRACKS.find((t) => t.id === selectedTrackId) ?? null;
+  const filteredTracks = filterRoyaltyFreeTracks(trackSearch, trackCategory);
 
   return (
     <div className="space-y-10">
@@ -652,9 +704,49 @@ export function StudioView({
           Preview, reorder, add audio, then export.
         </h1>
         <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-          Pick or drag photos onto the studio, add a built-in CC0 soundtrack, your own audio, or sound extracted from a video, trim and preview volume, then export a WebM saved automatically to History.
+          Pick or drag photos onto the studio, search 15 built-in CC0 soundtracks (or add your own audio / extract from a video), then export with sound for phones and PCs. Saved exports reopen right here.
         </p>
       </section>
+
+      {/* Reopened / Freshly Exported Video Card — pinned at TOP so History reopen is immediately visible */}
+      {result && (
+        <section className="fn-card p-5 border-l-2 border-[#2E7D4F] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[11px] uppercase tracking-[0.15em] text-[#2E7D4F] font-medium">
+                Ready to play &amp; download
+              </p>
+              <h2 className="fn-serif text-2xl font-medium break-all">{result.filename}</h2>
+              <p className="text-xs text-[var(--fn-muted)] tabular-nums">
+                {result.resolution} · {result.durationSeconds}s · {formatBytes(result.sizeBytes)}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setResult(null)}
+              aria-label="Close video preview"
+              className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <video
+            src={result.downloadUrl}
+            controls
+            playsInline
+            className="w-full max-h-[380px] bg-black"
+          />
+          <div className="flex flex-wrap items-center gap-3">
+            <a
+              href={result.downloadUrl}
+              download={result.filename}
+              className="px-4 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" /> Download video
+            </a>
+          </div>
+        </section>
+      )}
 
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         <div className="lg:col-span-7 space-y-5">
@@ -745,7 +837,7 @@ export function StudioView({
                 </span>
               </div>
               <div className="aspect-video bg-[#0A0A0B] border border-[var(--fn-border)] overflow-hidden flex items-center justify-center">
-                <img loading="lazy" decoding="async"
+                <img decoding="async"
                   key={activePreviewPhoto.id}
                   src={activePreviewPhoto.previewUrl}
                   alt={activePreviewPhoto.name}
@@ -801,7 +893,7 @@ export function StudioView({
                       {idx + 1}.
                     </span>
                     <div className="w-12 h-9 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden shrink-0">
-                      <img loading="lazy" decoding="async"
+                      <img decoding="async"
                         src={photo.previewUrl}
                         alt={photo.name}
                         className="w-full h-full object-cover"
@@ -918,37 +1010,104 @@ export function StudioView({
             </select>
           </div>
 
-          {/* Audio section: Royalty-free tracks, own audio, or extracted from video */}
+          {/* Audio section: 15 Royalty-free tracks with search, mood filter & preview */}
           <div className="space-y-3 pt-3 border-t border-[var(--fn-border)]">
-            <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
-              Soundtrack (optional)
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
+                Soundtrack ({ROYALTY_FREE_TRACKS.length} CC0 tracks)
+              </p>
+              <a
+                href="https://creativecommons.org/publicdomain/zero/1.0/"
+                target="_blank"
+                rel="noreferrer"
+                className="text-[10px] text-[var(--fn-accent)] underline"
+              >
+                CC0 1.0 Licence
+              </a>
+            </div>
 
-            <div className="space-y-1.5">
-              {ROYALTY_FREE_TRACKS.map((track) => {
-                const active = selectedTrackId === track.id;
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[var(--fn-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={trackSearch}
+                onChange={(e) => setTrackSearch(e.target.value)}
+                placeholder="Search tracks (e.g. piano, travel, calm, lofi)..."
+                aria-label="Search royalty-free tracks"
+                className="w-full bg-[var(--fn-bg)] border border-[var(--fn-border)] pl-8 pr-3 py-1.5 text-xs focus:outline-none focus:border-[var(--fn-accent)]"
+              />
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {TRACK_CATEGORIES.map((cat) => {
+                const active = trackCategory === cat;
                 return (
                   <button
-                    key={track.id}
+                    key={cat}
                     type="button"
-                    disabled={loadingAudio}
-                    onClick={() => void handleSelectBuiltInTrack(track)}
-                    className={`w-full text-left px-3 py-2 border text-xs flex items-center justify-between gap-2 cursor-pointer disabled:opacity-50 ${
+                    onClick={() => setTrackCategory(cat)}
+                    className={`px-2 py-1 border text-[10px] font-medium cursor-pointer ${
                       active
-                        ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
-                        : 'border-[var(--fn-border)] hover:border-[var(--fn-ink)]'
+                        ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)]'
+                        : 'border-[var(--fn-border)] text-[var(--fn-muted)] hover:border-[var(--fn-ink)]'
                     }`}
                   >
-                    <span className="min-w-0">
-                      <span className="font-medium block truncate">{track.title}</span>
-                      <span className="text-[10px] text-[var(--fn-muted)] block truncate">
-                        {track.mood} · {track.durationSeconds}s · {track.licenseName}
-                      </span>
-                    </span>
-                    <Music className="w-3.5 h-3.5 shrink-0 text-[var(--fn-muted)]" />
+                    {cat}
                   </button>
                 );
               })}
+            </div>
+
+            <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+              {filteredTracks.length === 0 ? (
+                <p className="text-xs text-[var(--fn-muted)] py-3 text-center">
+                  No tracks match &ldquo;{trackSearch}&rdquo;.
+                </p>
+              ) : (
+                filteredTracks.map((track) => {
+                  const active = selectedTrackId === track.id;
+                  const isPreviewing = previewingTrackId === track.id;
+                  return (
+                    <div
+                      key={track.id}
+                      className={`border text-xs flex items-center gap-2 px-2.5 py-2 ${
+                        active
+                          ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
+                          : 'border-[var(--fn-border)] hover:border-[var(--fn-ink)]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleCatalogPreview(track)}
+                        aria-label={isPreviewing ? `Stop preview of ${track.title}` : `Preview ${track.title}`}
+                        className="w-7 h-7 border border-[var(--fn-border)] bg-[var(--fn-bg)] flex items-center justify-center shrink-0 cursor-pointer hover:border-[var(--fn-accent)]"
+                      >
+                        {isPreviewing ? (
+                          <Square className="w-3 h-3 text-[var(--fn-accent)]" />
+                        ) : (
+                          <Play className="w-3 h-3" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loadingAudio}
+                        onClick={() => void handleSelectBuiltInTrack(track)}
+                        className="flex-1 min-w-0 text-left cursor-pointer disabled:opacity-50"
+                      >
+                        <span className="font-medium block truncate">
+                          {track.title}{' '}
+                          <span className="text-[10px] font-normal text-[var(--fn-muted)]">
+                            · {track.category}
+                          </span>
+                        </span>
+                        <span className="text-[10px] text-[var(--fn-muted)] block truncate">
+                          {track.mood} · {track.durationSeconds}s · {track.licenseName}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1086,7 +1245,7 @@ export function StudioView({
               <Video className="w-4 h-4" />
               {busy
                 ? `Exporting${exportProgress ? ` (${exportProgress.pct}%)` : '...'}`
-                : 'Export & download video (WebM)'}
+                : 'Export & download video'}
             </button>
             {selectedPhotos.length === 0 && (
               <p className="text-[11px] text-[var(--fn-muted)]">
@@ -1130,28 +1289,6 @@ export function StudioView({
           {notice && (
             <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-3 py-2 text-xs">
               {notice}
-            </div>
-          )}
-
-          {result && (
-            <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-3 py-2.5 text-xs space-y-2">
-              <p className="font-medium">
-                Ready: {result.filename} ({result.resolution} · {result.durationSeconds}s ·{' '}
-                {formatBytes(result.sizeBytes)})
-              </p>
-              <video
-                src={result.downloadUrl}
-                controls
-                playsInline
-                className="w-full max-h-40 bg-black"
-              />
-              <a
-                href={result.downloadUrl}
-                download={result.filename}
-                className="inline-flex items-center gap-1.5 text-[var(--fn-accent)] font-medium underline"
-              >
-                <Download className="w-3.5 h-3.5" /> Download again
-              </a>
             </div>
           )}
         </aside>

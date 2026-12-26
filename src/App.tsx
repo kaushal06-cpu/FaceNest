@@ -1,6 +1,6 @@
 import { getBrowserRun, listBrowserRunSummaries } from './utils/facenestDb';
-import { useCallback, useEffect, useState } from 'react';
-import { Moon, Sun } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type TouchEvent } from 'react';
+import { Moon, RefreshCw, Sun } from 'lucide-react';
 import { backendApi } from './api/backendClient';
 import { FaceNestLogo } from './components/FaceNestLogo';
 import { LogoOptionsPanel } from './components/LogoOptionsPanel';
@@ -91,6 +91,9 @@ export default function App() {
   const [reopenVideoEntry, setReopenVideoEntry] = useState<MediaHistoryRecord | null>(null);
   const [reopenStudioEntry, setReopenStudioEntry] = useState<MediaHistoryRecord | null>(null);
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
+  const [pullDistance, setPullDistance] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const touchStartYRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -152,8 +155,81 @@ export default function App() {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   };
 
+  const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
+    if (window.scrollY <= 0 && e.touches.length === 1) {
+      touchStartYRef.current = e.touches[0].clientY;
+    } else {
+      touchStartYRef.current = null;
+    }
+  };
+
+  const handleTouchMove = (e: TouchEvent<HTMLDivElement>) => {
+    if (touchStartYRef.current === null || refreshing) return;
+    const dy = e.touches[0].clientY - touchStartYRef.current;
+    if (dy > 0 && window.scrollY <= 0) {
+      setPullDistance(Math.min(84, dy * 0.55));
+    } else if (dy < 0) {
+      setPullDistance(0);
+    }
+  };
+
+  const handleTouchEnd = async () => {
+    const shouldRefresh = pullDistance >= 64 && !refreshing;
+    touchStartYRef.current = null;
+    if (!shouldRefresh) {
+      setPullDistance(0);
+      return;
+    }
+    setRefreshing(true);
+    setPullDistance(44);
+    try {
+      await refreshHealth();
+      bumpHistory();
+      const savedRunId = activeRunId || localStorage.getItem('facenest_run');
+      if (savedRunId) {
+        const latest = await getBrowserRun(savedRunId);
+        if (latest) {
+          setActiveBrowserRun(latest);
+          setActiveResult(latest.result);
+          setActiveRunId(latest.id);
+          setUndoDepth(latest.undoStack.length);
+        }
+      }
+      // Keep the user on the exact same screen & tab
+    } finally {
+      window.setTimeout(() => {
+        setRefreshing(false);
+        setPullDistance(0);
+      }, 280);
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-[var(--fn-bg)] text-[var(--fn-ink)] flex flex-col">
+    <div
+      className="min-h-screen bg-[var(--fn-bg)] text-[var(--fn-ink)] flex flex-col overflow-x-hidden"
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={() => void handleTouchEnd()}
+      onTouchCancel={() => {
+        touchStartYRef.current = null;
+        setPullDistance(0);
+      }}
+    >
+      {pullDistance > 8 && (
+        <div
+          className="fixed top-0 left-0 right-0 z-50 flex items-center justify-center pointer-events-none fn-transition"
+          style={{ transform: `translateY(${Math.min(56, pullDistance - 24)}px)` }}
+        >
+          <span className="px-3 py-1.5 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[11px] font-medium inline-flex items-center gap-1.5 shadow-sm">
+            <RefreshCw className={`w-3 h-3 ${refreshing ? 'animate-spin' : ''}`} />
+            {refreshing
+              ? 'Refreshing view...'
+              : pullDistance >= 64
+                ? 'Release to refresh'
+                : 'Pull to refresh'}
+          </span>
+        </div>
+      )}
       <header className="border-b border-[var(--fn-border)] bg-[var(--fn-bg)] sticky top-0 z-30">
         <div className="max-w-[1280px] mx-auto px-4 sm:px-8">
           <div className="h-14 sm:h-16 flex items-center justify-between gap-3">
@@ -225,7 +301,7 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`text-[12px] font-medium py-2.5 border-b-2 fn-transition cursor-pointer whitespace-nowrap ${
+                  className={`text-[12px] font-medium min-h-[42px] px-2 py-2.5 border-b-2 fn-transition cursor-pointer whitespace-nowrap ${
                     active
                       ? 'text-[var(--fn-ink)] border-[var(--fn-accent)]'
                       : 'text-[var(--fn-muted)] hover:text-[var(--fn-ink)] border-transparent'
@@ -240,7 +316,7 @@ export default function App() {
       </header>
 
       {/* All tabs stay mounted so switching tabs NEVER stops work or resets inputs */}
-      <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-8 sm:py-12">
+      <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-5 sm:py-12">
         <div className={activeTab === 'sort' ? '' : 'hidden'} aria-hidden={activeTab !== 'sort'}>
           <SortView
             health={health}
@@ -316,10 +392,17 @@ export default function App() {
             onReopenVideoHistory={(entry) => {
               setReopenVideoEntry(entry);
               setActiveTab('video');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onReopenStudioHistory={(entry) => {
               setReopenStudioEntry(entry);
               setActiveTab('studio');
+              try {
+                localStorage.setItem('facenest_tab', 'studio');
+              } catch {
+                // ignore
+              }
+              window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             onAllDataCleared={clearActiveRunState}
           />
@@ -328,10 +411,17 @@ export default function App() {
         <div className={activeTab === 'extras' ? '' : 'hidden'} aria-hidden={activeTab !== 'extras'}>
           <ExtrasView
             health={health}
+            refreshToken={historyRefreshToken}
             activeRunId={activeRunId}
             activeResult={activeResult}
             activeBrowserRun={activeBrowserRun}
             undoDepth={undoDepth}
+            onBrowserRunSelected={(run) => {
+              setActiveBrowserRun(run);
+              setActiveResult(run.result);
+              setActiveRunId(run.id);
+              setUndoDepth(run.undoStack.length);
+            }}
             onBrowserRunUpdated={updateBrowserRunState}
             onResultUpdated={(res, rid, depth) => {
               setActiveResult(res);
