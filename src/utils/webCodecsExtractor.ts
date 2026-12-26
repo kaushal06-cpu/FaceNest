@@ -319,9 +319,6 @@ export async function extractMp4FramesWithWebCodecs(
 
   // Feed file in 2MB chunks, draining decoder queue as we go
   const CHUNK_SIZE = 2 * 1024 * 1024;
-  let offset = 0;
-  let trackReady = false;
-
   const drainSamples = async () => {
     while (sampleQueue.length > 0 && decoder && !decodeError) {
       if (options.shouldCancel?.()) {
@@ -352,32 +349,35 @@ export async function extractMp4FramesWithWebCodecs(
     }
   };
 
+  let offset = 0;
+  const append = async () => {
+    const end = Math.min(file.size, offset + CHUNK_SIZE);
+    const buf = await file.slice(offset, end).arrayBuffer();
+    const ab = Object.assign(buf, { fileStart: offset });
+    const next = mp4file.appendBuffer(ab as Parameters<typeof mp4file.appendBuffer>[0]) as unknown as number | undefined;
+    return { end, next };
+  };
+
   try {
+    // Pass 1: read the index (phones often store it at the END of the file).
+    while (offset < file.size && !track && !decodeError) {
+      const { end, next } = await append();
+      offset = typeof next === 'number' && next > offset ? next : end;
+    }
+    if (!track) mp4file.flush();
+    await readyPromise;
+
+    // Pass 2: rewind to the first frame and decode to the end.
+    offset = mp4file.seek(0, true).offset;
     while (offset < file.size) {
       if (options.shouldCancel?.()) {
         cancelled = true;
         break;
       }
       if (options.waitIfPaused) await options.waitIfPaused();
-      const end = Math.min(file.size, offset + CHUNK_SIZE);
-      const buf = await file.slice(offset, end).arrayBuffer();
-      const ab = Object.assign(buf, { fileStart: offset });
-      mp4file.appendBuffer(ab as Parameters<typeof mp4file.appendBuffer>[0]);
-      offset = end;
-
-      if (!trackReady && (track || decodeError)) {
-        await readyPromise;
-        trackReady = true;
-      }
-      if (trackReady) {
-        await drainSamples();
-      }
+      offset = (await append()).end;
+      await drainSamples();
       if (decodeError) throw decodeError;
-    }
-
-    if (!trackReady) {
-      mp4file.flush();
-      await readyPromise;
     }
     if (!cancelled) {
       mp4file.flush();
@@ -389,6 +389,7 @@ export async function extractMp4FramesWithWebCodecs(
     }
     await frameWriteChain;
     if (decodeError) throw decodeError;
+    if (!cancelled && savedCount === 0) throw new Error('The fast decoder returned no frames.');
   } finally {
     try {
       const activeDecoder = decoder as VideoDecoder | null;
