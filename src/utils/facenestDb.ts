@@ -53,7 +53,12 @@ export interface StoredBrowserRun {
   cacheHits: number;
   videoFps?: number;
   result: EngineImportResult;
-  undoStack: Array<{ action: string; result: EngineImportResult }>;
+  undoStack: Array<{
+    action: string;
+    result: EngineImportResult;
+    timestamp?: number;
+    constraintsSnapshot?: { mustLink: Array<[string, string]>; cannotLink: Array<[string, string]> };
+  }>;
   items: StoredRunItem[];
   thumbnails: string[];
   /** Compact cropped face JPEG data URLs keyed by cluster_id for instant person cards on reload. */

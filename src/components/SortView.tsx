@@ -3,33 +3,43 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   Check,
+  Columns2,
   Download,
   FileText,
   FolderOpen,
   GitMerge,
   HardDrive,
+  History,
   Images,
+  Loader2,
   Play,
   RotateCcw,
   SlidersHorizontal,
   Trash2,
   Upload,
+  UserX,
   X,
 } from 'lucide-react';
 import { backendApi, runZipUrl } from '../api/backendClient';
 import {
+  cosineSimilarity,
   faceConstraintKey,
+  l2Normalize,
   mergeEngineClusters,
   renameEngineCluster,
   sanitizeFolderName,
   splitFaceToNewCluster,
+  type ClusteringConstraints,
 } from '../engine/facenestEngine';
 import {
   clearClusteringConstraints,
   countClusteringConstraints,
   loadClusteringConstraints,
+  recordClusterPairCannotLink,
   recordMergeConstraint,
   recordSplitConstraint,
+  removeCannotLinkPair,
+  saveClusteringConstraints,
 } from '../utils/clusteringConstraints';
 import {
   clearKnownPeople,
@@ -80,7 +90,9 @@ import {
   findSuggestedClusterMerges,
   findSuspiciousMatches,
   getGroupPhotoIds,
+  moveAllFlaggedFaces,
   moveFaceToCluster,
+  runMergeAllFixedPoint,
   type SuspiciousMatchFlag,
 } from '../utils/suspiciousMatches';
 import {
@@ -159,6 +171,37 @@ async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
   return Array.from(dt.files ?? []);
 }
 
+const MATCH_THRESHOLD_STORAGE_KEY = 'facenest_match_threshold_v1';
+
+function clampThreshold(v: number): number {
+  if (!Number.isFinite(v)) return 0.45;
+  return Math.max(0.25, Math.min(0.85, Math.round(v * 100) / 100));
+}
+
+function loadSavedMatchThreshold(): number | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  try {
+    const raw = window.localStorage.getItem(MATCH_THRESHOLD_STORAGE_KEY);
+    if (raw === null || raw.trim() === '') return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampThreshold(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveMatchThresholdSync(val: number): number {
+  const clean = clampThreshold(val);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(MATCH_THRESHOLD_STORAGE_KEY, clean.toFixed(2));
+    } catch {
+      // ignore
+    }
+  }
+  return clean;
+}
+
 export function SortView({
   health,
   activeResult,
@@ -176,14 +219,30 @@ export function SortView({
   const [uploadStats, setUploadStats] = useState<UploadCategoryStats | null>(null);
   const [showUnsupported, setShowUnsupported] = useState(false);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
-  const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
+  // Match strictness persists synchronously in localStorage and NEVER changes by itself.
+  const [matchThreshold, setMatchThreshold] = useState<number>(() => loadSavedMatchThreshold() ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
   const [crowdMode, setCrowdMode] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(true);
+  const [constraintsState, setConstraintsState] = useState<ClusteringConstraints>(() => loadClusteringConstraints());
   const [savedCorrectionsCount, setSavedCorrectionsCount] = useState(() => countClusteringConstraints());
+  const [showConstraintsPanel, setShowConstraintsPanel] = useState(false);
   const [knownPeople, setKnownPeople] = useState<KnownPersonRecord[]>(() => loadKnownPeople());
   const [showKnownPeople, setShowKnownPeople] = useState(false);
   const [showSuggestedMerges, setShowSuggestedMerges] = useState(false);
+  const [excludedMergePairIds, setExcludedMergePairIds] = useState<Set<string>>(new Set());
+  const [comparePair, setComparePair] = useState<{ targetId: string; sourceId: string } | null>(null);
+  const [showRecentActions, setShowRecentActions] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [lastRegroupDiff, setLastRegroupDiff] = useState<{
+    threshold: number;
+    peopleBefore: number;
+    peopleAfter: number;
+    reviewBefore: number;
+    reviewAfter: number;
+    groupsBefore: number;
+    groupsAfter: number;
+  } | null>(null);
   const [showReviewScreen, setShowReviewScreen] = useState(false);
   const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(true);
   const [speedProfile, setSpeedProfile] = useState<SpeedProfile>('responsive');
@@ -292,7 +351,11 @@ export function SortView({
           setSavedDraft(mergedDraft);
         }
         setSourceLabel(draft.sourceLabel);
-        setMatchThreshold(draft.matchThreshold);
+        // Only seed matchThreshold from draft if user has never saved a value in localStorage.
+        if (loadSavedMatchThreshold() === null && Number.isFinite(draft.matchThreshold)) {
+          const clean = saveMatchThresholdSync(draft.matchThreshold);
+          setMatchThreshold(clean);
+        }
         setFastMode(draft.fastMode);
         setCrowdMode(Boolean(draft.crowdMode));
         setRetryCloseup(draft.retryCloseup);
@@ -346,11 +409,12 @@ export function SortView({
     }
   }, [selectedClusterId]);
 
+  // NEVER overwrite the user's chosen Match Strictness when reopening History or switching runs.
   useEffect(() => {
-    if (activeResult?.match_threshold) {
-      setMatchThreshold(activeResult.match_threshold);
-    }
     setSuspiciousFlags(null);
+    setExcludedMergePairIds(new Set());
+    setComparePair(null);
+    setLastRegroupDiff(null);
   }, [activeRunId]);
 
   // Map full-res picked originals (when still in memory) for sharp lightbox zoom & ZIP downloads.
@@ -386,9 +450,20 @@ export function SortView({
   );
 
   const suggestedMerges = useMemo(
-    () => (activeResult ? findSuggestedClusterMerges(activeResult, matchThreshold) : []),
-    [activeResult, matchThreshold]
+    () =>
+      activeResult
+        ? findSuggestedClusterMerges(activeResult, matchThreshold, Infinity, constraintsState)
+        : [],
+    [activeResult, matchThreshold, constraintsState]
   );
+
+  const mergeAllPreview = useMemo(() => {
+    if (!activeResult || !showSuggestedMerges || suggestedMerges.length === 0) return null;
+    return runMergeAllFixedPoint(activeResult, matchThreshold, {
+      excludedPairIds: excludedMergePairIds,
+      constraints: constraintsState,
+    });
+  }, [activeResult, showSuggestedMerges, suggestedMerges.length, matchThreshold, excludedMergePairIds, constraintsState]);
 
   const reviewUncertainFlags = useMemo(
     () => (activeResult && showReviewScreen ? findSuspiciousMatches(activeResult, matchThreshold) : []),
@@ -682,7 +757,23 @@ export function SortView({
     }
   };
 
-  const applyBrowserMutation = (action: string, nextResult: EngineImportResult) => {
+  const updateConstraints = (next: ClusteringConstraints) => {
+    setConstraintsState(next);
+    setSavedCorrectionsCount(countClusteringConstraints(next));
+  };
+
+  const handleMatchThresholdChange = (raw: number) => {
+    const clean = saveMatchThresholdSync(raw);
+    setMatchThreshold(clean);
+  };
+
+  const flushPaint = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
+
+  const applyBrowserMutation = (
+    action: string,
+    nextResult: EngineImportResult,
+    constraintsSnapshot?: ClusteringConstraints
+  ) => {
     if (!activeBrowserRun) return;
     const hydrated: EngineImportResult = {
       ...nextResult,
@@ -692,68 +783,128 @@ export function SortView({
       ...activeBrowserRun,
       matchThreshold: hydrated.match_threshold ?? activeBrowserRun.matchThreshold,
       result: hydrated,
-      undoStack: [...activeBrowserRun.undoStack.slice(-19), { action, result: activeBrowserRun.result }],
+      undoStack: [
+        ...activeBrowserRun.undoStack.slice(-29),
+        {
+          action,
+          result: activeBrowserRun.result,
+          timestamp: Date.now(),
+          constraintsSnapshot,
+        },
+      ],
     };
     onBrowserRunUpdated(updated);
     setSuspiciousFlags(null);
   };
 
-  const handleRegroup = async (newThreshold: number) => {
+  const handleRegroup = async (requestedThreshold: number) => {
+    const newThreshold = saveMatchThresholdSync(requestedThreshold);
     setMatchThreshold(newThreshold);
     if (!activeResult) return;
 
-    if (activeBrowserRun) {
-      const rebuilt = buildResultFromObservations(
-        activeBrowserRun.id,
-        activeBrowserRun.sourceLabel,
-        activeBrowserRun.result.all_faces ?? [],
-        activeBrowserRun.result.no_face_paths,
-        activeBrowserRun.result.unreadable_files,
-        activeBrowserRun.result.total_images_scanned,
-        newThreshold,
-        activeBrowserRun.provider,
-        activeBrowserRun.cacheHits,
-        activeBrowserRun.elapsedSeconds
-      );
-      applyBrowserMutation(`Regroup at ${newThreshold.toFixed(2)}`, rebuilt);
-      setNotice(`Regrouped instantly at ${newThreshold.toFixed(2)} without rescanning.`);
-      return;
-    }
+    setBusyAction('apply');
+    await flushPaint();
+    try {
+      const peopleBefore = activeResult.clusters.length;
+      const reviewBefore = activeResult.review_paths?.length ?? activeResult.review_faces.length;
+      const groupsBefore = getGroupPhotoIds(activeResult).size;
 
-    if (activeRunId && health?.ok) {
-      try {
-        const res = await backendApi.regroupRun(activeRunId, newThreshold, false);
-        onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
-        setNotice(`Regrouped at ${newThreshold.toFixed(2)}.`);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Regrouping failed.');
+      if (activeBrowserRun) {
+        const currentConstraints = loadClusteringConstraints();
+        const rebuilt = buildResultFromObservations(
+          activeBrowserRun.id,
+          activeBrowserRun.sourceLabel,
+          activeBrowserRun.result.all_faces ?? [],
+          activeBrowserRun.result.no_face_paths,
+          activeBrowserRun.result.unreadable_files,
+          activeBrowserRun.result.total_images_scanned,
+          newThreshold,
+          activeBrowserRun.provider,
+          activeBrowserRun.cacheHits,
+          activeBrowserRun.elapsedSeconds,
+          currentConstraints,
+          true,
+          { exactThreshold: true }
+        );
+        const peopleAfter = rebuilt.clusters.length;
+        const reviewAfter = rebuilt.review_paths?.length ?? rebuilt.review_faces.length;
+        const groupsAfter = getGroupPhotoIds(rebuilt).size;
+        setLastRegroupDiff({
+          threshold: newThreshold,
+          peopleBefore,
+          peopleAfter,
+          reviewBefore,
+          reviewAfter,
+          groupsBefore,
+          groupsAfter,
+        });
+        applyBrowserMutation(`Apply strictness ${newThreshold.toFixed(2)}`, rebuilt);
+        setNotice(
+          `Applied ${newThreshold.toFixed(2)}: People ${peopleBefore} → ${peopleAfter}, Review ${reviewBefore} → ${reviewAfter}, Group photos ${groupsBefore} → ${groupsAfter}.`
+        );
+        return;
       }
+
+      if (activeRunId && health?.ok) {
+        const res = await backendApi.regroupRun(activeRunId, newThreshold, false);
+        const nextPayload = res.payload as unknown as EngineImportResult;
+        setLastRegroupDiff({
+          threshold: newThreshold,
+          peopleBefore,
+          peopleAfter: nextPayload.clusters?.length ?? 0,
+          reviewBefore,
+          reviewAfter: nextPayload.review_paths?.length ?? nextPayload.review_faces?.length ?? 0,
+          groupsBefore,
+          groupsAfter: getGroupPhotoIds(nextPayload).size,
+        });
+        onResultReady(nextPayload, activeRunId, res.undo_depth);
+        setNotice(`Applied ${newThreshold.toFixed(2)}.`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Regrouping failed.');
+    } finally {
+      setBusyAction(null);
     }
   };
 
-  const handleUndo = async () => {
-    if (activeBrowserRun && activeBrowserRun.undoStack.length > 0) {
-      const stack = [...activeBrowserRun.undoStack];
-      const prev = stack.pop()!;
-      onBrowserRunUpdated({
-        ...activeBrowserRun,
-        result: prev.result,
-        matchThreshold: prev.result.match_threshold ?? activeBrowserRun.matchThreshold,
-        undoStack: stack,
-      });
-      setNotice(`Undid: ${prev.action}`);
-      return;
-    }
-    if (activeRunId && health?.ok) {
-      try {
+  const handleUndo = async (steps = 1) => {
+    setBusyAction('undo');
+    await flushPaint();
+    try {
+      if (activeBrowserRun && activeBrowserRun.undoStack.length > 0) {
+        const stack = [...activeBrowserRun.undoStack];
+        const count = Math.max(1, Math.min(steps, stack.length));
+        let restored = activeBrowserRun.undoStack[stack.length - 1];
+        for (let i = 0; i < count; i++) {
+          restored = stack.pop()!;
+        }
+        if (restored.constraintsSnapshot) {
+          saveClusteringConstraints(restored.constraintsSnapshot);
+          updateConstraints(restored.constraintsSnapshot);
+        }
+        // Keep the user's Match Strictness slider value intact on Undo.
+        onBrowserRunUpdated({
+          ...activeBrowserRun,
+          result: restored.result,
+          matchThreshold: restored.result.match_threshold ?? activeBrowserRun.matchThreshold,
+          undoStack: stack,
+        });
+        setLastRegroupDiff(null);
+        setExcludedMergePairIds(new Set());
+        setNotice(count > 1 ? `Undid ${count} actions (back to before: ${restored.action}).` : `Undid: ${restored.action}`);
+        return;
+      }
+      if (activeRunId && health?.ok) {
         const res = await backendApi.undoRun(activeRunId);
         if (res.ok && res.payload) {
           onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth ?? 0);
           setNotice(`Undid: ${res.undone_action ?? 'last change'}`);
         }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Undo failed.');
       }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Undo failed.');
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -780,50 +931,39 @@ export function SortView({
     }
   };
 
-  const handleMergePair = (targetId: string, sourceId: string, label = 'Merge split groups') => {
-    if (!activeBrowserRun || targetId === sourceId) return;
+  const handleMarkNotSamePerson = (clusterIdA: string, clusterIdB: string) => {
+    if (!activeBrowserRun || clusterIdA === clusterIdB) return;
     const allFaces = activeBrowserRun.result.all_faces ?? [];
-    const targetCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === targetId);
-    const sourceCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === sourceId);
-    if (!targetCluster || !sourceCluster) return;
-    const targetKeys = targetCluster.face_ids
+    const cA = activeBrowserRun.result.clusters.find((c) => c.cluster_id === clusterIdA);
+    const cB = activeBrowserRun.result.clusters.find((c) => c.cluster_id === clusterIdB);
+    if (!cA || !cB) return;
+    const prevConstraints = loadClusteringConstraints();
+    const keysA = cA.face_ids
       .map((fid) => allFaces.find((f) => f.face_id === fid))
       .filter((f): f is NonNullable<typeof f> => Boolean(f))
       .map(faceConstraintKey);
-    const sourceKeys = sourceCluster.face_ids
+    const keysB = cB.face_ids
       .map((fid) => allFaces.find((f) => f.face_id === fid))
       .filter((f): f is NonNullable<typeof f> => Boolean(f))
       .map(faceConstraintKey);
-    const updatedConstraints = recordMergeConstraint(targetKeys, sourceKeys);
-    setSavedCorrectionsCount(countClusteringConstraints(updatedConstraints));
-    const next = mergeEngineClusters(activeBrowserRun.result, targetId, sourceId);
-    applyBrowserMutation(label, next);
-    setNotice(`Merged "${sourceCluster.name}" into "${targetCluster.name}" and remembered this correction.`);
+    const nextConstraints = recordClusterPairCannotLink(keysA, keysB);
+    updateConstraints(nextConstraints);
+    // Record an Undo entry so "Not the same person" can also be undone in one click.
+    applyBrowserMutation(`Mark "${cA.name}" ≠ "${cB.name}"`, activeBrowserRun.result, prevConstraints);
+    setComparePair(null);
+    setNotice(`Remembered that "${cA.name}" and "${cB.name}" are not the same person.`);
   };
 
-  const handleMergeAllSuggested = () => {
-    if (!activeBrowserRun || suggestedMerges.length === 0) return;
-    let current = activeBrowserRun.result;
-    let mergedCount = 0;
-    const allFaces = activeBrowserRun.result.all_faces ?? [];
-    const redirected = new Map<string, string>();
-    const resolveId = (id: string) => {
-      let cur = id;
-      const seen = new Set<string>();
-      while (redirected.has(cur) && !seen.has(cur)) {
-        seen.add(cur);
-        cur = redirected.get(cur)!;
-      }
-      return cur;
-    };
-    let latestConstraints = loadClusteringConstraints();
-    for (const pair of suggestedMerges) {
-      const targetId = resolveId(pair.targetClusterId);
-      const sourceId = resolveId(pair.sourceClusterId);
-      if (targetId === sourceId) continue;
-      const targetCluster = current.clusters.find((c) => c.cluster_id === targetId);
-      const sourceCluster = current.clusters.find((c) => c.cluster_id === sourceId);
-      if (!targetCluster || !sourceCluster) continue;
+  const handleMergePair = async (targetId: string, sourceId: string, label = 'Merge split groups') => {
+    if (!activeBrowserRun || targetId === sourceId) return;
+    setBusyAction(`merge:${targetId}:${sourceId}`);
+    await flushPaint();
+    try {
+      const allFaces = activeBrowserRun.result.all_faces ?? [];
+      const targetCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === targetId);
+      const sourceCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === sourceId);
+      if (!targetCluster || !sourceCluster) return;
+      const prevConstraints = loadClusteringConstraints();
       const targetKeys = targetCluster.face_ids
         .map((fid) => allFaces.find((f) => f.face_id === fid))
         .filter((f): f is NonNullable<typeof f> => Boolean(f))
@@ -832,119 +972,240 @@ export function SortView({
         .map((fid) => allFaces.find((f) => f.face_id === fid))
         .filter((f): f is NonNullable<typeof f> => Boolean(f))
         .map(faceConstraintKey);
-      latestConstraints = recordMergeConstraint(targetKeys, sourceKeys);
-      current = mergeEngineClusters(current, targetId, sourceId);
-      redirected.set(sourceId, targetId);
-      mergedCount += 1;
+      const updatedConstraints = recordMergeConstraint(targetKeys, sourceKeys);
+      updateConstraints(updatedConstraints);
+      const next = mergeEngineClusters(activeBrowserRun.result, targetId, sourceId);
+      applyBrowserMutation(label, next, prevConstraints);
+      setComparePair(null);
+      setNotice(`Merged "${sourceCluster.name}" into "${targetCluster.name}" and remembered this correction.`);
+    } finally {
+      setBusyAction(null);
     }
-    if (mergedCount === 0) return;
-    setSavedCorrectionsCount(countClusteringConstraints(latestConstraints));
-    applyBrowserMutation(`Merge ${mergedCount} split group(s)`, current);
-    setShowSuggestedMerges(false);
-    setNotice(`Merged ${mergedCount} split group(s) and remembered these corrections.`);
   };
 
-  const handleMoveAllSuggested = () => {
+  const handleMergeAllSuggested = async () => {
+    if (!activeBrowserRun || suggestedMerges.length === 0) return;
+    setBusyAction('merge-all');
+    await flushPaint();
+    try {
+      const prevConstraints = loadClusteringConstraints();
+      const outcome = runMergeAllFixedPoint(activeBrowserRun.result, matchThreshold, {
+        excludedPairIds: excludedMergePairIds,
+        constraints: prevConstraints,
+      });
+      if (outcome.totalMerges === 0) {
+        setNotice('No eligible merges selected.');
+        return;
+      }
+      let latestConstraints = prevConstraints;
+      for (const rec of outcome.constraintRecords) {
+        latestConstraints = recordMergeConstraint(rec.targetKeys, rec.sourceKeys);
+      }
+      updateConstraints(latestConstraints);
+      applyBrowserMutation(
+        `Merge all (${outcome.totalMerges} merges, ${outcome.peopleBefore} → ${outcome.peopleAfter} people)`,
+        outcome.result,
+        prevConstraints
+      );
+      setExcludedMergePairIds(new Set());
+      setShowSuggestedMerges(false);
+      setNotice(
+        `Merged ${outcome.totalMerges} group pair(s) across ${outcome.rounds} pass(es)` +
+          (outcome.followUpMerges > 0 ? ` (${outcome.followUpMerges} follow-up merge(s) found after merging)` : '') +
+          `. People: ${outcome.peopleBefore} → ${outcome.peopleAfter}. Tap Undo to revert everything in one step.`
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleMoveAllSuggested = async () => {
     if (!activeBrowserRun || !suspiciousFlags) return;
-    let current = activeBrowserRun.result;
-    let moved = 0;
-    for (const flag of suspiciousFlags) {
-      const to = flag.closestOtherClusterId;
-      const has = (id: string) => current.clusters.some((c) => c.cluster_id === id);
-      if (!to || !has(to) || !has(flag.clusterId)) continue;
-      current = moveFaceToCluster(current, flag.clusterId, to, flag.faceId);
-      moved += 1;
+    setBusyAction('move-all');
+    await flushPaint();
+    try {
+      const outcome = moveAllFlaggedFaces(activeBrowserRun.result, suspiciousFlags);
+      if (outcome.movedCount === 0) {
+        setNotice(
+          outcome.skippedSamePhotoCount > 0
+            ? `Skipped ${outcome.skippedSamePhotoCount} move(s) to avoid placing two faces from the same photo in one person.`
+            : 'No flagged faces had a target suggestion.'
+        );
+        return;
+      }
+      applyBrowserMutation(`Move ${outcome.movedCount} flagged face(s)`, outcome.result);
+      setSuspiciousFlags(null);
+      setNotice(
+        `Moved ${outcome.movedCount} face(s)` +
+          (outcome.skippedSamePhotoCount > 0
+            ? ` (${outcome.skippedSamePhotoCount} skipped for same-photo safety)`
+            : '') +
+          '. Use Undo if any are wrong.'
+      );
+    } finally {
+      setBusyAction(null);
     }
-    if (moved === 0) return;
-    applyBrowserMutation(`Move ${moved} face(s)`, current);
-    setSuspiciousFlags(null);
-    setNotice(`Moved ${moved} face(s). Use Undo if any are wrong.`);
   };
 
-  const handleAssignUnclearFace = (faceId: string, targetClusterId: string | '__new__') => {
-    if (!activeBrowserRun) return;
+  const handleBulkAssignUnclearFaces = (faceIds: string[], targetClusterId: string | '__new__') => {
+    if (!activeBrowserRun || faceIds.length === 0) return;
     const allFaces = activeBrowserRun.result.all_faces ?? [];
-    const face = allFaces.find((f) => f.face_id === faceId);
-    if (!face) return;
+    const faceById = new Map(allFaces.map((f) => [f.face_id, f]));
+    const selectedFaces = faceIds
+      .map((id) => faceById.get(id))
+      .filter((f): f is NonNullable<typeof f> => Boolean(f));
+    if (selectedFaces.length === 0) return;
 
-    const remainingReview = (activeBrowserRun.result.review_faces ?? []).filter((f) => f.face_id !== faceId);
-    const remainingReviewPaths = Array.from(new Set(remainingReview.map((f) => f.photo_path)));
+    const prevConstraints = loadClusteringConstraints();
+    let updatedConstraints = prevConstraints;
+    const assignedIds = new Set<string>();
+    let skippedSamePhoto = 0;
 
     if (targetClusterId === '__new__') {
+      const usedPhotos = new Set<string>();
+      const accepted: typeof selectedFaces = [];
+      for (const f of selectedFaces) {
+        if (f.photo_path && usedPhotos.has(f.photo_path)) {
+          skippedSamePhoto += 1;
+          continue;
+        }
+        if (f.photo_path) usedPhotos.add(f.photo_path);
+        accepted.push(f);
+        assignedIds.add(f.face_id);
+      }
+      if (accepted.length === 0) return;
       const nextNum = activeBrowserRun.result.clusters.length + 1;
       const newCluster = {
         cluster_id: `person-review-${Date.now().toString(36)}`,
         name: `Person ${nextNum}`,
         is_named: false,
-        face_ids: [faceId],
-        centroid: face.embedding,
+        face_ids: accepted.map((f) => f.face_id),
+        centroid: accepted[0].embedding,
       };
-      applyBrowserMutation('Create person from Review face', {
-        ...activeBrowserRun.result,
-        clusters: [...activeBrowserRun.result.clusters, newCluster],
-        review_faces: remainingReview,
-        review_paths: remainingReviewPaths,
-      });
-      setNotice(`Created "${newCluster.name}" from Review face.`);
+      const remainingReview = (activeBrowserRun.result.review_faces ?? []).filter((f) => !assignedIds.has(f.face_id));
+      const remainingReviewPaths = Array.from(new Set(remainingReview.map((f) => f.photo_path)));
+      applyBrowserMutation(
+        `Create "${newCluster.name}" from ${accepted.length} Review face(s)`,
+        {
+          ...activeBrowserRun.result,
+          clusters: [...activeBrowserRun.result.clusters, newCluster],
+          review_faces: remainingReview,
+          review_paths: remainingReviewPaths,
+        },
+        prevConstraints
+      );
+      setNotice(
+        `Created "${newCluster.name}" with ${accepted.length} face(s)` +
+          (skippedSamePhoto > 0 ? ` (${skippedSamePhoto} skipped to keep one face per photo).` : '.')
+      );
       return;
     }
 
     const targetCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === targetClusterId);
     if (!targetCluster) return;
+    const targetPhotos = new Set<string>();
+    for (const fid of targetCluster.face_ids) {
+      const pp = faceById.get(fid)?.photo_path;
+      if (pp) targetPhotos.add(pp);
+    }
     const targetKeys = targetCluster.face_ids
-      .map((fid) => allFaces.find((f) => f.face_id === fid))
+      .map((fid) => faceById.get(fid))
       .filter((f): f is NonNullable<typeof f> => Boolean(f))
       .map(faceConstraintKey);
-    const updatedConstraints = recordMergeConstraint(targetKeys, [faceConstraintKey(face)]);
-    setSavedCorrectionsCount(countClusteringConstraints(updatedConstraints));
 
+    const addedIds: string[] = [];
+    const addedKeys: string[] = [];
+    for (const f of selectedFaces) {
+      if (f.photo_path && targetPhotos.has(f.photo_path)) {
+        skippedSamePhoto += 1;
+        continue;
+      }
+      if (f.photo_path) targetPhotos.add(f.photo_path);
+      addedIds.push(f.face_id);
+      addedKeys.push(faceConstraintKey(f));
+      assignedIds.add(f.face_id);
+    }
+    if (addedIds.length === 0) {
+      setNotice('Skipped: that person already has a face from the same photo.');
+      return;
+    }
+
+    updatedConstraints = recordMergeConstraint(targetKeys, addedKeys);
+    updateConstraints(updatedConstraints);
+
+    const remainingReview = (activeBrowserRun.result.review_faces ?? []).filter((f) => !assignedIds.has(f.face_id));
+    const remainingReviewPaths = Array.from(new Set(remainingReview.map((f) => f.photo_path)));
     const updatedClusters = activeBrowserRun.result.clusters.map((c) =>
       c.cluster_id === targetClusterId
-        ? { ...c, face_ids: Array.from(new Set([...c.face_ids, faceId])) }
+        ? { ...c, face_ids: Array.from(new Set([...c.face_ids, ...addedIds])) }
         : c
     );
-    applyBrowserMutation(`Assign Review face to ${targetCluster.name}`, {
-      ...activeBrowserRun.result,
-      clusters: updatedClusters,
-      review_faces: remainingReview,
-      review_paths: remainingReviewPaths,
-    });
-    setNotice(`Assigned Review face to "${targetCluster.name}" and remembered this correction.`);
+    applyBrowserMutation(
+      `Assign ${addedIds.length} Review face(s) to ${targetCluster.name}`,
+      {
+        ...activeBrowserRun.result,
+        clusters: updatedClusters,
+        review_faces: remainingReview,
+        review_paths: remainingReviewPaths,
+      },
+      prevConstraints
+    );
+    setNotice(
+      `Assigned ${addedIds.length} Review face(s) to "${targetCluster.name}"` +
+        (skippedSamePhoto > 0 ? ` (${skippedSamePhoto} skipped for same-photo safety)` : '') +
+        ' and remembered.'
+    );
+  };
+
+  const handleAssignUnclearFace = (faceId: string, targetClusterId: string | '__new__') => {
+    handleBulkAssignUnclearFaces([faceId], targetClusterId);
   };
 
   const handleMergeIntoSelected = async (sourceId: string) => {
     if (!activeCluster || sourceId === activeCluster.cluster_id) return;
     if (activeBrowserRun) {
-      const allFaces = activeBrowserRun.result.all_faces ?? [];
-      const targetCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === activeCluster.cluster_id);
-      const sourceCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === sourceId);
-      if (targetCluster && sourceCluster) {
-        const targetKeys = targetCluster.face_ids
-          .map((fid) => allFaces.find((f) => f.face_id === fid))
-          .filter((f): f is NonNullable<typeof f> => Boolean(f))
-          .map(faceConstraintKey);
-        const sourceKeys = sourceCluster.face_ids
-          .map((fid) => allFaces.find((f) => f.face_id === fid))
-          .filter((f): f is NonNullable<typeof f> => Boolean(f))
-          .map(faceConstraintKey);
-        const updatedConstraints = recordMergeConstraint(targetKeys, sourceKeys);
-        setSavedCorrectionsCount(countClusteringConstraints(updatedConstraints));
+      setBusyAction(`merge:${activeCluster.cluster_id}:${sourceId}`);
+      await flushPaint();
+      try {
+        const prevConstraints = loadClusteringConstraints();
+        const allFaces = activeBrowserRun.result.all_faces ?? [];
+        const targetCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === activeCluster.cluster_id);
+        const sourceCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === sourceId);
+        if (targetCluster && sourceCluster) {
+          const targetKeys = targetCluster.face_ids
+            .map((fid) => allFaces.find((f) => f.face_id === fid))
+            .filter((f): f is NonNullable<typeof f> => Boolean(f))
+            .map(faceConstraintKey);
+          const sourceKeys = sourceCluster.face_ids
+            .map((fid) => allFaces.find((f) => f.face_id === fid))
+            .filter((f): f is NonNullable<typeof f> => Boolean(f))
+            .map(faceConstraintKey);
+          const updatedConstraints = recordMergeConstraint(targetKeys, sourceKeys);
+          updateConstraints(updatedConstraints);
+        }
+        const next = mergeEngineClusters(activeBrowserRun.result, activeCluster.cluster_id, sourceId);
+        applyBrowserMutation('Merge people', next, prevConstraints);
+        setComparePair(null);
+        setNotice('Merged people together and remembered this correction.');
+      } finally {
+        setBusyAction(null);
       }
-      const next = mergeEngineClusters(activeBrowserRun.result, activeCluster.cluster_id, sourceId);
-      applyBrowserMutation('Merge people', next);
-      setNotice('Merged people together and remembered this correction.');
     } else if (activeRunId && health?.ok) {
+      setBusyAction(`merge:${activeCluster.cluster_id}:${sourceId}`);
       try {
         const res = await backendApi.mergeClusters(activeRunId, activeCluster.cluster_id, sourceId);
         onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Merge failed.');
+      } finally {
+        setBusyAction(null);
       }
     }
   };
 
   const handleSplitPhoto = (clusterId: string, photoPath: string) => {
     if (!activeBrowserRun) return;
+    const prevConstraints = loadClusteringConstraints();
     const allFaces = activeBrowserRun.result.all_faces ?? [];
     const cluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === clusterId);
     const face = allFaces.find(
@@ -957,9 +1218,9 @@ export function SortView({
       .filter((f): f is NonNullable<typeof f> => Boolean(f))
       .map(faceConstraintKey);
     const updatedConstraints = recordSplitConstraint(faceConstraintKey(face), remainingKeys);
-    setSavedCorrectionsCount(countClusteringConstraints(updatedConstraints));
+    updateConstraints(updatedConstraints);
     const next = splitFaceToNewCluster(activeBrowserRun.result, clusterId, face.face_id);
-    applyBrowserMutation('Split photo to new person', next);
+    applyBrowserMutation('Split photo to new person', next, prevConstraints);
     setNotice('Split selected photo into its own new person and remembered this correction.');
   };
 
@@ -1820,7 +2081,7 @@ export function SortView({
               max={0.85}
               step={0.01}
               value={matchThreshold}
-              onChange={(e) => setMatchThreshold(Number(e.target.value))}
+              onChange={(e) => handleMatchThresholdChange(Number(e.target.value))}
               aria-label="Match strictness slider"
               className="w-full fn-range cursor-pointer"
             />
@@ -1832,45 +2093,159 @@ export function SortView({
             </div>
 
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Regroup people instantly without rescanning. Raise if different people mix together; lower if one person splits into two.
+              Your strictness stays locked until you change it. Tap Apply to regroup from the original face data with this exact value.
             </p>
 
-            {savedCorrectionsCount > 0 && (
-              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--fn-border)] text-xs">
-                <span className="text-[var(--fn-muted)] tabular-nums">
-                  {savedCorrectionsCount} saved merge/split correction{savedCorrectionsCount === 1 ? '' : 's'} active
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    clearClusteringConstraints();
-                    setSavedCorrectionsCount(0);
-                    setNotice('Forgot saved merge/split corrections.');
-                  }}
-                  className="text-[var(--fn-accent)] hover:underline cursor-pointer"
-                >
-                  Forget corrections
-                </button>
+            {activeResult &&
+              typeof activeResult.match_threshold === 'number' &&
+              Math.abs(activeResult.match_threshold - matchThreshold) > 0.001 && (
+                <div className="border-l-2 border-amber-500 bg-[var(--fn-surface)] px-3 py-2 text-[11px] text-[var(--fn-muted)] tabular-nums">
+                  Current groups were made at <span className="font-medium text-[var(--fn-ink)]">{activeResult.match_threshold.toFixed(2)}</span>. Slider stays at{' '}
+                  <span className="font-medium text-[var(--fn-ink)]">{matchThreshold.toFixed(2)}</span> — tap Apply to regroup.
+                </div>
+              )}
+
+            {lastRegroupDiff && (
+              <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 text-[11px] tabular-nums space-y-1">
+                <p className="font-medium text-[var(--fn-ink)]">
+                  Applied {lastRegroupDiff.threshold.toFixed(2)} (exact)
+                </p>
+                <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[var(--fn-muted)]">
+                  <span>
+                    People: <strong className="text-[var(--fn-ink)]">{lastRegroupDiff.peopleBefore} → {lastRegroupDiff.peopleAfter}</strong>
+                  </span>
+                  <span>
+                    Review: <strong className="text-[var(--fn-ink)]">{lastRegroupDiff.reviewBefore} → {lastRegroupDiff.reviewAfter}</strong>
+                  </span>
+                  <span>
+                    Group photos: <strong className="text-[var(--fn-ink)]">{lastRegroupDiff.groupsBefore} → {lastRegroupDiff.groupsAfter}</strong>
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {(savedCorrectionsCount > 0 || constraintsState.cannotLink.length > 0) && (
+              <div className="pt-2 border-t border-[var(--fn-border)] text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowConstraintsPanel((s) => !s)}
+                    className="text-[var(--fn-muted)] hover:text-[var(--fn-ink)] tabular-nums cursor-pointer"
+                  >
+                    {savedCorrectionsCount} saved correction{savedCorrectionsCount === 1 ? '' : 's'} ({constraintsState.cannotLink.length} &ldquo;Not the same&rdquo;) {showConstraintsPanel ? '−' : '+'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearClusteringConstraints();
+                      updateConstraints({ mustLink: [], cannotLink: [] });
+                      setShowConstraintsPanel(false);
+                      setNotice('Forgot saved merge/split and "Not the same person" memory.');
+                    }}
+                    className="text-[var(--fn-accent)] hover:underline cursor-pointer"
+                  >
+                    Forget all
+                  </button>
+                </div>
+                {showConstraintsPanel && (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2">
+                    {constraintsState.cannotLink.length === 0 ? (
+                      <p className="text-[11px] text-[var(--fn-muted)]">No &ldquo;Not the same person&rdquo; pairs saved yet.</p>
+                    ) : (
+                      constraintsState.cannotLink.map(([a, b]) => {
+                        const shortLabel = (key: string) => {
+                          const f = activeResult?.all_faces?.find((af) => faceConstraintKey(af) === key);
+                          if (f?.photo_path) return itemById.get(f.photo_path)?.name || f.photo_path;
+                          return key.slice(0, 14);
+                        };
+                        return (
+                          <div key={`${a}::${b}`} className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="truncate text-[var(--fn-ink)]">
+                              {shortLabel(a)} <span className="text-[var(--fn-muted)]">≠</span> {shortLabel(b)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = removeCannotLinkPair(a, b);
+                                updateConstraints(next);
+                              }}
+                              aria-label="Remove not same person rule"
+                              className="text-[var(--fn-muted)] hover:text-[var(--fn-accent)] shrink-0 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
             {activeResult && (
-              <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--fn-border)]">
-                <button
-                  type="button"
-                  onClick={() => handleRegroup(matchThreshold)}
-                  className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
-                >
-                  Regroup now
-                </button>
-                {undoDepth > 0 && (
+              <div className="space-y-2.5 pt-2 border-t border-[var(--fn-border)]">
+                <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    onClick={handleUndo}
-                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs inline-flex items-center gap-1 cursor-pointer"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRegroup(matchThreshold)}
+                    className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
                   >
-                    <RotateCcw className="w-3.5 h-3.5" /> Undo ({undoDepth})
+                    {busyAction === 'apply' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {busyAction === 'apply' ? 'Applying...' : 'Apply'}
                   </button>
+                  {undoDepth > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleUndo(1)}
+                        className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs inline-flex items-center gap-1 disabled:opacity-50 cursor-pointer"
+                      >
+                        {busyAction === 'undo' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        )}
+                        Undo ({undoDepth})
+                      </button>
+                      {activeBrowserRun && activeBrowserRun.undoStack.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowRecentActions((s) => !s)}
+                          className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <History className="w-3.5 h-3.5" />
+                          Recent ({activeBrowserRun.undoStack.length})
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+                {showRecentActions && activeBrowserRun && activeBrowserRun.undoStack.length > 0 && (
+                  <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] divide-y divide-[var(--fn-border)] max-h-48 overflow-y-auto text-[11px]">
+                    {[...activeBrowserRun.undoStack].reverse().map((entry, idx) => (
+                      <div key={`${entry.timestamp ?? idx}-${entry.action}`} className="flex items-center justify-between gap-2 px-2.5 py-2">
+                        <div className="min-w-0">
+                          <p className="font-medium truncate text-[var(--fn-ink)]">{entry.action}</p>
+                          {entry.timestamp && (
+                            <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                              {new Date(entry.timestamp).toLocaleTimeString()}
+                            </p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleUndo(idx + 1)}
+                          className="px-2 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-[10px] font-medium shrink-0 cursor-pointer disabled:opacity-40"
+                        >
+                          {idx === 0 ? 'Undo' : `Undo ${idx + 1}`}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             )}
@@ -1925,7 +2300,7 @@ export function SortView({
                           await clearAllBrowserData();
                           clearClusteringConstraints();
                           clearKnownPeople();
-                          setSavedCorrectionsCount(0);
+                          updateConstraints({ mustLink: [], cannotLink: [] });
                           setKnownPeople([]);
                           onClearActiveRun();
                           setSavedDraft(null);
@@ -2087,17 +2462,53 @@ export function SortView({
           {/* Suggested Split-Group Merges */}
           {showSuggestedMerges && activeBrowserRun && suggestedMerges.length > 0 && (
             <div className="fn-card p-4 space-y-3 border-l-2 border-[var(--fn-accent)]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-medium">
-                  Possible split groups for the same person — tap Merge to keep each person in one folder.
-                </p>
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <p className="text-xs font-medium">
+                    Suggested split-group merges ({suggestedMerges.length} pairs found — no limit)
+                  </p>
+                  {mergeAllPreview && (
+                    <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                      Preview: <strong className="text-[var(--fn-ink)]">{mergeAllPreview.totalMerges}</strong> merge{mergeAllPreview.totalMerges === 1 ? '' : 's'} across{' '}
+                      {mergeAllPreview.rounds} pass{mergeAllPreview.rounds === 1 ? '' : 'es'}
+                      {mergeAllPreview.followUpMerges > 0 ? ` (${mergeAllPreview.followUpMerges} follow-up)` : ''}
+                      {mergeAllPreview.doubtfulCount > 0 ? ` · ${mergeAllPreview.doubtfulCount} doubtful included` : ''}
+                      {' · '}People: <strong className="text-[var(--fn-ink)]">{mergeAllPreview.peopleBefore} → {mergeAllPreview.peopleAfter}</strong>
+                      {' · '}Single-step Undo available.
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={handleMergeAllSuggested}
-                    className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium cursor-pointer"
+                    disabled={busyAction !== null}
+                    onClick={() => setExcludedMergePairIds(new Set())}
+                    className="px-2.5 py-1.5 border border-[var(--fn-border)] text-[11px] cursor-pointer disabled:opacity-40"
                   >
-                    Merge all ({suggestedMerges.length})
+                    Tick all
+                  </button>
+                  {suggestedMerges.some((p) => p.doubtful) && (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() =>
+                        setExcludedMergePairIds(new Set(suggestedMerges.filter((p) => p.doubtful).map((p) => p.id)))
+                      }
+                      className="px-2.5 py-1.5 border border-[var(--fn-border)] text-[11px] cursor-pointer disabled:opacity-40"
+                    >
+                      Confident only
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busyAction !== null || (mergeAllPreview?.totalMerges ?? 0) === 0}
+                    onClick={() => void handleMergeAllSuggested()}
+                    className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                  >
+                    {busyAction === 'merge-all' && <Loader2 className="w-3 h-3 animate-spin" />}
+                    {busyAction === 'merge-all'
+                      ? 'Merging...'
+                      : `Merge all (${mergeAllPreview?.totalMerges ?? suggestedMerges.filter((p) => !excludedMergePairIds.has(p.id)).length})`}
                   </button>
                   <button
                     type="button"
@@ -2108,29 +2519,81 @@ export function SortView({
                   </button>
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {suggestedMerges.map((pair) => (
-                  <div
-                    key={`${pair.targetClusterId}-${pair.sourceClusterId}`}
-                    className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 text-xs flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-medium truncate">
-                        {pair.targetName} + {pair.sourceName}
-                      </p>
-                      <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
-                        {(pair.similarity * 100).toFixed(0)}% match · {pair.targetCount + pair.sourceCount} photos total
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleMergePair(pair.targetClusterId, pair.sourceClusterId, `Merge ${pair.sourceName} into ${pair.targetName}`)}
-                      className="px-2.5 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium shrink-0 cursor-pointer"
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[28rem] overflow-y-auto pr-0.5">
+                {suggestedMerges.map((pair) => {
+                  const isExcluded = excludedMergePairIds.has(pair.id);
+                  const isBusyPair = busyAction === `merge:${pair.targetClusterId}:${pair.sourceClusterId}`;
+                  return (
+                    <div
+                      key={pair.id}
+                      className={`border p-2.5 text-xs space-y-2 ${
+                        isExcluded
+                          ? 'border-[var(--fn-border)] bg-[var(--fn-card)] opacity-60'
+                          : pair.doubtful
+                          ? 'border-amber-500/70 bg-[var(--fn-surface)]'
+                          : 'border-[var(--fn-border)] bg-[var(--fn-surface)]'
+                      }`}
                     >
-                      Merge
-                    </button>
-                  </div>
-                ))}
+                      <div className="flex items-start gap-2">
+                        <input
+                          type="checkbox"
+                          checked={!isExcluded}
+                          disabled={busyAction !== null}
+                          onChange={(e) => {
+                            setExcludedMergePairIds((prev) => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.delete(pair.id);
+                              else next.add(pair.id);
+                              return next;
+                            });
+                          }}
+                          aria-label={`Include merge ${pair.targetName} and ${pair.sourceName}`}
+                          className="mt-0.5 accent-[var(--fn-accent)] cursor-pointer"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="font-medium truncate">
+                            {pair.targetName} + {pair.sourceName}
+                          </p>
+                          <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                            {(pair.similarity * 100).toFixed(0)}% match · {pair.targetCount + pair.sourceCount} faces
+                          </p>
+                          {pair.doubtful && (
+                            <p className="text-[10px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">
+                              Doubtful{pair.doubtfulReason ? `: ${pair.doubtfulReason}` : ''}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleMergePair(pair.targetClusterId, pair.sourceClusterId, `Merge ${pair.sourceName} into ${pair.targetName}`)}
+                          className="px-2.5 py-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                        >
+                          {isBusyPair && <Loader2 className="w-3 h-3 animate-spin" />}
+                          {isBusyPair ? 'Merging...' : 'Merge'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => setComparePair({ targetId: pair.targetClusterId, sourceId: pair.sourceClusterId })}
+                          className="px-2 py-1 border border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-accent)] text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                        >
+                          <Columns2 className="w-3 h-3" /> Compare
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => handleMarkNotSamePerson(pair.targetClusterId, pair.sourceClusterId)}
+                          className="px-2 py-1 border border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-accent)] text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                        >
+                          <UserX className="w-3 h-3" /> Not the same
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -2147,10 +2610,14 @@ export function SortView({
                 {suspiciousFlags.some((f) => f.closestOtherClusterId) && (
                   <button
                     type="button"
-                    onClick={handleMoveAllSuggested}
-                    className="ml-auto px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium cursor-pointer"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleMoveAllSuggested()}
+                    className="ml-auto px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
                   >
-                    Move all ({suspiciousFlags.filter((f) => f.closestOtherClusterId).length})
+                    {busyAction === 'move-all' && <Loader2 className="w-3 h-3 animate-spin" />}
+                    {busyAction === 'move-all'
+                      ? 'Moving...'
+                      : `Move all (${suspiciousFlags.filter((f) => f.closestOtherClusterId).length})`}
                   </button>
                 )}
                 <button
@@ -2184,6 +2651,7 @@ export function SortView({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  const prevConstraints = loadClusteringConstraints();
                                   const allFaces = activeBrowserRun.result.all_faces ?? [];
                                   const moved = allFaces.find((f) => f.face_id === flag.faceId);
                                   const srcCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === flag.clusterId);
@@ -2196,7 +2664,8 @@ export function SortView({
                                         .map((fid) => allFaces.find((f) => f.face_id === fid))
                                         .filter((f): f is NonNullable<typeof f> => Boolean(f))
                                         .map(faceConstraintKey);
-                                      recordSplitConstraint(mk, srcKeys);
+                                      const updatedSplit = recordSplitConstraint(mk, srcKeys);
+                                      updateConstraints(updatedSplit);
                                     }
                                     if (dstCluster) {
                                       const dstKeys = dstCluster.face_ids
@@ -2204,7 +2673,7 @@ export function SortView({
                                         .filter((f): f is NonNullable<typeof f> => Boolean(f))
                                         .map(faceConstraintKey);
                                       const updated = recordMergeConstraint([mk], dstKeys);
-                                      setSavedCorrectionsCount(countClusteringConstraints(updated));
+                                      updateConstraints(updated);
                                     }
                                   }
                                   const next = moveFaceToCluster(
@@ -2213,7 +2682,7 @@ export function SortView({
                                     flag.closestOtherClusterId!,
                                     flag.faceId
                                   );
-                                  applyBrowserMutation(`Move face to ${flag.closestOtherClusterName}`, next);
+                                  applyBrowserMutation(`Move face to ${flag.closestOtherClusterName}`, next, prevConstraints);
                                 }}
                                 className="px-2 py-0.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium inline-flex items-center gap-1 cursor-pointer"
                               >
@@ -2224,6 +2693,7 @@ export function SortView({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  const prevConstraints = loadClusteringConstraints();
                                   const allFaces = activeBrowserRun.result.all_faces ?? [];
                                   const splitFace = allFaces.find((f) => f.face_id === flag.faceId);
                                   const srcCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === flag.clusterId);
@@ -2234,10 +2704,10 @@ export function SortView({
                                       .filter((f): f is NonNullable<typeof f> => Boolean(f))
                                       .map(faceConstraintKey);
                                     const updated = recordSplitConstraint(faceConstraintKey(splitFace), remKeys);
-                                    setSavedCorrectionsCount(countClusteringConstraints(updated));
+                                    updateConstraints(updated);
                                   }
                                   const next = splitFaceToNewCluster(activeBrowserRun.result, flag.clusterId, flag.faceId);
-                                  applyBrowserMutation('Split flagged face', next);
+                                  applyBrowserMutation('Split flagged face', next, prevConstraints);
                                 }}
                                 className="px-2 py-0.5 border border-[var(--fn-border)] bg-[var(--fn-card)] text-[10px] cursor-pointer"
                               >
@@ -2270,6 +2740,10 @@ export function SortView({
             onDownloadPersonZip={(clusterId) => void handleDownloadPersonZip(clusterId)}
             onSplitPhoto={handleSplitPhoto}
             onAssignReviewFace={handleAssignUnclearFace}
+            onBulkAssignReviewFaces={handleBulkAssignUnclearFaces}
+            onCompareClusters={(targetId, sourceId) => setComparePair({ targetId, sourceId })}
+            onMarkNotSamePerson={handleMarkNotSamePerson}
+            constraints={constraintsState}
             forceReviewOpen={showReviewScreen}
             onReviewClose={() => setShowReviewScreen(false)}
           />
@@ -2389,6 +2863,134 @@ export function SortView({
           )}
         </section>
       )}
+
+      {/* Side-by-Side Compare Modal */}
+      {comparePair && activeResult && (() => {
+        const target = activeResult.clusters.find((c) => c.cluster_id === comparePair.targetId);
+        const source = activeResult.clusters.find((c) => c.cluster_id === comparePair.sourceId);
+        if (!target || !source) return null;
+        const sim =
+          target.centroid?.length && source.centroid?.length
+            ? cosineSimilarity(l2Normalize(target.centroid), l2Normalize(source.centroid))
+            : 0;
+        const allFaces = activeResult.all_faces ?? [];
+        const faceById = new Map(allFaces.map((f) => [f.face_id, f]));
+        const targetPhotos = new Set(
+          target.face_ids.map((fid) => faceById.get(fid)?.photo_path).filter((p): p is string => Boolean(p))
+        );
+        const sourcePhotos = new Set(
+          source.face_ids.map((fid) => faceById.get(fid)?.photo_path).filter((p): p is string => Boolean(p))
+        );
+        const sharedPhotos = Array.from(targetPhotos).filter((p) => sourcePhotos.has(p));
+        const hasSamePhotoConflict = sharedPhotos.length > 0;
+        const renderPhotoStrip = (paths: string[], label: string) => (
+          <div className="space-y-2 min-w-0">
+            <div className="flex items-baseline justify-between gap-2">
+              <h4 className="fn-serif text-lg font-medium truncate">{label}</h4>
+              <span className="text-[11px] text-[var(--fn-muted)] tabular-nums shrink-0">
+                {paths.length} photo{paths.length === 1 ? '' : 's'}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5 max-h-72 overflow-y-auto">
+              {paths.slice(0, 12).map((p) => {
+                const rec = itemById.get(p);
+                const blob = originalBlobById.get(p) ?? (rec?.isPreviewable === false ? null : rec?.blob);
+                const shared = sharedPhotos.includes(p);
+                return (
+                  <div
+                    key={p}
+                    className={`aspect-square overflow-hidden border bg-[var(--fn-surface)] relative ${
+                      shared ? 'border-amber-500 border-2' : 'border-[var(--fn-border)]'
+                    }`}
+                  >
+                    <ProgressiveThumb
+                      blob={blob}
+                      name={rec?.name || p}
+                      knownError={rec?.isPreviewable === false ? rec.previewError : null}
+                      compact
+                    />
+                    {shared && (
+                      <span className="absolute bottom-0.5 left-0.5 bg-amber-600 text-white text-[9px] px-1">
+                        Shared
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Compare two people side by side"
+          >
+            <div className="fn-card w-full max-w-3xl max-h-[90vh] overflow-y-auto p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
+                    Side-by-side compare
+                  </p>
+                  <p className="text-sm font-medium mt-0.5 tabular-nums">
+                    {(sim * 100).toFixed(0)}% visual match
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setComparePair(null)}
+                  aria-label="Close compare modal"
+                  className="p-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {hasSamePhotoConflict && (
+                <div className="border-l-2 border-amber-500 bg-[var(--fn-surface)] px-3 py-2 text-xs">
+                  These groups share {sharedPhotos.length} photo{sharedPhotos.length === 1 ? '' : 's'} (highlighted). Two faces from the same photo cannot be the same person, so merging is blocked.
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {renderPhotoStrip(Array.from(targetPhotos), target.name)}
+                {renderPhotoStrip(Array.from(sourcePhotos), source.name)}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-[var(--fn-border)]">
+                <button
+                  type="button"
+                  onClick={() => setComparePair(null)}
+                  className="px-3.5 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => handleMarkNotSamePerson(target.cluster_id, source.cluster_id)}
+                  className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  <UserX className="w-3.5 h-3.5" /> Not the same person
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null || hasSamePhotoConflict}
+                  onClick={() => void handleMergePair(target.cluster_id, source.cluster_id, `Merge ${source.name} into ${target.name}`)}
+                  className="px-4 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  {busyAction === `merge:${target.cluster_id}:${source.cluster_id}` && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  )}
+                  <GitMerge className="w-3.5 h-3.5" /> Merge into {target.name}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

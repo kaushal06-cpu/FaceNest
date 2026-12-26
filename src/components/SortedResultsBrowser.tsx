@@ -2,17 +2,22 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Columns2,
   Download,
   GitMerge,
   ImageOff,
   Pencil,
   Scissors,
+  Search,
+  UserX,
   Users,
   X,
 } from 'lucide-react';
 import { mediaUrl } from '../api/backendClient';
+import { isSideOrProfileFace, type ClusteringConstraints } from '../engine/facenestEngine';
 import type { EngineImportResult, EnginePersonCluster } from '../types/facenest';
 import type { StoredBrowserRun, StoredRunItem } from '../utils/facenestDb';
+import { getReviewTopSuggestions } from '../utils/suspiciousMatches';
 import { PhotoLightbox, type LightboxPhotoItem } from './PhotoLightbox';
 import { ProgressiveThumb } from './ProgressiveThumb';
 
@@ -39,6 +44,10 @@ interface SortedResultsBrowserProps {
   onDownloadPersonZip: (clusterId: string) => void;
   onSplitPhoto: (clusterId: string, photoPath: string) => void;
   onAssignReviewFace: (faceId: string, targetClusterId: string | '__new__') => void;
+  onBulkAssignReviewFaces?: (faceIds: string[], targetClusterId: string | '__new__') => void;
+  onCompareClusters?: (targetId: string, sourceId: string) => void;
+  onMarkNotSamePerson?: (clusterIdA: string, clusterIdB: string) => void;
+  constraints?: ClusteringConstraints;
   /** Controlled toggle from the Review header button in SortView. */
   forceReviewOpen?: boolean;
   onReviewClose?: () => void;
@@ -96,11 +105,18 @@ export function SortedResultsBrowser({
   onDownloadPersonZip,
   onSplitPhoto,
   onAssignReviewFace,
+  onBulkAssignReviewFaces,
+  onCompareClusters,
+  onMarkNotSamePerson,
+  constraints,
   forceReviewOpen = false,
   onReviewClose,
 }: SortedResultsBrowserProps) {
   const [activeCollection, setActiveCollection] = useState<ResultsCollectionView>(null);
   const [showMergePicker, setShowMergePicker] = useState(false);
+  const [peopleSearch, setPeopleSearch] = useState('');
+  const [selectedReviewFaceIds, setSelectedReviewFaceIds] = useState<Set<string>>(new Set());
+  const [bulkReviewTarget, setBulkReviewTarget] = useState<string>('');
   const [lightboxState, setLightboxState] = useState<{
     items: LightboxPhotoItem[];
     index: number;
@@ -121,6 +137,8 @@ export function SortedResultsBrowser({
     setActiveCollection(null);
     setShowMergePicker(false);
     setLightboxState(null);
+    setSelectedReviewFaceIds(new Set());
+    setBulkReviewTarget('');
   }, [runIdKey]);
 
   const storedItemById = useMemo(() => {
@@ -216,8 +234,15 @@ export function SortedResultsBrowser({
         activeResult.clusters[0] ??
         null;
 
+  // Filter people by search query (case-insensitive substring match)
+  const filteredClusters = useMemo(() => {
+    const q = peopleSearch.trim().toLowerCase();
+    if (!q) return activeResult.clusters;
+    return activeResult.clusters.filter((c) => c.name.toLowerCase().includes(q));
+  }, [activeResult.clusters, peopleSearch]);
+
   // Progressive batching for the People cards grid
-  const peoplePager = useProgressiveCount(activeResult.clusters.length, `people:${runIdKey}`);
+  const peoplePager = useProgressiveCount(filteredClusters.length, `people:${runIdKey}:${peopleSearch.trim().toLowerCase()}`);
 
   // Active collection items for progressive grid
   const activePersonPaths = activeCluster?.photo_paths ?? [];
@@ -231,6 +256,28 @@ export function SortedResultsBrowser({
     `review:${runIdKey}`
   );
   const noFacePager = useProgressiveCount(noFaceIds.length, `noface:${runIdKey}`);
+
+  // Keep selectedReviewFaceIds in sync with remaining review faces
+  useEffect(() => {
+    if (selectedReviewFaceIds.size === 0) return;
+    const valid = new Set(reviewFaces.map((f) => f.face_id));
+    let changed = false;
+    for (const id of selectedReviewFaceIds) {
+      if (!valid.has(id)) changed = true;
+    }
+    if (changed) {
+      setSelectedReviewFaceIds((prev) => new Set(Array.from(prev).filter((id) => valid.has(id))));
+    }
+  }, [reviewFaces, selectedReviewFaceIds]);
+
+  const toggleReviewFaceSelect = (faceId: string) => {
+    setSelectedReviewFaceIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(faceId)) next.delete(faceId);
+      else next.add(faceId);
+      return next;
+    });
+  };
 
   const openPersonCollection = (clusterId: string) => {
     onSelectClusterId(clusterId);
@@ -273,11 +320,14 @@ export function SortedResultsBrowser({
     setLightboxState({ items, index: startIdx, title, clusterId: opts?.clusterId });
   };
 
-  const getReviewReasonText = (face: { blur_score: number; det_score: number; face_size_px: number }) => {
-    if (face.blur_score < 45) return 'Blurry face — kept in Review';
-    if (face.det_score < 0.55) return 'Low confidence — kept in Review';
-    if (face.face_size_px < 40) return 'Very small face — kept in Review';
-    return 'Uncertain match — kept in Review';
+  const getReviewReasonText = (face: { blur_score: number; det_score: number; face_size_px: number; landmarks_5?: number[][] }) => {
+    const tags: string[] = [];
+    if (face.blur_score < 45) tags.push('Blurry');
+    if (face.face_size_px < 40) tags.push('Small face');
+    if (isSideOrProfileFace(face as Parameters<typeof isSideOrProfileFace>[0], 0.35)) tags.push('Side angle');
+    if (face.det_score < 0.58) tags.push('Low confidence');
+    if (tags.length === 0) return 'Uncertain match — kept in Review';
+    return `${tags.join(' · ')} — kept in Review`;
   };
 
   // =========================================================================
@@ -293,20 +343,48 @@ export function SortedResultsBrowser({
       <div className="space-y-6">
         {/* People Cards Grid */}
         <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
-              People ({activeResult.clusters.length}) — tap a card to view all photos
+              People ({filteredClusters.length}
+              {peopleSearch.trim() ? ` of ${activeResult.clusters.length}` : ''}) — tap a card to view all photos
             </h3>
+            {activeResult.clusters.length > 0 && (
+              <div className="relative flex items-center w-full sm:w-56">
+                <Search className="w-3.5 h-3.5 text-[var(--fn-muted)] absolute left-2.5 pointer-events-none" />
+                <input
+                  type="text"
+                  value={peopleSearch}
+                  onChange={(e) => setPeopleSearch(e.target.value)}
+                  placeholder="Search by name..."
+                  aria-label="Search people by name"
+                  className="w-full pl-8 pr-7 py-1.5 min-h-[36px] bg-[var(--fn-bg)] border border-[var(--fn-border)] text-xs focus:outline-none focus:border-[var(--fn-accent)]"
+                />
+                {peopleSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setPeopleSearch('')}
+                    aria-label="Clear search"
+                    className="absolute right-2 text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           {activeResult.clusters.length === 0 ? (
             <div className="fn-card p-6 text-center text-xs text-[var(--fn-muted)]">
               No clear people were grouped yet. Check Review or No Face below.
             </div>
+          ) : filteredClusters.length === 0 ? (
+            <div className="fn-card p-6 text-center text-xs text-[var(--fn-muted)]">
+              No people match &ldquo;{peopleSearch.trim()}&rdquo;.
+            </div>
           ) : (
             <>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 gap-3 sm:gap-4">
-                {activeResult.clusters.slice(0, peoplePager.visibleCount).map((cluster, idx) => {
+                {filteredClusters.slice(0, peoplePager.visibleCount).map((cluster, idx) => {
                   const thumb = getClusterCardThumb(cluster);
                   const count =
                     cluster.photo_count ?? cluster.photo_paths?.length ?? cluster.face_ids.length;
@@ -494,10 +572,32 @@ export function SortedResultsBrowser({
             {/* All People List beside Rename & Merge */}
             <div className="lg:w-64 xl:w-72 shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--fn-border)] pb-4 lg:pb-0 lg:pr-4 space-y-2">
               <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
-                All people ({activeResult.clusters.length})
+                All people ({filteredClusters.length}
+                {peopleSearch.trim() ? ` / ${activeResult.clusters.length}` : ''})
               </p>
+              <div className="relative flex items-center">
+                <Search className="w-3 h-3 text-[var(--fn-muted)] absolute left-2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={peopleSearch}
+                  onChange={(e) => setPeopleSearch(e.target.value)}
+                  placeholder="Filter people..."
+                  aria-label="Filter people by name"
+                  className="w-full pl-7 pr-6 py-1 min-h-[32px] bg-[var(--fn-bg)] border border-[var(--fn-border)] text-xs focus:outline-none focus:border-[var(--fn-accent)]"
+                />
+                {peopleSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setPeopleSearch('')}
+                    aria-label="Clear filter"
+                    className="absolute right-1.5 text-[var(--fn-muted)] cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
               <div className="max-h-48 lg:max-h-[460px] overflow-y-auto space-y-1 pr-1">
-                {activeResult.clusters.map((c) => {
+                {filteredClusters.map((c) => {
                   const ct = getClusterCardThumb(c);
                   const selected = c.cluster_id === activeCluster.cluster_id;
                   const count = c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length;
@@ -597,17 +697,45 @@ export function SortedResultsBrowser({
                     {activeResult.clusters
                       .filter((c) => c.cluster_id !== activeCluster.cluster_id)
                       .map((c) => (
-                        <button
+                        <div
                           key={c.cluster_id}
-                          type="button"
-                          onClick={() => {
-                            onMergeIntoSelected(c.cluster_id);
-                            setShowMergePicker(false);
-                          }}
-                          className="px-3 py-2 min-h-[40px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-xs font-medium cursor-pointer"
+                          className="inline-flex items-stretch border border-[var(--fn-border)] bg-[var(--fn-card)]"
                         >
-                          {c.name} ({c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length})
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onMergeIntoSelected(c.cluster_id);
+                              setShowMergePicker(false);
+                            }}
+                            className="px-3 py-2 min-h-[38px] hover:text-[var(--fn-accent)] text-xs font-medium cursor-pointer"
+                          >
+                            {c.name} ({c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length})
+                          </button>
+                          {onCompareClusters && (
+                            <button
+                              type="button"
+                              onClick={() => onCompareClusters(activeCluster.cluster_id, c.cluster_id)}
+                              title={`Compare ${activeCluster.name} and ${c.name} side by side`}
+                              aria-label={`Compare ${activeCluster.name} and ${c.name}`}
+                              className="px-2 border-l border-[var(--fn-border)] hover:bg-[var(--fn-surface)] text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer inline-flex items-center"
+                            >
+                              <Columns2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {onMarkNotSamePerson && activeBrowserRun && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onMarkNotSamePerson(activeCluster.cluster_id, c.cluster_id);
+                              }}
+                              title={`Remember ${activeCluster.name} and ${c.name} are not the same person`}
+                              aria-label={`Not the same person as ${c.name}`}
+                              className="px-2 border-l border-[var(--fn-border)] hover:bg-[var(--fn-surface)] text-[var(--fn-muted)] hover:text-[var(--fn-accent)] cursor-pointer inline-flex items-center"
+                            >
+                              <UserX className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       ))}
                   </div>
                 </div>
@@ -766,16 +894,106 @@ export function SortedResultsBrowser({
             </p>
           ) : reviewFaces.length > 0 ? (
             <>
+              {activeBrowserRun && onBulkAssignReviewFaces && (
+                <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium tabular-nums">
+                      {selectedReviewFaceIds.size > 0
+                        ? `${selectedReviewFaceIds.size} selected`
+                        : 'Select faces to assign together'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSelectedReviewFaceIds(new Set(reviewFaces.map((f) => f.face_id)))
+                      }
+                      className="text-[var(--fn-accent)] hover:underline cursor-pointer"
+                    >
+                      Select all ({reviewFaces.length})
+                    </button>
+                    {selectedReviewFaceIds.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedReviewFaceIds(new Set())}
+                        className="text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  {selectedReviewFaceIds.size > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={bulkReviewTarget}
+                        onChange={(e) => setBulkReviewTarget(e.target.value)}
+                        aria-label="Target person for selected Review faces"
+                        className="bg-[var(--fn-card)] border border-[var(--fn-border)] px-2 py-1.5 min-h-[34px] text-xs"
+                      >
+                        <option value="">Choose person...</option>
+                        {activeResult.clusters.map((c) => (
+                          <option key={c.cluster_id} value={c.cluster_id}>
+                            {c.name} ({c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!bulkReviewTarget}
+                        onClick={() => {
+                          if (!bulkReviewTarget) return;
+                          onBulkAssignReviewFaces(Array.from(selectedReviewFaceIds), bulkReviewTarget);
+                          setSelectedReviewFaceIds(new Set());
+                        }}
+                        className="px-3 py-1.5 min-h-[34px] bg-[var(--fn-accent)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer"
+                      >
+                        Assign ({selectedReviewFaceIds.size})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onBulkAssignReviewFaces(Array.from(selectedReviewFaceIds), '__new__');
+                          setSelectedReviewFaceIds(new Set());
+                        }}
+                        className="px-3 py-1.5 min-h-[34px] bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
+                      >
+                        New person
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                 {reviewFaces.slice(0, reviewPager.visibleCount).map((face) => {
                   const t = getThumbProps(face.photo_path);
                   const photoIdx = reviewPhotoIds.indexOf(face.photo_path);
+                  const isSelected = selectedReviewFaceIds.has(face.face_id);
+                  const topSuggestions = getReviewTopSuggestions(
+                    face,
+                    activeResult.clusters,
+                    activeResult.all_faces ?? [],
+                    3,
+                    constraints
+                  );
                   return (
                     <div
                       key={face.face_id}
-                      className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 text-xs space-y-2.5"
+                      className={`border p-2.5 text-xs space-y-2.5 fn-transition ${
+                        isSelected
+                          ? 'border-[var(--fn-accent)] bg-[var(--fn-card)]'
+                          : 'border-[var(--fn-border)] bg-[var(--fn-surface)]'
+                      }`}
                     >
                       <div className="flex items-start gap-2.5">
+                        {activeBrowserRun && onBulkAssignReviewFaces && (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleReviewFaceSelect(face.face_id)}
+                            aria-label={`Select ${t.name}`}
+                            className="mt-1 accent-[var(--fn-accent)] shrink-0 cursor-pointer"
+                          />
+                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -800,30 +1018,56 @@ export function SortedResultsBrowser({
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <p className="font-medium truncate">{t.name}</p>
                           <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
-                            Sharpness {face.blur_score.toFixed(0)} · Confidence {(face.det_score * 100).toFixed(0)}%
+                            Sharpness {face.blur_score.toFixed(0)} · Size {Math.round(face.face_size_px)}px · Conf {(face.det_score * 100).toFixed(0)}%
                           </p>
                           <p className="text-[11px] text-[var(--fn-accent)]">{getReviewReasonText(face)}</p>
                         </div>
                       </div>
                       {activeBrowserRun && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {activeResult.clusters.slice(0, 4).map((c) => (
+                        <div className="space-y-1.5">
+                          {topSuggestions.length > 0 && (
+                            <p className="text-[10px] uppercase tracking-[0.1em] text-[var(--fn-muted)]">
+                              Top suggestions (one-tap assign)
+                            </p>
+                          )}
+                          <div className="flex flex-wrap gap-1.5">
+                            {topSuggestions.map((s) => (
+                              <button
+                                key={s.clusterId}
+                                type="button"
+                                onClick={() => onAssignReviewFace(face.face_id, s.clusterId)}
+                                className="px-2.5 py-1.5 min-h-[34px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-[11px] font-medium cursor-pointer tabular-nums"
+                              >
+                                {s.clusterName} ({Math.round(Math.max(0, s.similarity) * 100)}%)
+                              </button>
+                            ))}
                             <button
-                              key={c.cluster_id}
                               type="button"
-                              onClick={() => onAssignReviewFace(face.face_id, c.cluster_id)}
-                              className="px-2.5 py-1.5 min-h-[34px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-[11px] cursor-pointer"
+                              onClick={() => onAssignReviewFace(face.face_id, '__new__')}
+                              className="px-2.5 py-1.5 min-h-[34px] bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[11px] cursor-pointer"
                             >
-                              {c.name}
+                              New person
                             </button>
-                          ))}
-                          <button
-                            type="button"
-                            onClick={() => onAssignReviewFace(face.face_id, '__new__')}
-                            className="px-2.5 py-1.5 min-h-[34px] bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[11px] cursor-pointer"
-                          >
-                            New person
-                          </button>
+                          </div>
+                          {activeResult.clusters.length > topSuggestions.length && (
+                            <select
+                              defaultValue=""
+                              aria-label={`Assign ${t.name} to another person`}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val) onAssignReviewFace(face.face_id, val);
+                                e.target.value = '';
+                              }}
+                              className="w-full bg-[var(--fn-card)] border border-[var(--fn-border)] px-2 py-1 min-h-[32px] text-[11px] text-[var(--fn-muted)]"
+                            >
+                              <option value="">Or assign to another person...</option>
+                              {activeResult.clusters.map((c) => (
+                                <option key={c.cluster_id} value={c.cluster_id}>
+                                  {c.name} ({c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length})
+                                </option>
+                              ))}
+                            </select>
+                          )}
                         </div>
                       )}
                     </div>

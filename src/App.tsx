@@ -6,6 +6,7 @@ import { FaceNestLogo } from './components/FaceNestLogo';
 import { LogoOptionsPanel } from './components/LogoOptionsPanel';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import { SortView } from './components/SortView';
+import { FindPeopleView } from './components/FindPeopleView';
 import { VideoExtractView } from './components/VideoExtractView';
 import { StudioView } from './components/StudioView';
 import { HistoryView } from './components/HistoryView';
@@ -28,6 +29,7 @@ const LOGO_KEY = 'facenest.logoVariant';
 
 const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'sort', label: 'Sort' },
+  { id: 'find', label: 'Find People' },
   { id: 'video', label: 'Video' },
   { id: 'studio', label: 'Studio' },
   { id: 'history', label: 'History' },
@@ -342,6 +344,10 @@ export default function App() {
             onClearActiveRun={clearActiveRunState}
             onRefreshHealth={refreshHealth}
           />
+        </div>
+
+        <div className={activeTab === 'find' ? '' : 'hidden'} aria-hidden={activeTab !== 'find'}>
+          <FindPeopleView />
         </div>
 
         <div className={activeTab === 'video' ? '' : 'hidden'} aria-hidden={activeTab !== 'video'}>

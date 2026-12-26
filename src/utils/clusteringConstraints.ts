@@ -93,6 +93,45 @@ export function recordSplitConstraint(splitKey: string, remainingKeys: string[])
   return next;
 }
 
+export function recordClusterPairCannotLink(
+  keysA: string[],
+  keysB: string[]
+): ClusteringConstraints {
+  const current = loadClusteringConstraints();
+  const cannotMap = new Map<string, [string, string]>();
+  for (const [a, b] of current.cannotLink) cannotMap.set(pairId(a, b), canonicalPair(a, b));
+  const mustSet = new Set(current.mustLink.map(([a, b]) => pairId(a, b)));
+
+  const sampleA = keysA.filter(Boolean).slice(0, 4);
+  const sampleB = keysB.filter(Boolean).slice(0, 4);
+  for (const a of sampleA) {
+    for (const b of sampleB) {
+      if (a === b) continue;
+      const id = pairId(a, b);
+      mustSet.delete(id);
+      cannotMap.set(id, canonicalPair(a, b));
+    }
+  }
+
+  const next: ClusteringConstraints = {
+    mustLink: current.mustLink.filter(([a, b]) => mustSet.has(pairId(a, b))),
+    cannotLink: Array.from(cannotMap.values()),
+  };
+  saveClusteringConstraints(next);
+  return next;
+}
+
+export function removeCannotLinkPair(a: string, b: string): ClusteringConstraints {
+  const current = loadClusteringConstraints();
+  const target = pairId(a, b);
+  const next: ClusteringConstraints = {
+    mustLink: current.mustLink,
+    cannotLink: current.cannotLink.filter(([x, y]) => pairId(x, y) !== target),
+  };
+  saveClusteringConstraints(next);
+  return next;
+}
+
 export function clearClusteringConstraints(): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
@@ -106,3 +145,4 @@ export function countClusteringConstraints(c?: ClusteringConstraints): number {
   const cur = c ?? loadClusteringConstraints();
   return cur.mustLink.length + cur.cannotLink.length;
 }
+

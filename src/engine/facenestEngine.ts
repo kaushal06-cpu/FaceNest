@@ -186,7 +186,45 @@ function pairKey(a: string, b: string): string {
 }
 
 /**
+ * Estimates horizontal yaw asymmetry from InsightFace 5-point landmarks
+ * [leftEye, rightEye, nose, leftMouth, rightMouth].
+ * Returns 0 when landmarks are unavailable or face is frontal; > 0.35 indicates strong side/profile pose.
+ */
+export function estimateFaceYawRatio(landmarks5?: number[][]): number {
+  if (!landmarks5 || landmarks5.length < 3) return 0;
+  const leftEye = landmarks5[0];
+  const rightEye = landmarks5[1];
+  const nose = landmarks5[2];
+  if (!leftEye || !rightEye || !nose || leftEye.length < 2 || rightEye.length < 2 || nose.length < 2) {
+    return 0;
+  }
+  const eyeDx = rightEye[0] - leftEye[0];
+  const eyeDy = rightEye[1] - leftEye[1];
+  const eyeDist = Math.hypot(eyeDx, eyeDy);
+  if (eyeDist < 1e-3) return 0;
+  const midX = (leftEye[0] + rightEye[0]) * 0.5;
+  const midY = (leftEye[1] + rightEye[1]) * 0.5;
+  // Project nose offset onto the eye-to-eye axis (rotation-invariant)
+  const ux = eyeDx / eyeDist;
+  const uy = eyeDy / eyeDist;
+  const proj = (nose[0] - midX) * ux + (nose[1] - midY) * uy;
+  return Math.abs(proj) / eyeDist;
+}
+
+export function isSideOrProfileFace(face: EngineFaceObservation, maxYawRatio = 0.35): boolean {
+  return estimateFaceYawRatio(face.landmarks_5) > maxYawRatio;
+}
+
+export function faceQualityScore(face: EngineFaceObservation): number {
+  const yawPenalty = Math.max(0.2, 1 - estimateFaceYawRatio(face.landmarks_5));
+  return face.blur_score * face.det_score * Math.min(160, Math.max(16, face.face_size_px)) * yawPenalty;
+}
+
+/**
  * Order-independent average-link (UPGMA) agglomerative clustering with cosine similarity.
+ * Stage 1 clusters clear frontal faces; Stage 2 compares each blurry, small, or side face
+ * against several clear exemplars of every person while strictly forbidding two faces from
+ * the same photo in one person cluster.
  * Supports remembered must-link (merge) and cannot-link (split) user corrections.
  * A person seen only once still receives their own folder.
  */
@@ -202,7 +240,13 @@ export function clusterByAverageLink(
   const review: EngineFaceObservation[] = [];
 
   for (const f of faces) {
-    if (f.det_score < minDetScore || f.blur_score < minBlurScore || f.face_size_px < minFaceSizePx) {
+    const isSide = isSideOrProfileFace(f, 0.35);
+    if (
+      f.det_score < minDetScore ||
+      f.blur_score < minBlurScore ||
+      f.face_size_px < minFaceSizePx ||
+      isSide
+    ) {
       review.push(f);
     } else {
       good.push(f);
@@ -400,44 +444,109 @@ export function clusterByAverageLink(
   const faceById = new Map<string, EngineFaceObservation>();
   for (const f of good) faceById.set(f.face_id, f);
 
-  // Blurry or small faces may join a person ONLY when the match is unambiguous;
-  // otherwise leave them in Unclear for review instead of guessing.
-  const unsure = review.filter((f) => {
-    if (f.det_score < 0.5) return true;
+  // Build up to 5 clearest exemplar embeddings and strict photo-path sets per cluster.
+  const MAX_EXEMPLARS = 5;
+  const clusterPhotos = new Map<string, Set<string>>();
+  const clusterExemplars = new Map<string, number[][]>();
+  for (const c of clusters) {
+    const memberFaces = c.face_ids
+      .map((id) => faceById.get(id))
+      .filter((mf): mf is EngineFaceObservation => Boolean(mf));
+    const photos = new Set<string>();
+    for (const mf of memberFaces) {
+      if (mf.photo_path) photos.add(mf.photo_path);
+    }
+    clusterPhotos.set(c.cluster_id, photos);
+
+    // Pick clearest examples first (up to MAX_EXEMPLARS) for multi-example comparison.
+    const ranked = [...memberFaces].sort((a, b) => faceQualityScore(b) - faceQualityScore(a));
+    clusterExemplars.set(
+      c.cluster_id,
+      ranked.slice(0, MAX_EXEMPLARS).map((mf) => l2Normalize(mf.embedding))
+    );
+  }
+
+  // Canonical sort hard faces by quality desc then constraint key so Stage 2 is order-independent.
+  const sortedReview = [...review].sort((a, b) => {
+    const qDiff = faceQualityScore(b) - faceQualityScore(a);
+    if (Math.abs(qDiff) > 1e-6) return qDiff;
+    const ka = faceConstraintKey(a);
+    const kb = faceConstraintKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : a.face_id < b.face_id ? -1 : a.face_id > b.face_id ? 1 : 0;
+  });
+
+  // Blurry, small, or side faces may join a person ONLY when they strongly match
+  // the person's clear examples (never a same-photo collision, never violating cannotLink,
+  // never ambiguous between two close people); otherwise leave them in Review.
+  const unsure = sortedReview.filter((f) => {
+    if (f.det_score < 0.45) return true;
     const fKey = faceConstraintKey(f);
     const vec = l2Normalize(f.embedding);
     let best: EnginePersonCluster | null = null;
     let bestSim = -1;
     let secondBestSim = -1;
+
     for (const c of clusters) {
+      const photos = clusterPhotos.get(c.cluster_id);
+      // Hard invariant: never place two faces from the same photo in the same person.
+      if (f.photo_path && photos?.has(f.photo_path)) continue;
+
       let blocked = false;
       for (const memberId of c.face_ids) {
         const mf = faceById.get(memberId);
         if (!mf) continue;
-        const samePhoto = Boolean(f.photo_path) && mf.photo_path === f.photo_path;
-        if (samePhoto || cannotSet.has(pairKey(fKey, faceConstraintKey(mf)))) {
+        if (cannotSet.has(pairKey(fKey, faceConstraintKey(mf)))) {
           blocked = true;
           break;
         }
       }
       if (blocked) continue;
-      const sim = cosineSimilarity(vec, c.centroid);
-      if (sim > bestSim) {
+
+      const centroidSim = cosineSimilarity(vec, c.centroid);
+      const exemplars = clusterExemplars.get(c.cluster_id) ?? [];
+      let combinedSim = centroidSim;
+      if (exemplars.length > 0) {
+        const exSims = exemplars.map((ex) => cosineSimilarity(vec, ex)).sort((a, b) => b - a);
+        const topK = Math.min(3, exSims.length);
+        let topSum = 0;
+        for (let k = 0; k < topK; k++) topSum += exSims[k];
+        const topMean = topSum / topK;
+        // Blend averaged clear centroid (low noise) with best clear exemplars (pose/lighting diversity).
+        combinedSim = 0.65 * centroidSim + 0.35 * topMean;
+      }
+
+      if (combinedSim > bestSim) {
         secondBestSim = bestSim;
         best = c;
-        bestSim = sim;
-      } else if (sim > secondBestSim) {
-        secondBestSim = sim;
+        bestSim = combinedSim;
+      } else if (combinedSim > secondBestSim) {
+        secondBestSim = combinedSim;
       }
     }
-    const minAcceptSim = similarityThreshold - 0.05;
-    const isBlurryOrWeak = f.blur_score < minBlurScore || f.det_score < 0.7;
+
+    const isVeryWeak = f.blur_score < minBlurScore * 0.6 || f.face_size_px < minFaceSizePx * 0.7 || f.det_score < 0.58;
+    const isSide = isSideOrProfileFace(f, 0.35);
+    const isBlurryOrWeak = f.blur_score < minBlurScore || f.det_score < 0.7 || isSide;
+    const minAcceptSim = isVeryWeak ? similarityThreshold - 0.01 : similarityThreshold - 0.05;
     const margin = secondBestSim >= 0 ? bestSim - secondBestSim : 1;
-    const ambiguous = isBlurryOrWeak && secondBestSim >= minAcceptSim - 0.06 && margin < 0.07;
+    const ambiguous = isBlurryOrWeak && secondBestSim >= minAcceptSim - 0.08 && margin < 0.075;
+
     if (!best || bestSim < minAcceptSim || ambiguous) {
       return true;
     }
+
     best.face_ids.push(f.face_id);
+    // Immediately track this assigned face and its photo so another hard face from
+    // the SAME photo cannot also be assigned into this same person cluster.
+    faceById.set(f.face_id, f);
+    if (f.photo_path) {
+      let photos = clusterPhotos.get(best.cluster_id);
+      if (!photos) {
+        photos = new Set<string>();
+        clusterPhotos.set(best.cluster_id, photos);
+      }
+      photos.add(f.photo_path);
+    }
     return false;
   });
 
@@ -619,7 +728,24 @@ export function mergeEngineClusters(
   if (!target || !source) return result;
 
   const faceIds = Array.from(new Set([...target.face_ids, ...source.face_ids]));
-  const centroid = meanEmbedding([target.centroid, source.centroid]);
+  let centroid: number[];
+  if (result.all_faces && result.all_faces.length > 0) {
+    const faceById = new Map<string, EngineFaceObservation>();
+    for (const f of result.all_faces) faceById.set(f.face_id, f);
+    const vecs = faceIds
+      .map((id) => faceById.get(id)?.embedding)
+      .filter((e): e is number[] => Boolean(e && e.length > 0));
+    centroid = vecs.length > 0 ? meanEmbedding(vecs) : meanEmbedding([target.centroid, source.centroid]);
+  } else {
+    const tW = Math.max(1, target.face_ids.length);
+    const sW = Math.max(1, source.face_ids.length);
+    const dim = Math.min(target.centroid.length, source.centroid.length);
+    const weighted = new Array<number>(dim);
+    for (let i = 0; i < dim; i++) {
+      weighted[i] = target.centroid[i] * tW + source.centroid[i] * sW;
+    }
+    centroid = dim > 0 ? l2Normalize(weighted) : meanEmbedding([target.centroid, source.centroid]);
+  }
   const targetFolder = sanitizeFolderName(target.name);
   const sourceFolder = sanitizeFolderName(source.name);
 

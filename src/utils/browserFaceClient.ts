@@ -780,6 +780,136 @@ export async function analyzeSingleImageInBrowser(
   return { provider: res.provider || provider, faces: res.faces };
 }
 
+export interface FindPeopleAnalyzeResult {
+  provider: 'WebGPU' | 'WASM';
+  faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
+  width: number;
+  height: number;
+  workerCount: number;
+  numThreads: number;
+  totalThreads: number;
+  crossOriginIsolated: boolean;
+  cacheHit: boolean;
+}
+
+/**
+ * Acquires the shared multi-worker pool for Find People so large image folders,
+ * PDF pages, and video frames scan in parallel on-device without duplicating ONNX sessions.
+ */
+export async function ensureFindPeopleWorkerPool(
+  speedProfile: SpeedProfile = 'responsive',
+  recModel: RecModelKind = 'mbf'
+) {
+  return ensureWorkerPool(recModel, false, speedProfile);
+}
+
+/**
+ * Analyzes a single image/page/frame blob using an assigned worker slot.
+ * When `crowdMode` is true, scans big images in overlapping tiles to detect
+ * small faces in large crowds (100+ faces). Never alters normal sorting.
+ */
+export async function analyzeBlobWithSlot(
+  slot: WorkerSlot,
+  blob: Blob,
+  options: {
+    name?: string;
+    inputSize?: number;
+    maxDecodeSide?: number;
+    crowdMode?: boolean;
+    detScoreThreshold?: number;
+    retryCloseup?: boolean;
+    recModel?: RecModelKind;
+    speedProfile?: SpeedProfile;
+    useCache?: boolean;
+    threadsPerWorker?: number;
+  } = {}
+): Promise<{
+  provider: 'WebGPU' | 'WASM';
+  faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
+  width: number;
+  height: number;
+  cacheHit: boolean;
+  numThreads: number;
+  crossOriginIsolated: boolean;
+}> {
+  const inputSize = options.inputSize ?? 640;
+  const maxDecodeSide = options.maxDecodeSide ?? (options.crowdMode ? 2400 : 1280);
+  const recModel = options.recModel ?? 'mbf';
+  const detScoreThreshold = options.detScoreThreshold ?? (options.crowdMode ? 0.38 : 0.42);
+  const useCache = options.useCache !== false;
+
+  let cacheKey: string | null = null;
+  if (useCache) {
+    try {
+      const hash = await fastSha256Blob(blob);
+      cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:fp1`;
+      const cached = await getCachedFaces(cacheKey);
+      if (cached && isValidFaceCacheEntry(cached.faces)) {
+        return {
+          provider: slot.provider || 'WASM',
+          faces: cached.faces,
+          width: 0,
+          height: 0,
+          cacheHit: true,
+          numThreads: slot.numThreads || 1,
+          crossOriginIsolated: slot.crossOriginIsolated,
+        };
+      }
+    } catch {
+      cacheKey = null;
+    }
+  }
+
+  const decoded = await decodeBlobToRgba(blob, maxDecodeSide, options.name);
+  const id = `fp_${++reqSeq}`;
+  const res = await new Promise<{
+    provider: 'WebGPU' | 'WASM';
+    faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
+    elapsedMs: number;
+    gpuStatus: GpuStatus;
+    gpuReason: string | null;
+    gpuRecovered: boolean;
+    numThreads: number;
+    crossOriginIsolated: boolean;
+  }>((resolve, reject) => {
+    slot.pending.set(id, { resolve, reject });
+    slot.worker.postMessage(
+      {
+        type: 'analyze',
+        id,
+        rgba: decoded.rgba,
+        width: decoded.width,
+        height: decoded.height,
+        inputSize,
+        retryCloseup: options.retryCloseup !== false,
+        crowdMode: Boolean(options.crowdMode),
+        detScoreThreshold,
+        recModel,
+        preferWebGpu: false,
+        speedProfile: options.speedProfile ?? 'responsive',
+        threadsPerWorker: options.threadsPerWorker ?? slot.threadsPerWorker,
+      },
+      [decoded.rgba]
+    );
+  });
+
+  if (useCache && cacheKey && isValidFaceCacheEntry(res.faces)) {
+    void setCachedFaces({ key: cacheKey, faces: res.faces, cachedAt: Date.now() }).catch(() => {
+      // ignore quota failure
+    });
+  }
+
+  return {
+    provider: res.provider || slot.provider || 'WASM',
+    faces: res.faces,
+    width: decoded.width,
+    height: decoded.height,
+    cacheHit: false,
+    numThreads: res.numThreads || slot.numThreads || 1,
+    crossOriginIsolated: res.crossOriginIsolated,
+  };
+}
+
 export interface BrowserSortController {
   pause: () => void;
   resume: () => void;
@@ -798,7 +928,8 @@ export function buildResultFromObservations(
   cacheHits: number,
   elapsedSeconds: number,
   constraints?: ClusteringConstraints,
-  applyKnownNames = true
+  applyKnownNames = true,
+  options?: { exactThreshold?: boolean }
 ): EngineImportResult {
   const effectiveConstraints = constraints ?? loadClusteringConstraints();
   const { clusters: baseClusters, review } = clusterByAverageLink(
@@ -809,12 +940,14 @@ export function buildResultFromObservations(
     40.0,
     effectiveConstraints
   );
-  const { clusters: rawClusters } = autoMergeConfidentSplits(
-    baseClusters,
-    allFaces,
-    matchThreshold,
-    effectiveConstraints
-  );
+  const rawClusters = options?.exactThreshold
+    ? baseClusters
+    : autoMergeConfidentSplits(
+        baseClusters,
+        allFaces,
+        matchThreshold,
+        effectiveConstraints
+      ).clusters;
   const known = applyKnownNames ? loadKnownPeople() : [];
   const { clusters: namedClusters } =
     known.length > 0 ? applyKnownPeopleNames(rawClusters, known) : { clusters: rawClusters };

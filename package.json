@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/scrfdMath.test.ts src/engine/facenestEngine.test.ts",
+    "test": "tsx --test src/utils/scrfdMath.test.ts src/engine/facenestEngine.test.ts src/utils/findPeopleEngine.test.ts",
     "start:local": "python3 start_facenest.py"
   },
   "dependencies": {

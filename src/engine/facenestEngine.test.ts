@@ -417,3 +417,238 @@ test('shouldRunDetailedPass skips 640px only for 1-3 clear large faces', async (
     true
   );
 });
+
+test('findSuggestedClusterMerges has no 12-pair cap, marks doubtful pairs, and blocks same-photo & cannotLink', async () => {
+  const { findSuggestedClusterMerges } = await import('../utils/suspiciousMatches');
+  const vec = (angle: number) => [Math.cos(angle), Math.sin(angle), 0, 0];
+
+  const allFaces: EngineFaceObservation[] = [];
+  const clusters = [];
+  for (let i = 0; i < 20; i++) {
+    const emb = vec(i * 0.008);
+    allFaces.push({
+      face_id: `f${i}`,
+      constraint_key: `k${i}`,
+      photo_path: `/p${i}.jpg`,
+      bbox: [0, 0, 100, 100],
+      det_score: 0.95,
+      blur_score: 200,
+      face_size_px: 120,
+      embedding: emb,
+    });
+    clusters.push({
+      cluster_id: `c${i}`,
+      name: i < 2 ? `Named ${i}` : `Person ${i + 1}`,
+      is_named: i < 2,
+      face_ids: [`f${i}`],
+      centroid: emb,
+    });
+  }
+  // Add a face sharing /p0.jpg to cluster c19 -> must block pair c0::c19
+  allFaces.push({
+    face_id: 'f19_dup',
+    constraint_key: 'k19_dup',
+    photo_path: '/p0.jpg',
+    bbox: [150, 0, 250, 100],
+    det_score: 0.95,
+    blur_score: 200,
+    face_size_px: 120,
+    embedding: vec(19 * 0.008),
+  });
+  clusters[19].face_ids.push('f19_dup');
+
+  const result: EngineImportResult = {
+    input_dir: '/src',
+    output_dir: '/out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 20,
+    clusters,
+    all_faces: allFaces,
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+
+  const pairs = findSuggestedClusterMerges(result, 0.45, Infinity, {
+    mustLink: [],
+    cannotLink: [['k0', 'k1']],
+  });
+  assert.ok(pairs.length > 12, `Expected >12 suggestions with no cap, got ${pairs.length}`);
+  assert.ok(
+    !pairs.some((p) => (p.targetClusterId === 'c0' && p.sourceClusterId === 'c19') || (p.targetClusterId === 'c19' && p.sourceClusterId === 'c0')),
+    'Same-photo pair must be blocked'
+  );
+  assert.ok(
+    !pairs.some((p) => (p.targetClusterId === 'c0' && p.sourceClusterId === 'c1') || (p.targetClusterId === 'c1' && p.sourceClusterId === 'c0')),
+    'cannotLink pair must be blocked'
+  );
+  // Check two named clusters (c1 and c2? c0 & c1 are blocked, so mark c2 named too to verify doubtful tag)
+  result.clusters[2].is_named = true;
+  result.clusters[2].name = 'Named 2';
+  const withDoubtful = findSuggestedClusterMerges(result, 0.45, Infinity, {
+    mustLink: [],
+    cannotLink: [['k0', 'k1']],
+  });
+  const namedPair = withDoubtful.find(
+    (p) => (p.targetClusterId === 'c1' && p.sourceClusterId === 'c2') || (p.targetClusterId === 'c2' && p.sourceClusterId === 'c1')
+  );
+  assert.ok(namedPair?.doubtful, 'Two named groups should be marked doubtful');
+});
+
+test('runMergeAllFixedPoint completes follow-up merges, honors excluded pairs, and guards same-photo conflicts', async () => {
+  const { runMergeAllFixedPoint, clusterPairId } = await import('../utils/suspiciousMatches');
+  const norm = (v: number[]) => {
+    const n = Math.hypot(...v);
+    return v.map((x) => x / n);
+  };
+  // Chain: c1 ~ c2, c2 ~ c3, plus c4 unticked against all, and c5 shares /p1.jpg with c1
+  const e1 = norm([1, 0, 0, 0]);
+  const e2 = norm([0.92, 0.39, 0, 0]);
+  const e3 = norm([0.85, 0.52, 0, 0]);
+  const e4 = norm([0.82, 0.57, 0, 0]);
+
+  const allFaces: EngineFaceObservation[] = [
+    { face_id: 'f1', constraint_key: 'k1', photo_path: '/p1.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: e1 },
+    { face_id: 'f2', constraint_key: 'k2', photo_path: '/p2.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: e2 },
+    { face_id: 'f3', constraint_key: 'k3', photo_path: '/p3.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: e3 },
+    { face_id: 'f4', constraint_key: 'k4', photo_path: '/p4.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: e4 },
+    { face_id: 'f5', constraint_key: 'k5', photo_path: '/p1.jpg', bbox: [120, 0, 220, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: e1 },
+  ];
+
+  const initial: EngineImportResult = {
+    input_dir: '/src',
+    output_dir: '/out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 4,
+    clusters: [
+      { cluster_id: 'c1', name: 'Alice', is_named: true, face_ids: ['f1'], centroid: e1 },
+      { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['f2'], centroid: e2 },
+      { cluster_id: 'c3', name: 'Person 3', is_named: false, face_ids: ['f3'], centroid: e3 },
+      { cluster_id: 'c4', name: 'Person 4', is_named: false, face_ids: ['f4'], centroid: e4 },
+      { cluster_id: 'c5', name: 'Person 5', is_named: false, face_ids: ['f5'], centroid: e1 },
+    ],
+    all_faces: allFaces,
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+
+  // Exclude c4 from merging with every other cluster so unticked pair stays separate
+  const excluded = new Set([
+    clusterPairId('c1', 'c4'),
+    clusterPairId('c2', 'c4'),
+    clusterPairId('c3', 'c4'),
+    clusterPairId('c5', 'c4'),
+  ]);
+  const outcome = runMergeAllFixedPoint(initial, 0.45, { excludedPairIds: excluded });
+  assert.ok(outcome.totalMerges >= 2, `Expected >=2 merges, got ${outcome.totalMerges}`);
+  assert.equal(outcome.peopleBefore, 5);
+  assert.equal(outcome.peopleAfter, 3, 'Expected c1+c2+c3, excluded c4, and same-photo-blocked c5');
+  assert.ok(outcome.result.clusters.some((c) => c.face_ids.length === 1 && c.face_ids[0] === 'f4'), 'Excluded c4 must stay separate');
+  for (const c of outcome.result.clusters) {
+    const paths = c.face_ids.map((id) => allFaces.find((f) => f.face_id === id)!.photo_path);
+    assert.equal(new Set(paths).size, paths.length, 'No cluster may ever contain two faces from /p1.jpg');
+  }
+  assert.ok(outcome.constraintRecords.length >= 2);
+});
+
+test('clusterByAverageLink Stage 2 never assigns two blurry faces from the same photo to one person', async () => {
+  const { clusterByAverageLink } = await import('./facenestEngine');
+  const faces: EngineFaceObservation[] = [
+    { face_id: 'a1', photo_path: '/clear.jpg', bbox: [0, 0, 140, 140], det_score: 0.96, blur_score: 240, face_size_px: 140, embedding: basis(0) },
+    { face_id: 'b1', photo_path: '/group_blur.jpg', bbox: [10, 10, 90, 90], det_score: 0.55, blur_score: 22, face_size_px: 70, embedding: basis(0) },
+    { face_id: 'b2', photo_path: '/group_blur.jpg', bbox: [120, 10, 200, 90], det_score: 0.58, blur_score: 25, face_size_px: 72, embedding: basis(0) },
+  ];
+  const res = clusterByAverageLink(faces, 0.45);
+  assert.equal(res.clusters.length, 1);
+  assert.equal(res.clusters[0].face_ids.length, 2, 'Only one of the two same-photo blurry faces may join the person');
+  assert.equal(res.review.length, 1, 'Second same-photo blurry face must remain in Review');
+  const paths = res.clusters[0].face_ids.map((id) => faces.find((f) => f.face_id === id)!.photo_path);
+  assert.equal(new Set(paths).size, paths.length, 'No duplicate photo_path allowed in any cluster');
+});
+
+test('isSideOrProfileFace detects frontal vs strongly turned side faces from landmarks', async () => {
+  const { isSideOrProfileFace, estimateFaceYawRatio } = await import('./facenestEngine');
+  const frontal: EngineFaceObservation = {
+    face_id: 'fr',
+    photo_path: '/fr.jpg',
+    bbox: [0, 0, 100, 100],
+    det_score: 0.95,
+    blur_score: 200,
+    face_size_px: 100,
+    landmarks_5: [[30, 40], [70, 40], [50, 58], [35, 76], [65, 76]],
+    embedding: basis(0),
+  };
+  const side: EngineFaceObservation = {
+    face_id: 'sd',
+    photo_path: '/sd.jpg',
+    bbox: [0, 0, 100, 100],
+    det_score: 0.92,
+    blur_score: 200,
+    face_size_px: 100,
+    landmarks_5: [[25, 40], [55, 40], [62, 58], [30, 76], [52, 76]],
+    embedding: basis(0),
+  };
+  assert.ok(estimateFaceYawRatio(frontal.landmarks_5) < 0.1);
+  assert.equal(isSideOrProfileFace(frontal), false);
+  assert.ok(estimateFaceYawRatio(side.landmarks_5) > 0.35);
+  assert.equal(isSideOrProfileFace(side), true);
+});
+
+test('getReviewTopSuggestions returns top 3 ranked matches excluding same-photo and cannotLink clusters', async () => {
+  const { getReviewTopSuggestions } = await import('../utils/suspiciousMatches');
+  const allFaces: EngineFaceObservation[] = [
+    { face_id: 'f1', constraint_key: 'k1', photo_path: '/p1.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [1, 0, 0, 0] },
+    { face_id: 'f2', constraint_key: 'k2', photo_path: '/shared.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [0.99, 0.1, 0, 0] },
+    { face_id: 'f3', constraint_key: 'k3', photo_path: '/p3.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [0.85, 0.52, 0, 0] },
+    { face_id: 'f4', constraint_key: 'k4', photo_path: '/p4.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [0.7, 0.71, 0, 0] },
+    { face_id: 'f5', constraint_key: 'k5', photo_path: '/p5.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [0.5, 0.86, 0, 0] },
+    { face_id: 'rv', constraint_key: 'krv', photo_path: '/shared.jpg', bbox: [120, 0, 220, 100], det_score: 0.5, blur_score: 20, face_size_px: 60, embedding: [0.98, 0.2, 0, 0] },
+  ];
+  const clusters = [
+    { cluster_id: 'c1', name: 'Blocked CannotLink', is_named: true, face_ids: ['f1'], centroid: [1, 0, 0, 0] },
+    { cluster_id: 'c2', name: 'Blocked SamePhoto', is_named: true, face_ids: ['f2'], centroid: [0.99, 0.1, 0, 0] },
+    { cluster_id: 'c3', name: 'Best Valid', is_named: true, face_ids: ['f3'], centroid: [0.85, 0.52, 0, 0] },
+    { cluster_id: 'c4', name: 'Second Valid', is_named: true, face_ids: ['f4'], centroid: [0.7, 0.71, 0, 0] },
+    { cluster_id: 'c5', name: 'Third Valid', is_named: true, face_ids: ['f5'], centroid: [0.5, 0.86, 0, 0] },
+  ];
+  const suggestions = getReviewTopSuggestions(allFaces[5], clusters, allFaces, 3, {
+    mustLink: [],
+    cannotLink: [['krv', 'k1']],
+  });
+  assert.equal(suggestions.length, 3);
+  assert.deepEqual(
+    suggestions.map((s) => s.clusterId),
+    ['c3', 'c4', 'c5']
+  );
+});
+
+test('mergeEngineClusters recomputes weighted centroid from all_faces embeddings', () => {
+  const base: EngineImportResult = {
+    input_dir: '/src',
+    output_dir: '/out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 3,
+    clusters: [
+      { cluster_id: 'p1', name: 'Alice', is_named: true, face_ids: ['f1', 'f2'], centroid: [1, 0, 0, 0] },
+      { cluster_id: 'p2', name: 'Person 2', is_named: false, face_ids: ['f3'], centroid: [0, 1, 0, 0] },
+    ],
+    all_faces: [
+      { face_id: 'f1', photo_path: '/a.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [1, 0, 0, 0] },
+      { face_id: 'f2', photo_path: '/b.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [1, 0, 0, 0] },
+      { face_id: 'f3', photo_path: '/c.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: [0, 1, 0, 0] },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+  const merged = mergeEngineClusters(base, 'p1', 'p2');
+  const c = merged.clusters[0];
+  const expectedNorm = Math.hypot(2, 1);
+  assert.ok(Math.abs(c.centroid[0] - 2 / expectedNorm) < 1e-6);
+  assert.ok(Math.abs(c.centroid[1] - 1 / expectedNorm) < 1e-6);
+});
+
