@@ -1418,7 +1418,7 @@ export function VideoExtractView({
                 >
                   <div className="relative aspect-video bg-[var(--fn-surface)] overflow-hidden flex items-center justify-center">
                     {thumbUrl ? (
-                      <img src={thumbUrl} alt={frame.name} className="w-full h-full object-cover" />
+                      <img loading="lazy" decoding="async" src={thumbUrl} alt={frame.name} className="w-full h-full object-cover" />
                     ) : (
                       <span className="text-[10px] text-[var(--fn-muted)]">...</span>
                     )}
@@ -1478,7 +1478,7 @@ export function VideoExtractView({
               <ChevronLeft className="w-5 h-5" />
             </button>
             {viewerUrl ? (
-              <img
+              <img loading="lazy" decoding="async"
                 src={viewerUrl}
                 alt={viewerMeta.name}
                 className="max-h-[80vh] max-w-full object-contain"
