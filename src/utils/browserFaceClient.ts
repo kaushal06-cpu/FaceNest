@@ -659,7 +659,7 @@ export async function runBrowserFaceSort(
   const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
       const hash = await sha256Blob(item.blob);
-      const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:verified`;
+      const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:cpu2`;
       const cached = await getCachedFaces(cacheKey);
       const validCached = cached && isValidFaceCacheEntry(cached.faces) ? cached : null;
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
