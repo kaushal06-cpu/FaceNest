@@ -1,322 +1,111 @@
-import type {
-  EngineCopyAction,
-  EngineFaceObservation,
-  EngineImportResult,
-  EnginePersonCluster,
-  SupportedExt,
-} from '../types/facenest';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  clusterByCosine,
+  computeLaplacianVariance,
+  isInsideOutputFolder,
+  isSupportedImage,
+  mergeEngineClusters,
+  renameEngineCluster,
+  resolveUniqueFilename,
+  splitFaceToNewCluster,
+} from './facenestEngine';
+import type { EngineFaceObservation, EngineImportResult } from '../types/facenest';
 
-export const SUPPORTED_EXTENSIONS = new Set<SupportedExt>([
-  'jpg',
-  'jpeg',
-  'png',
-  'webp',
-  'heic',
-  'heif',
-]);
-
-export function getExtension(filename: string): string {
-  const idx = filename.lastIndexOf('.');
-  return idx >= 0 ? filename.slice(idx + 1).toLowerCase() : '';
+function basis(idx: number): number[] {
+  const v = new Array(8).fill(0);
+  v[idx] = 1;
+  return v;
 }
 
-export function isSupportedImage(filename: string): filename is `${string}.${SupportedExt}` {
-  return SUPPORTED_EXTENSIONS.has(getExtension(filename) as SupportedExt);
-}
+test('output folder exclusion and extension filtering', () => {
+  assert.equal(isInsideOutputFolder('trip/FaceNest_Sorted/Person 1/a.jpg'), true);
+  assert.equal(isInsideOutputFolder('trip/day1/FaceNest_Sorted/b.png'), true);
+  assert.equal(isInsideOutputFolder('trip/day1/a.jpg'), false);
 
-/** Excludes any file residing inside the output folder (e.g. FaceNest_Sorted/). */
-export function isInsideOutputFolder(relativePath: string, outputFolderName = 'FaceNest_Sorted'): boolean {
-  const segments = relativePath.replace(/\\/g, '/').split('/').filter(Boolean);
-  const target = outputFolderName.toLowerCase();
-  return segments.slice(0, -1).some((seg) => seg.toLowerCase() === target);
-}
+  assert.equal(isSupportedImage('a.JPG'), true);
+  assert.equal(isSupportedImage('b.heic'), true);
+  assert.equal(isSupportedImage('c.webp'), true);
+  assert.equal(isSupportedImage('d.png'), true);
+  assert.equal(isSupportedImage('notes.txt'), false);
+});
 
-/**
- * Resolves unique destination filename inside a folder so duplicates are NEVER skipped.
- * Example: photo.jpg -> photo.jpg, photo (1).jpg, photo (2).jpg
- */
-export function resolveUniqueFilename(filename: string, usedNames: Set<string>): { name: string; isDuplicate: boolean } {
-  const key = filename.toLowerCase();
-  if (!usedNames.has(key)) {
-    usedNames.add(key);
-    return { name: filename, isDuplicate: false };
-  }
-  const dot = filename.lastIndexOf('.');
-  const stem = dot >= 0 ? filename.slice(0, dot) : filename;
-  const ext = dot >= 0 ? filename.slice(dot) : '';
-  let n = 1;
-  while (true) {
-    const candidate = `${stem} (${n})${ext}`;
-    if (!usedNames.has(candidate.toLowerCase())) {
-      usedNames.add(candidate.toLowerCase());
-      return { name: candidate, isDuplicate: true };
-    }
-    n++;
-  }
-}
+test('duplicate filenames are never skipped', () => {
+  const used = new Set<string>();
+  assert.deepEqual(resolveUniqueFilename('IMG_001.jpg', used), {
+    name: 'IMG_001.jpg',
+    isDuplicate: false,
+  });
+  assert.deepEqual(resolveUniqueFilename('IMG_001.jpg', used), {
+    name: 'IMG_001 (1).jpg',
+    isDuplicate: true,
+  });
+  assert.deepEqual(resolveUniqueFilename('img_001.JPG', used), {
+    name: 'img_001 (2).JPG',
+    isDuplicate: true,
+  });
+});
 
-export function sanitizeFolderName(name: string): string {
-  const cleaned = name.replace(/[<>:"/\\|?*]+/g, '').replace(/\s+/g, ' ').trim();
-  return cleaned || 'Unnamed Person';
-}
+test('cosine clustering keeps singletons and matches blurry faces, sends unknown ones to Review', () => {
+  const faces: EngineFaceObservation[] = [
+    { face_id: 'f1', photo_path: '/a.jpg', bbox: [0, 0, 100, 100], det_score: 0.96, blur_score: 240, face_size_px: 140, embedding: basis(0) },
+    { face_id: 'f2', photo_path: '/b.jpg', bbox: [0, 0, 100, 100], det_score: 0.94, blur_score: 210, face_size_px: 120, embedding: basis(1) },
+    { face_id: 'f3', photo_path: '/blur.jpg', bbox: [0, 0, 100, 100], det_score: 0.52, blur_score: 30, face_size_px: 80, embedding: basis(0) },
+    { face_id: 'f4', photo_path: '/unknown.jpg', bbox: [0, 0, 100, 100], det_score: 0.52, blur_score: 30, face_size_px: 80, embedding: basis(2) },
+  ];
+  const { clusters, review } = clusterByCosine(faces, 0.45);
+  assert.equal(clusters.length, 2, 'Person seen once must still get a folder');
+  assert.equal(review.length, 1);
+  assert.equal(review[0].face_id, 'f4');
+  assert.ok(clusters.some((c) => c.face_ids.includes('f3')));
+});
 
-/**
- * Reads real JPEG EXIF Orientation tag (1..8) directly from raw bytes.
- * Returns 1 when not a JPEG or when no orientation tag is present.
- */
-export function readJpegExifOrientation(buffer: ArrayBuffer): number {
-  const view = new DataView(buffer);
-  if (view.byteLength < 4 || view.getUint16(0, false) !== 0xffd8) {
-    return 1;
-  }
-  let offset = 2;
-  while (offset + 4 < view.byteLength) {
-    const marker = view.getUint16(offset, false);
-    offset += 2;
-    if (marker === 0xffe1) {
-      // APP1 Exif header
-      if (offset + 10 > view.byteLength) return 1;
-      const length = view.getUint16(offset, false);
-      const exifStart = offset + 2;
-      if (
-        view.getUint32(exifStart, false) !== 0x45786966 ||
-        view.getUint16(exifStart + 4, false) !== 0x0000
-      ) {
-        offset += length;
-        continue;
-      }
-      const tiff = exifStart + 6;
-      const little = view.getUint16(tiff, false) === 0x4949;
-      const ifdOffset = view.getUint32(tiff + 4, little);
-      const ifd = tiff + ifdOffset;
-      if (ifd + 2 > view.byteLength) return 1;
-      const count = view.getUint16(ifd, little);
-      for (let i = 0; i < count; i++) {
-        const entry = ifd + 2 + i * 12;
-        if (entry + 12 > view.byteLength) break;
-        const tag = view.getUint16(entry, little);
-        if (tag === 0x0112) {
-          const val = view.getUint16(entry + 8, little);
-          return val >= 1 && val <= 8 ? val : 1;
-        }
-      }
-      return 1;
-    }
-    if ((marker & 0xff00) !== 0xff00) break;
-    if (marker === 0xffda) break; // SOS reached
-    offset += view.getUint16(offset, false);
-  }
-  return 1;
-}
-
-/** Real discrete 2D Laplacian variance blur estimator (OpenCV cv2.Laplacian.var() equivalent). */
-export function computeLaplacianVariance(
-  rgba: Uint8ClampedArray | number[],
-  width: number,
-  height: number
-): number {
-  if (width < 3 || height < 3) return 0;
-  const gray = new Float32Array(width * height);
-  for (let i = 0; i < width * height; i++) {
-    const idx = i * 4;
-    gray[i] = 0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2];
-  }
-  let sum = 0;
-  let sumSq = 0;
-  let count = 0;
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
-      const c = y * width + x;
-      const lap = gray[c - width] + gray[c + width] + gray[c - 1] + gray[c + 1] - 4 * gray[c];
-      sum += lap;
-      sumSq += lap * lap;
-      count++;
+test('Laplacian variance distinguishes flat blur from sharp edges', () => {
+  const w = 16;
+  const h = 16;
+  const flat = new Uint8ClampedArray(w * h * 4).fill(120);
+  const sharp = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const c = (x + y) % 2 === 0 ? 255 : 0;
+      const i = (y * w + x) * 4;
+      sharp[i] = c;
+      sharp[i + 1] = c;
+      sharp[i + 2] = c;
+      sharp[i + 3] = 255;
     }
   }
-  if (count === 0) return 0;
-  const mean = sum / count;
-  return Math.round(Math.max(0, sumSq / count - mean * mean) * 10) / 10;
-}
+  assert.equal(computeLaplacianVariance(flat, w, h), 0);
+  assert.ok(computeLaplacianVariance(sharp, w, h) > 5000);
+});
 
-export function l2Normalize(vec: number[]): number[] {
-  let sumSq = 0;
-  for (let i = 0; i < vec.length; i++) sumSq += vec[i] * vec[i];
-  const norm = Math.sqrt(sumSq);
-  return norm === 0 ? vec.map(() => 0) : vec.map((v) => v / norm);
-}
-
-export function cosineSimilarity(a: number[], b: number[]): number {
-  const n = Math.min(a.length, b.length);
-  if (n === 0) return 0;
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < n; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  const denom = Math.sqrt(na) * Math.sqrt(nb);
-  return denom === 0 ? 0 : Math.max(-1, Math.min(1, dot / denom));
-}
-
-export function meanEmbedding(vectors: number[][]): number[] {
-  if (vectors.length === 0) return [];
-  const dim = vectors[0].length;
-  const acc = new Array<number>(dim).fill(0);
-  for (const v of vectors) {
-    for (let i = 0; i < dim; i++) acc[i] += v[i] ?? 0;
-  }
-  return l2Normalize(acc);
-}
-
-/**
- * Cosine-similarity clustering matching the Python and Dart engines exactly.
- * A person seen only once still receives their own folder.
- */
-export function clusterByCosine(
-  faces: EngineFaceObservation[],
-  similarityThreshold = 0.45,
-  minDetScore = 0.60,
-  minBlurScore = 75.0,
-  minFaceSizePx = 56.0
-): { clusters: EnginePersonCluster[]; review: EngineFaceObservation[] } {
-  const good: EngineFaceObservation[] = [];
-  const review: EngineFaceObservation[] = [];
-
-  for (const f of faces) {
-    if (f.det_score < minDetScore || f.blur_score < minBlurScore || f.face_size_px < minFaceSizePx) {
-      review.push(f);
-    } else {
-      good.push(f);
-    }
-  }
-
-  good.sort((a, b) => b.det_score - a.det_score || b.blur_score - a.blur_score);
-
-  const buckets: EngineFaceObservation[][] = [];
-  const centroids: number[][] = [];
-
-  for (const face of good) {
-    const vec = l2Normalize(face.embedding);
-    let bestIdx = -1;
-    let bestSim = -1;
-    for (let i = 0; i < centroids.length; i++) {
-      const sim = cosineSimilarity(vec, centroids[i]);
-      if (sim > bestSim) {
-        bestSim = sim;
-        bestIdx = i;
-      }
-    }
-    if (bestIdx >= 0 && bestSim >= similarityThreshold) {
-      buckets[bestIdx].push(face);
-      centroids[bestIdx] = meanEmbedding(buckets[bestIdx].map((x) => x.embedding));
-    } else {
-      buckets.push([face]);
-      centroids.push(vec);
-    }
-  }
-
-  const paired = buckets
-    .map((bucket, idx) => ({ bucket, centroid: centroids[idx] }))
-    .sort((a, b) => b.bucket.length - a.bucket.length);
-
-  const clusters: EnginePersonCluster[] = paired.map((pair, i) => ({
-    cluster_id: `person-${i + 1}`,
-    name: `Person ${i + 1}`,
-    is_named: false,
-    face_ids: pair.bucket.map((f) => f.face_id),
-    centroid: pair.centroid,
-  }));
-
-  return { clusters, review };
-}
-
-export function renameEngineCluster(
-  result: EngineImportResult,
-  clusterId: string,
-  newName: string
-): EngineImportResult {
-  const clean = sanitizeFolderName(newName);
-  const old = result.clusters.find((c) => c.cluster_id === clusterId);
-  if (!old) return result;
-  const oldFolder = sanitizeFolderName(old.name);
-  const clusters = result.clusters.map((c) =>
-    c.cluster_id === clusterId ? { ...c, name: clean, is_named: true } : c
-  );
-  const copy_actions = result.copy_actions.map((a) =>
-    a.destination_folder === oldFolder
-      ? {
-          ...a,
-          destination_folder: clean,
-          destination_path: a.destination_path.replace(oldFolder, clean),
-        }
-      : a
-  );
-  return { ...result, clusters, copy_actions };
-}
-
-export function mergeEngineClusters(
-  result: EngineImportResult,
-  targetId: string,
-  sourceId: string
-): EngineImportResult {
-  if (targetId === sourceId) return result;
-  const target = result.clusters.find((c) => c.cluster_id === targetId);
-  const source = result.clusters.find((c) => c.cluster_id === sourceId);
-  if (!target || !source) return result;
-
-  const faceIds = Array.from(new Set([...target.face_ids, ...source.face_ids]));
-  const centroid = meanEmbedding([target.centroid, source.centroid]);
-  const targetFolder = sanitizeFolderName(target.name);
-  const sourceFolder = sanitizeFolderName(source.name);
-
-  const clusters = result.clusters
-    .filter((c) => c.cluster_id !== sourceId)
-    .map((c) => (c.cluster_id === targetId ? { ...c, face_ids: faceIds, centroid } : c));
-
-  const seenInTarget = new Set<string>();
-  const copy_actions: EngineCopyAction[] = [];
-  for (const a of result.copy_actions) {
-    if (a.destination_folder === targetFolder || a.destination_folder === sourceFolder) {
-      if (seenInTarget.has(a.source_path)) continue;
-      seenInTarget.add(a.source_path);
-      const filePart = a.destination_path.split(/[/\\]/).pop() ?? 'copy';
-      copy_actions.push({
-        ...a,
-        destination_folder: targetFolder,
-        destination_path: `${result.output_dir}/${targetFolder}/${filePart}`,
-      });
-    } else {
-      copy_actions.push(a);
-    }
-  }
-  return { ...result, clusters, copy_actions };
-}
-
-export function splitFaceToNewCluster(
-  result: EngineImportResult,
-  clusterId: string,
-  faceId: string
-): EngineImportResult {
-  const cluster = result.clusters.find((c) => c.cluster_id === clusterId);
-  if (!cluster || !cluster.face_ids.includes(faceId)) return result;
-
-  const remaining = cluster.face_ids.filter((id) => id !== faceId);
-  const nextNumber = result.clusters.length + 1;
-  const newName = `Person ${nextNumber}`;
-
-  const updatedClusters =
-    remaining.length > 0
-      ? result.clusters.map((c) => (c.cluster_id === clusterId ? { ...c, face_ids: remaining } : c))
-      : result.clusters.filter((c) => c.cluster_id !== clusterId);
-
-  const newCluster: EnginePersonCluster = {
-    cluster_id: `person-split-${Date.now().toString(36)}`,
-    name: newName,
-    is_named: false,
-    face_ids: [faceId],
-    centroid: cluster.centroid,
+test('rename, merge, and split operate on real engine result structures', () => {
+  const base: EngineImportResult = {
+    input_dir: '/src',
+    output_dir: '/out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 2,
+    clusters: [
+      { cluster_id: 'p1', name: 'Person 1', is_named: false, face_ids: ['f1', 'f2'], centroid: basis(0) },
+      { cluster_id: 'p2', name: 'Person 2', is_named: false, face_ids: ['f3'], centroid: basis(1) },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [
+      { source_path: '/src/a.jpg', destination_path: '/out/Person 1/a.jpg', destination_folder: 'Person 1', reason: 'person' },
+      { source_path: '/src/b.jpg', destination_path: '/out/Person 2/b.jpg', destination_folder: 'Person 2', reason: 'person' },
+    ],
   };
-  return { ...result, clusters: [...updatedClusters, newCluster] };
-}
+
+  const renamed = renameEngineCluster(base, 'p1', 'Arjun');
+  assert.equal(renamed.clusters[0].name, 'Arjun');
+  assert.equal(renamed.copy_actions[0].destination_folder, 'Arjun');
+
+  const merged = mergeEngineClusters(renamed, 'p1', 'p2');
+  assert.equal(merged.clusters.length, 1);
+  assert.equal(merged.clusters[0].face_ids.length, 3);
+
+  const split = splitFaceToNewCluster(merged, 'p1', 'f3');
+  assert.equal(split.clusters.length, 2);
+});
