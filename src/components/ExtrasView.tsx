@@ -577,7 +577,7 @@ export function ExtrasView({
             <div className="grid grid-cols-4 gap-2 pt-2">
               {selfieMatches.slice(0, 12).map((m) => (
                 <div key={m.photo_path} className="border border-[var(--fn-border)] p-1">
-                  <img src={resolveThumbUrl(m.photo_path)} alt="" className="aspect-square object-cover w-full" />
+                  <img loading="lazy" decoding="async" src={resolveThumbUrl(m.photo_path)} alt="" className="aspect-square object-cover w-full" />
                   <p className="text-[10px] tabular-nums text-center mt-1">{(m.similarity * 100).toFixed(0)}%</p>
                 </div>
               ))}
@@ -740,7 +740,7 @@ export function ExtrasView({
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
               {bestShots.map((b) => (
                 <div key={b.cluster_id} className="border border-[var(--fn-border)] p-1">
-                  <img
+                  <img loading="lazy" decoding="async"
                     src={resolveThumbUrl(b.photo_path)}
                     alt={b.name}
                     className="aspect-[4/5] object-cover w-full"
@@ -787,7 +787,7 @@ export function ExtrasView({
               {togetherAlbums.map((alb) => (
                 <div key={alb.album_id} className="border border-[var(--fn-border)] p-2">
                   {alb.photo_paths[0] && (
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={resolveThumbUrl(alb.photo_paths[0])}
                       alt={alb.title}
                       className="aspect-video object-cover w-full mb-1.5"
