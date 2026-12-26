@@ -1,4 +1,4 @@
-import { getBrowserRun } from './utils/facenestDb';
+import { getBrowserRun, listBrowserRunSummaries } from './utils/facenestDb';
 import { useCallback, useEffect, useState } from 'react';
 import { Moon, Sun } from 'lucide-react';
 import { backendApi } from './api/backendClient';
