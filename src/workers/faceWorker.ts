@@ -537,7 +537,7 @@ self.onmessage = async (event: MessageEvent) => {
 
   try {
     if (msg.type === 'init') {
-      const info = await ensureInitialized(msg.preferWebGpu !== false, msg.recModel ?? 'mbf');
+      const info = await ensureInitialized(false /* WebGPU failed on real devices; CPU is reliable */, msg.recModel ?? 'mbf');
       self.postMessage({
         type: 'ready',
         provider: info.provider,
