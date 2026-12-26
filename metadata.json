@@ -1,0 +1,6 @@
+{
+  "name": "FaceNest",
+  "description": "Offline-first photo sorting by person using SCRFD face detection, ArcFace embeddings, HDBSCAN clustering, copy-only folder sorting, and a complete Flutter & PC engine blueprint.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
