@@ -251,3 +251,4 @@ test('findSuggestedClusterMerges detects close split groups and prefers named ta
   assert.equal(suggestions[0].sourceClusterId, 'p1');
   assert.ok(suggestions[0].similarity > 0.9);
 });
+
