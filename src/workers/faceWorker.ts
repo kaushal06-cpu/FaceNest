@@ -243,6 +243,7 @@ async function ensureInitialized(
   preferWebGpu = true,
   recModel: RecModelKind = 'mbf'
 ): Promise<{ provider: 'WebGPU' | 'WASM'; recModelUsed: RecModelKind; fallbackReason: string | null }> {
+  preferWebGpu = false; // Never use WebGPU: it returned empty results on real devices.
   if (detSession && recSession && activeRecModel === recModel) {
     return { provider: activeProvider, recModelUsed: activeRecModel, fallbackReason: null };
   }
