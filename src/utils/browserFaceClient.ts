@@ -39,6 +39,66 @@ export type RecModelKind = 'mbf' | 'r50';
  */
 export type SpeedProfile = 'fast' | 'responsive';
 
+export interface WorkerThreadPlan {
+  workers: number;
+  threadsPerWorker: number;
+  totalThreads: number;
+}
+
+/**
+ * Computes a non-oversubscribed worker + WASM thread allocation based on device
+ * cores, reported memory, WebGPU availability, cross-origin isolation, and speed profile.
+ * - `fast`: uses parallel workers while ensuring `workers * threadsPerWorker <= cores`.
+ * - `responsive`: leaves CPU cores free so the UI and other apps stay smooth.
+ */
+export function computeWorkerAndThreadPlan(options: {
+  hardwareConcurrency?: number;
+  deviceMemoryGb?: number;
+  hasWebGpu: boolean;
+  highAccuracy: boolean;
+  speedProfile?: SpeedProfile;
+  crossOriginIsolated?: boolean;
+}): WorkerThreadPlan {
+  const cores = Math.max(1, Math.floor(options.hardwareConcurrency ?? 2));
+  const ramGb = options.deviceMemoryGb ?? 4;
+  const isolated = Boolean(options.crossOriginIsolated);
+  const profile: SpeedProfile = options.speedProfile ?? 'responsive';
+
+  if (options.hasWebGpu) {
+    const t = isolated ? Math.min(2, Math.max(1, cores - 1)) : 1;
+    return { workers: 1, threadsPerWorker: t, totalThreads: t };
+  }
+
+  let workers = 1;
+  if (options.highAccuracy) {
+    workers = ramGb < 6 || cores < 4 ? 1 : 2;
+  } else if (profile === 'fast') {
+    if (ramGb < 4) workers = 1;
+    else if (cores >= 8 && ramGb >= 8) workers = 4;
+    else if (cores >= 4) workers = 2;
+    else workers = 1;
+  } else {
+    // Responsive mode leaves most cores free so the device stays smooth while sorting.
+    workers = ramGb < 6 || cores <= 4 ? 1 : 2;
+  }
+
+  if (!isolated) {
+    return { workers, threadsPerWorker: 1, totalThreads: workers };
+  }
+
+  const threadBudget =
+    profile === 'fast'
+      ? Math.max(1, cores)
+      : Math.max(1, Math.min(Math.max(1, cores - 1), Math.floor(cores * 0.6)));
+  const maxThreadsPerWorker = Math.min(4, Math.max(1, Math.floor(threadBudget / workers)));
+  const threadsPerWorker = Math.max(1, maxThreadsPerWorker);
+  return {
+    workers,
+    threadsPerWorker,
+    totalThreads: workers * threadsPerWorker,
+  };
+}
+
 export function computeRecommendedWorkers(options: {
   hardwareConcurrency?: number;
   deviceMemoryGb?: number;
@@ -46,22 +106,7 @@ export function computeRecommendedWorkers(options: {
   highAccuracy: boolean;
   speedProfile?: SpeedProfile;
 }): number {
-  if (options.hasWebGpu) return 1; // GPU already parallelizes and avoids duplicating VRAM
-  const cores = Math.max(1, Math.floor(options.hardwareConcurrency ?? 2));
-  const ramGb = options.deviceMemoryGb ?? 4;
-  if (options.highAccuracy) {
-    if (ramGb < 6 || cores < 4) return 1;
-    return 2;
-  }
-  if (options.speedProfile === 'fast') {
-    if (ramGb < 4) return 1;
-    if (cores >= 8 && ramGb >= 8) return 4;
-    if (cores >= 4) return 2;
-    return 1;
-  }
-  // Responsive mode leaves most cores free so the device stays smooth while sorting.
-  if (ramGb < 6 || cores <= 4) return 1;
-  return 2;
+  return computeWorkerAndThreadPlan({ ...options, crossOriginIsolated: false }).workers;
 }
 
 export type GpuStatus = 'active' | 'off' | 'unavailable' | 'fallback';
@@ -80,6 +125,7 @@ export interface BrowserSortProgress {
   message: string;
   numThreads: number;
   workerCount: number;
+  totalThreads?: number;
   crossOriginIsolated: boolean;
   gpuStatus: GpuStatus;
   gpuReason: string | null;
@@ -125,6 +171,7 @@ type WorkerSlot = {
   recModel: RecModelKind | null;
   speedProfile: SpeedProfile | null;
   preferWebGpu: boolean | null;
+  threadsPerWorker: number;
   gpuStatus: GpuStatus;
   gpuReason: string | null;
   numThreads: number;
@@ -153,6 +200,7 @@ function createWorkerSlot(): WorkerSlot {
     recModel: null,
     speedProfile: null,
     preferWebGpu: null,
+    threadsPerWorker: 1,
     gpuStatus: 'off',
     gpuReason: 'Off (using CPU mode).',
     numThreads: 1,
@@ -260,17 +308,57 @@ function terminatePoolSlots(): void {
   sharedNumThreads = 1;
 }
 
+async function loadModelBytesOnce(url: string): Promise<ArrayBuffer | undefined> {
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open('facenest-onnx-models-v2');
+      const hit = await cache.match(url);
+      if (hit) {
+        const buf = await hit.arrayBuffer();
+        if (buf.byteLength > 16) return buf;
+        await cache.delete(url);
+      }
+      const resp = await fetch(url);
+      if (!resp.ok) return undefined;
+      const buf = await resp.arrayBuffer();
+      if (buf.byteLength <= 16) return undefined;
+      const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(64, buf.byteLength))).trimStart().toLowerCase();
+      if (head.startsWith('<!doctype') || head.startsWith('<html')) return undefined;
+      await cache.put(
+        url,
+        new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+      );
+      return buf;
+    } catch {
+      // fall back to worker-side fetch
+    }
+  }
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return undefined;
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength <= 16) return undefined;
+    return buf;
+  } catch {
+    return undefined;
+  }
+}
+
 async function initSlot(
   slot: WorkerSlot,
   preferWebGpu: boolean,
   recModel: RecModelKind,
-  speedProfile: SpeedProfile = 'responsive'
+  speedProfile: SpeedProfile = 'responsive',
+  threadsPerWorker = 1,
+  detModelBytes?: ArrayBuffer,
+  recModelBytes?: ArrayBuffer
 ): Promise<WorkerMeta> {
   if (
     slot.provider &&
     slot.recModel === recModel &&
     slot.speedProfile === speedProfile &&
-    slot.preferWebGpu === preferWebGpu
+    slot.preferWebGpu === preferWebGpu &&
+    slot.threadsPerWorker === threadsPerWorker
   ) {
     return {
       provider: slot.provider,
@@ -301,9 +389,10 @@ async function initSlot(
         slot.recModel = msg.recModel ?? recModel;
         slot.speedProfile = speedProfile;
         slot.preferWebGpu = preferWebGpu;
+        slot.threadsPerWorker = msg.numThreads ?? threadsPerWorker;
         slot.gpuStatus = msg.gpuStatus ?? (msg.provider === 'WebGPU' ? 'active' : 'off');
         slot.gpuReason = msg.gpuReason ?? null;
-        slot.numThreads = msg.numThreads ?? 1;
+        slot.numThreads = msg.numThreads ?? threadsPerWorker;
         slot.crossOriginIsolated = Boolean(msg.crossOriginIsolated ?? sharedCrossOriginIsolated);
         sharedProvider = msg.provider;
         sharedRecModel = slot.recModel;
@@ -328,7 +417,23 @@ async function initSlot(
       }
     };
     slot.worker.addEventListener('message', onMsg);
-    slot.worker.postMessage({ type: 'init', preferWebGpu, recModel, speedProfile });
+    const detClone = detModelBytes ? detModelBytes.slice(0) : undefined;
+    const recClone = recModelBytes ? recModelBytes.slice(0) : undefined;
+    const transfers: Transferable[] = [];
+    if (detClone) transfers.push(detClone);
+    if (recClone) transfers.push(recClone);
+    slot.worker.postMessage(
+      {
+        type: 'init',
+        preferWebGpu,
+        recModel,
+        speedProfile,
+        threadsPerWorker,
+        detModelBytes: detClone,
+        recModelBytes: recClone,
+      },
+      transfers
+    );
   });
 }
 
@@ -363,27 +468,65 @@ async function ensureWorkerPool(
   gpuStatus: GpuStatus;
   gpuReason: string | null;
   numThreads: number;
+  totalThreads: number;
   crossOriginIsolated: boolean;
 }> {
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const initialPlan = computeWorkerAndThreadPlan({
+    hardwareConcurrency: navigator.hardwareConcurrency,
+    deviceMemoryGb: nav.deviceMemory,
+    hasWebGpu: false,
+    highAccuracy: recModel === 'r50',
+    speedProfile,
+    crossOriginIsolated: sharedCrossOriginIsolated,
+  });
+
   if (sharedSlots.length === 0) {
     sharedSlots.push(createWorkerSlot());
   }
-  const primary = await initSlot(sharedSlots[0], preferWebGpu, recModel, speedProfile).catch((err) => {
+
+  // Only preload model bytes when at least one worker slot needs to initialize.
+  const primaryNeedsInit = !(
+    sharedSlots[0].provider &&
+    sharedSlots[0].recModel === recModel &&
+    sharedSlots[0].speedProfile === speedProfile &&
+    sharedSlots[0].preferWebGpu === preferWebGpu &&
+    sharedSlots[0].threadsPerWorker === initialPlan.threadsPerWorker
+  );
+  const poolNeedsModels = primaryNeedsInit || sharedSlots.length < initialPlan.workers;
+  const { publicAssetUrl } = await import('./assetUrl');
+  const [preDet, preRec] = poolNeedsModels && recModel === 'mbf'
+    ? await Promise.all([
+        loadModelBytesOnce(publicAssetUrl('models/det_500m.onnx')),
+        loadModelBytesOnce(publicAssetUrl('models/w600k_mbf.onnx')),
+      ])
+    : [undefined, undefined];
+
+  const primary = await initSlot(
+    sharedSlots[0],
+    preferWebGpu,
+    recModel,
+    speedProfile,
+    initialPlan.threadsPerWorker,
+    preDet,
+    preRec
+  ).catch((err) => {
     terminatePoolSlots();
     throw err;
   });
+
   const effectiveModel = primary.recModel;
-  const nav = navigator as Navigator & { deviceMemory?: number };
-  const targetCount = computeRecommendedWorkers({
+  const plan = computeWorkerAndThreadPlan({
     hardwareConcurrency: navigator.hardwareConcurrency,
     deviceMemoryGb: nav.deviceMemory,
     hasWebGpu: primary.provider === 'WebGPU',
     highAccuracy: effectiveModel === 'r50',
     speedProfile,
+    crossOriginIsolated: primary.crossOriginIsolated,
   });
 
   // Shrink extra workers if switching to WebGPU or high-accuracy on low-RAM device
-  while (sharedSlots.length > targetCount) {
+  while (sharedSlots.length > plan.workers) {
     const extra = sharedSlots.pop();
     try {
       extra?.worker.terminate();
@@ -391,25 +534,39 @@ async function ensureWorkerPool(
       // ignore
     }
   }
-  // Ensure existing retained slots match the requested speedProfile & GPU preference
+
+  // Re-init any retained extra slots and create missing slots IN PARALLEL so startup takes ~1x time.
+  const extraTasks: Array<Promise<void>> = [];
   for (let i = 1; i < sharedSlots.length; i++) {
-    await initSlot(sharedSlots[i], false, effectiveModel, speedProfile).catch(() => {});
+    const slot = sharedSlots[i];
+    extraTasks.push(
+      initSlot(slot, false, effectiveModel, speedProfile, plan.threadsPerWorker, preDet, preRec)
+        .then(() => {})
+        .catch(() => {})
+    );
   }
-  // Grow pool safely when CPU WASM + enough memory & cores
-  while (sharedSlots.length < targetCount) {
+  const missingCount = Math.max(0, plan.workers - sharedSlots.length);
+  for (let i = 0; i < missingCount; i++) {
     const slot = createWorkerSlot();
-    try {
-      await initSlot(slot, false, effectiveModel, speedProfile);
-      sharedSlots.push(slot);
-    } catch {
-      try {
-        slot.worker.terminate();
-      } catch {
-        // ignore
-      }
-      break;
-    }
+    extraTasks.push(
+      initSlot(slot, false, effectiveModel, speedProfile, plan.threadsPerWorker, preDet, preRec)
+        .then(() => {
+          sharedSlots.push(slot);
+        })
+        .catch(() => {
+          try {
+            slot.worker.terminate();
+          } catch {
+            // ignore
+          }
+        })
+    );
   }
+  if (extraTasks.length > 0) {
+    await Promise.all(extraTasks);
+  }
+
+  const effectiveThreadsPerWorker = primary.numThreads;
   return {
     slots: sharedSlots,
     provider: primary.provider,
@@ -417,7 +574,8 @@ async function ensureWorkerPool(
     fallbackReason: primary.fallbackReason ?? sharedFallbackReason,
     gpuStatus: primary.gpuStatus,
     gpuReason: primary.gpuReason,
-    numThreads: primary.numThreads,
+    numThreads: effectiveThreadsPerWorker,
+    totalThreads: sharedSlots.reduce((sum, s) => sum + (s.numThreads || 1), 0),
     crossOriginIsolated: primary.crossOriginIsolated,
   };
 }
@@ -425,8 +583,15 @@ async function ensureWorkerPool(
 async function decodeBlobToRgba(
   blob: Blob,
   maxSide = 1280,
-  fileName = ''
-): Promise<{ rgba: ArrayBuffer; width: number; height: number; previewBlob: Blob }> {
+  fileName = '',
+  options?: { makeThumb?: boolean; thumbMaxEdge?: number; thumbQuality?: number }
+): Promise<{
+  rgba: ArrayBuffer;
+  width: number;
+  height: number;
+  previewBlob: Blob;
+  thumbBlob?: Blob;
+}> {
   const canvas = document.createElement('canvas');
   let srcW = 0;
   let srcH = 0;
@@ -508,6 +673,7 @@ async function decodeBlobToRgba(
   const canvasH = canvas.height;
   let rgbaBuffer: ArrayBuffer;
   let previewBlob: Blob = sourceBlob;
+  let thumbBlob: Blob | undefined;
   try {
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas 2D unavailable.');
@@ -518,8 +684,32 @@ async function decodeBlobToRgba(
         ? imageData.data.buffer
         : imageData.data.buffer.slice(imageData.data.byteOffset, imageData.data.byteOffset + imageData.data.byteLength);
 
-    // Save a moderately sized JPEG copy in IndexedDB for instant reopening, ZIPs, Studio & Extras
-    if (blob.size > 380 * 1024 || canvasW < srcW) {
+    if (options?.makeThumb) {
+      // Encode the 360px preview thumbnail directly from the already-decoded canvas (no second decode/encode!).
+      const tMax = options.thumbMaxEdge ?? 360;
+      const tScale = Math.min(1, tMax / Math.max(1, canvasW, canvasH));
+      const tw = Math.max(1, Math.round(canvasW * tScale));
+      const th = Math.max(1, Math.round(canvasH * tScale));
+      const tc = document.createElement('canvas');
+      try {
+        tc.width = tw;
+        tc.height = th;
+        const tctx = tc.getContext('2d');
+        if (tctx) {
+          tctx.fillStyle = '#ffffff';
+          tctx.fillRect(0, 0, tw, th);
+          tctx.drawImage(canvas, 0, 0, tw, th);
+          const encoded = await new Promise<Blob | null>((r) =>
+            tc.toBlob(r, 'image/jpeg', options.thumbQuality ?? 0.76)
+          );
+          if (encoded) thumbBlob = encoded;
+        }
+      } finally {
+        tc.width = 0;
+        tc.height = 0;
+      }
+    } else if (blob.size > 380 * 1024 || canvasW < srcW) {
+      // Save a moderately sized JPEG copy only when keepLocalCopy is enabled.
       const jpeg = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
       if (jpeg) previewBlob = jpeg;
     }
@@ -534,7 +724,24 @@ async function decodeBlobToRgba(
     width: canvasW,
     height: canvasH,
     previewBlob,
+    thumbBlob,
   };
+}
+
+// Fast in-session hash memo for unchanged File objects so re-sorts skip re-reading multi-MB bytes.
+const sessionFileHashMemo = new Map<string, string>();
+
+async function fastSha256Blob(blob: Blob): Promise<string> {
+  if (typeof File !== 'undefined' && blob instanceof File && blob.lastModified > 0) {
+    const memoKey = `${blob.name}|${blob.size}|${blob.lastModified}`;
+    const hit = sessionFileHashMemo.get(memoKey);
+    if (hit) return hit;
+    const hash = await sha256Blob(blob);
+    if (sessionFileHashMemo.size > 5000) sessionFileHashMemo.clear();
+    sessionFileHashMemo.set(memoKey, hash);
+    return hash;
+  }
+  return sha256Blob(blob);
 }
 
 export async function analyzeSingleImageInBrowser(
@@ -714,12 +921,14 @@ export async function runBrowserFaceSort(
   let activeGpuReason: string | null = options.preferWebGpu ? 'Checking graphics acceleration...' : 'Off (using CPU mode).';
   let activeNumThreads = 1;
   let activeWorkerCount = 1;
+  let activeTotalThreads = 1;
   let activeCrossOriginIsolated = sharedCrossOriginIsolated;
   let gpuRecoveredCount = 0;
 
   const runtimeMeta = () => ({
     numThreads: activeNumThreads,
     workerCount: activeWorkerCount,
+    totalThreads: activeTotalThreads,
     crossOriginIsolated: activeCrossOriginIsolated,
     gpuStatus: activeGpuStatus,
     gpuReason: activeGpuReason,
@@ -817,6 +1026,7 @@ export async function runBrowserFaceSort(
   activeGpuReason = poolInfo.gpuReason;
   activeNumThreads = poolInfo.numThreads;
   activeWorkerCount = slots.length;
+  activeTotalThreads = poolInfo.totalThreads;
   activeCrossOriginIsolated = poolInfo.crossOriginIsolated;
 
   if (fallbackReason) {
@@ -845,7 +1055,7 @@ export async function runBrowserFaceSort(
     if (!options.onPartialResult || partialBusy || cancelled || allFaces.length === 0) return;
     if (doneCount >= items.length) return;
     const now = performance.now();
-    if (doneCount - lastPartialCount < 10 && now - lastPartialMs < 1500) return;
+    if (now - lastPartialMs < 2000 || doneCount - lastPartialCount < 5) return;
     lastPartialMs = now;
     lastPartialCount = doneCount;
     partialBusy = true;
@@ -934,19 +1144,20 @@ export async function runBrowserFaceSort(
 
   const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
-      const hash = await sha256Blob(item.blob);
+      const hash = await fastSha256Blob(item.blob);
       const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:cpu3`;
       const cached = await getCachedFaces(cacheKey);
       const validCached = cached && isValidFaceCacheEntry(cached.faces) ? cached : null;
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
+      let directThumbBlob: Blob | undefined;
       let decodedW = 0;
       let decodedH = 0;
 
       if (validCached) {
         cacheHits += 1;
         rawFaces = validCached.faces;
-        if (previewBlob.size > 480 * 1024 || isHeicFileOrName({ name: item.name, mimeType: previewBlob.type })) {
+        if (keepLocalCopy && (previewBlob.size > 480 * 1024 || isHeicFileOrName({ name: item.name, mimeType: previewBlob.type }))) {
           try {
             const dec = await decodeBlobToRgba(item.blob, Math.min(960, decodeMaxSide), item.name);
             previewBlob = dec.previewBlob;
@@ -957,8 +1168,13 @@ export async function runBrowserFaceSort(
           }
         }
       } else {
-        const decoded = await decodeBlobToRgba(item.blob, decodeMaxSide, item.name);
+        const decoded = await decodeBlobToRgba(item.blob, decodeMaxSide, item.name, {
+          makeThumb: !keepLocalCopy,
+          thumbMaxEdge: 360,
+          thumbQuality: 0.76,
+        });
         previewBlob = decoded.previewBlob;
+        directThumbBlob = decoded.thumbBlob;
         decodedW = decoded.width;
         decodedH = decoded.height;
         const reqId = `job_${++reqSeq}`;
@@ -987,6 +1203,7 @@ export async function runBrowserFaceSort(
               recModel,
               preferWebGpu,
               speedProfile,
+              threadsPerWorker: activeNumThreads,
             },
             [decoded.rgba]
           );
@@ -995,6 +1212,7 @@ export async function runBrowserFaceSort(
         activeGpuStatus = workerRes.gpuStatus;
         activeGpuReason = workerRes.gpuReason;
         activeNumThreads = workerRes.numThreads;
+        activeTotalThreads = slots.reduce((sum, s) => sum + (s.numThreads || 1), 0);
         activeCrossOriginIsolated = workerRes.crossOriginIsolated;
         if (workerRes.gpuRecovered) {
           gpuRecoveredCount += 1;
@@ -1022,8 +1240,23 @@ export async function runBrowserFaceSort(
           isThumbnailOnly: false,
           isPreviewable: true,
         });
+      } else if (directThumbBlob) {
+        // Fast path: reuse the 360px JPEG encoded straight from the decoded canvas (no second decode!).
+        storedItems.push({
+          id: item.id,
+          name: item.name,
+          relPath: item.relPath,
+          sourceKind: item.sourceKind,
+          timestampSeconds: item.timestampSeconds,
+          sizeBytes: item.blob.size,
+          sha256: hash,
+          mimeType: directThumbBlob.type || 'image/jpeg',
+          blob: directThumbBlob,
+          isThumbnailOnly: true,
+          isPreviewable: true,
+        });
       } else {
-        // Default: never store copies of original photos — persist only a compact preview thumbnail (360px JPEG).
+        // Cache-hit path: generate only the compact 360px preview thumbnail directly.
         const thumbRes = await makePreviewThumbnailBlob(previewBlob, item.name, 360, 0.76);
         storedItems.push({
           id: item.id,
@@ -1078,7 +1311,7 @@ export async function runBrowserFaceSort(
     completedSet.add(item.id);
     doneCount += 1;
     const nowUi = performance.now();
-    if (nowUi - lastProgressUiMs >= 80 || doneCount <= 2 || doneCount >= items.length) {
+    if (nowUi - lastProgressUiMs >= 250 || doneCount === 1 || doneCount >= items.length) {
       lastProgressUiMs = nowUi;
       const ips = currentIps();
       const eta = ips > 0 ? Math.max(0, (items.length - doneCount) / ips) : null;
@@ -1093,7 +1326,7 @@ export async function runBrowserFaceSort(
         etaSeconds: eta,
         cacheHits,
         currentName: item.name,
-        message: `Scanning ${item.name} (${friendlyProvider(activeProvider)} · ${activeWorkerCount}w / ${activeNumThreads}t)...`,
+        message: `Scanning ${item.name} (${friendlyProvider(activeProvider)} · ${activeWorkerCount}w × ${activeNumThreads}t = ${activeTotalThreads}t)...`,
         ...runtimeMeta(),
       });
     }
@@ -1135,7 +1368,7 @@ export async function runBrowserFaceSort(
   }
 
   const baseProviderLabel = activeProvider === 'WebGPU' ? 'Fast graphics mode' : 'On-device';
-  const providerLabel = `${baseProviderLabel}${recModel === 'r50' ? ' · ResNet-50' : ''} · ${activeWorkerCount}w/${activeNumThreads}t${
+  const providerLabel = `${baseProviderLabel}${recModel === 'r50' ? ' · ResNet-50' : ''} · ${activeWorkerCount}w×${activeNumThreads}t (${activeTotalThreads}t)${
     gpuRecoveredCount > 0 ? ` · ${gpuRecoveredCount} redone on CPU` : ''
   }`;
   const result = buildResultFromObservations(

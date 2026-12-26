@@ -10,6 +10,7 @@ import {
   l2NormalizeFloat32,
   mergeTiledDetections,
   remapDetectionToImage,
+  shouldRunDetailedPass,
   warpAlignedFace112,
   type ScrfdDetection,
   type ScrfdStrideOutput,
@@ -37,7 +38,11 @@ const DET_PAD_VAL = -127.5 * INV_128;
 let detScratchBuf: Float32Array | null = null;
 let detScratchSize = 0;
 let recScratchBuf: Float32Array | null = null;
+let recBatchScratchBuf: Float32Array | null = null;
+let recBatchScratchCap = 0;
 const sxLutCache = new Map<string, Int32Array>();
+const MAX_REC_BATCH = 8;
+let recSupportsBatch = false;
 
 function getDetScratch(inputSize: number): Float32Array {
   const needed = 3 * inputSize * inputSize;
@@ -51,6 +56,28 @@ function getDetScratch(inputSize: number): Float32Array {
 function getRecScratch(): Float32Array {
   if (!recScratchBuf) recScratchBuf = new Float32Array(3 * 112 * 112);
   return recScratchBuf;
+}
+
+function getRecBatchScratch(batchSize: number): Float32Array {
+  const needed = batchSize * 3 * 112 * 112;
+  if (!recBatchScratchBuf || recBatchScratchCap < needed) {
+    recBatchScratchBuf = new Float32Array(needed);
+    recBatchScratchCap = needed;
+  }
+  return recBatchScratchBuf.subarray(0, needed);
+}
+
+function detectDynamicBatchSupport(sess: ort.InferenceSession): boolean {
+  try {
+    const meta = (sess as unknown as { inputMetadata?: Array<{ shape?: Array<number | string> }> }).inputMetadata;
+    const batchDim = meta?.[0]?.shape?.[0];
+    if (batchDim === undefined || batchDim === null) return false;
+    if (typeof batchDim === 'number') return batchDim < 0; // -1 means dynamic; fixed 1 means no batching
+    // Symbolic string dim (e.g. 'batch', 'N', '?') indicates dynamic batch support.
+    return batchDim !== '1';
+  } catch {
+    return false;
+  }
 }
 
 function getSxLut(srcW: number, newW: number, scale: number): Int32Array {
@@ -302,15 +329,21 @@ async function runGpuVsCpuSelfTest(
   return { ok: true, reason: null };
 }
 
-function targetWasmThreads(speedProfile: 'fast' | 'responsive'): number {
+function targetWasmThreads(speedProfile: 'fast' | 'responsive', explicitThreads?: number): number {
   if (!isCrossOrigin) return 1;
+  if (typeof explicitThreads === 'number' && Number.isFinite(explicitThreads) && explicitThreads >= 1) {
+    return Math.max(1, Math.min(8, Math.floor(explicitThreads)));
+  }
   return speedProfile === 'fast' ? Math.min(4, Math.max(2, hwThreads - 1)) : 1;
 }
 
 async function ensureInitialized(
   preferWebGpu = false,
   recModel: RecModelKind = 'mbf',
-  speedProfile: 'fast' | 'responsive' = 'responsive'
+  speedProfile: 'fast' | 'responsive' = 'responsive',
+  explicitThreads?: number,
+  preloadedDetBytes?: ArrayBuffer,
+  preloadedRecBytes?: ArrayBuffer
 ): Promise<{
   provider: 'WebGPU' | 'WASM';
   recModelUsed: RecModelKind;
@@ -320,7 +353,7 @@ async function ensureInitialized(
   numThreads: number;
   crossOriginIsolated: boolean;
 }> {
-  const desiredThreads = targetWasmThreads(speedProfile);
+  const desiredThreads = targetWasmThreads(speedProfile, explicitThreads);
   const currentMatches =
     Boolean(detSession && recSession) &&
     activeRecModel === recModel &&
@@ -375,13 +408,17 @@ async function ensureInitialized(
     activeNumThreads = desiredThreads;
 
     const effectivePreferWebGpu = Boolean(preferWebGpu);
-    const detBytes = await fetchModelBytes(DET_MODEL_URL);
+    const detBytes = preloadedDetBytes && preloadedDetBytes.byteLength > 0
+      ? preloadedDetBytes
+      : await fetchModelBytes(DET_MODEL_URL);
 
     let actualModel: RecModelKind = recModel;
     let modelFallbackReason: string | null = null;
     let recBytes: ArrayBuffer;
 
-    if (recModel === 'r50') {
+    if (preloadedRecBytes && preloadedRecBytes.byteLength > 0) {
+      recBytes = preloadedRecBytes;
+    } else if (recModel === 'r50') {
       try {
         recBytes = await fetchSplitR50ModelBytes();
       } catch (err) {
@@ -455,6 +492,7 @@ async function ensureInitialized(
             recCpuFallbackSession = recCpu;
             detSession = detGpu;
             recSession = recGpu;
+            recSupportsBatch = detectDynamicBatchSupport(recGpu);
             activeRecModel = actualModel;
             activeProvider = 'WebGPU';
             activeGpuStatus = 'active';
@@ -490,6 +528,7 @@ async function ensureInitialized(
 
     detSession = detCpu;
     recSession = recCpu;
+    recSupportsBatch = detectDynamicBatchSupport(recCpu);
     activeRecModel = actualModel;
     activeProvider = 'WASM';
     activeGpuStatus = gpuStatus;
@@ -671,7 +710,15 @@ async function detectCrowdTiled(
 
 self.onmessage = async (event: MessageEvent) => {
   const msg = event.data as
-    | { type: 'init'; preferWebGpu?: boolean; recModel?: RecModelKind; speedProfile?: 'fast' | 'responsive' }
+    | {
+        type: 'init';
+        preferWebGpu?: boolean;
+        recModel?: RecModelKind;
+        speedProfile?: 'fast' | 'responsive';
+        threadsPerWorker?: number;
+        detModelBytes?: ArrayBuffer;
+        recModelBytes?: ArrayBuffer;
+      }
     | {
         type: 'analyze';
         id: string;
@@ -685,6 +732,7 @@ self.onmessage = async (event: MessageEvent) => {
         recModel?: RecModelKind;
         preferWebGpu?: boolean;
         speedProfile?: 'fast' | 'responsive';
+        threadsPerWorker?: number;
       };
 
   const switchToCpuFallback = async (reason: string) => {
@@ -711,7 +759,10 @@ self.onmessage = async (event: MessageEvent) => {
       const info = await ensureInitialized(
         Boolean(msg.preferWebGpu),
         msg.recModel ?? 'mbf',
-        msg.speedProfile ?? 'responsive'
+        msg.speedProfile ?? 'responsive',
+        msg.threadsPerWorker,
+        msg.detModelBytes,
+        msg.recModelBytes
       );
       self.postMessage({
         type: 'ready',
@@ -731,7 +782,8 @@ self.onmessage = async (event: MessageEvent) => {
       let info = await ensureInitialized(
         Boolean(msg.preferWebGpu),
         msg.recModel ?? 'mbf',
-        msg.speedProfile ?? 'responsive'
+        msg.speedProfile ?? 'responsive',
+        msg.threadsPerWorker
       );
       const rgba = new Uint8ClampedArray(msg.rgba);
       const inputSize = msg.inputSize || 640;
@@ -742,7 +794,23 @@ self.onmessage = async (event: MessageEvent) => {
         let workRgba: Uint8ClampedArray<ArrayBufferLike> = rgba;
         let workW = msg.width;
         let workH = msg.height;
-        let dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+        let dets: ScrfdDetection[];
+
+        // Adaptive two-pass detection: on default 640px non-crowd photos, run a fast
+        // 320px pass first and only escalate to 640px when faces are missing, small,
+        // borderline-confidence, or numerous (group photos).
+        const canUseQuickPass = inputSize >= 640 && !msg.crowdMode;
+        if (canUseQuickPass) {
+          const quickThresh = Math.max(0.35, scoreThresh - 0.12);
+          const quickDets = await detectOnRgba(workRgba, workW, workH, 320, quickThresh);
+          if (shouldRunDetailedPass(quickDets, workW, workH)) {
+            dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+          } else {
+            dets = quickDets.filter((d) => d.score >= scoreThresh);
+          }
+        } else {
+          dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+        }
 
         // If WebGPU returned 0 faces, verify once on CPU WASM and switch permanently if CPU finds faces.
         if (dets.length === 0 && activeProvider === 'WebGPU' && detCpuFallbackSession) {
@@ -752,6 +820,7 @@ self.onmessage = async (event: MessageEvent) => {
             const cpuDets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
             if (cpuDets.length > 0) {
               await switchToCpuFallback('WebGPU returned no faces where CPU found faces — switched to CPU.');
+              recSupportsBatch = detectDynamicBatchSupport(recSession!);
               info = {
                 ...info,
                 provider: 'WASM',
@@ -794,26 +863,72 @@ self.onmessage = async (event: MessageEvent) => {
         const recInputName = recSession.inputNames[0];
         const recOutputName = recSession.outputNames[0];
 
-        const faces = [];
-        for (const det of dets) {
-          const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
-          const blurScore = computeLaplacianVariance(aligned, 112, 112);
-          const recTensor = buildRecTensor(aligned);
-          const recOut = await recSession.run({ [recInputName]: recTensor });
-          const embRaw = recOut[recOutputName].data as Float32Array;
-          const embedding = l2NormalizeFloat32(embRaw);
+        const alignedList: Array<{ det: ScrfdDetection; aligned: Uint8ClampedArray; blurScore: number }> =
+          dets.map((det) => {
+            const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
+            const blurScore = computeLaplacianVariance(aligned, 112, 112);
+            return { det, aligned, blurScore };
+          });
 
+        const embeddings: number[][] = new Array(alignedList.length);
+        let usedBatch = false;
+        if (recSupportsBatch && alignedList.length > 1) {
+          try {
+            const plane = 112 * 112;
+            const stride = 3 * plane;
+            for (let start = 0; start < alignedList.length; start += MAX_REC_BATCH) {
+              const end = Math.min(alignedList.length, start + MAX_REC_BATCH);
+              const count = end - start;
+              const batchBuf = getRecBatchScratch(count);
+              for (let b = 0; b < count; b++) {
+                const aligned = alignedList[start + b].aligned;
+                const off = b * stride;
+                for (let i = 0; i < plane; i++) {
+                  const s = i << 2;
+                  batchBuf[off + i] = (aligned[s] - 127.5) * INV_1275;
+                  batchBuf[off + plane + i] = (aligned[s + 1] - 127.5) * INV_1275;
+                  batchBuf[off + 2 * plane + i] = (aligned[s + 2] - 127.5) * INV_1275;
+                }
+              }
+              const batchTensor = new ort.Tensor('float32', batchBuf, [count, 3, 112, 112]);
+              const batchOut = await recSession.run({ [recInputName]: batchTensor });
+              const data = batchOut[recOutputName].data as Float32Array;
+              const embDim = Math.floor(data.length / count);
+              if (!embDim || embDim * count !== data.length) {
+                throw new Error('Unexpected batched recognition output shape.');
+              }
+              for (let b = 0; b < count; b++) {
+                embeddings[start + b] = l2NormalizeFloat32(data.subarray(b * embDim, (b + 1) * embDim));
+              }
+            }
+            usedBatch = true;
+          } catch {
+            // Model does not actually support dynamic batching at runtime — fall back cleanly.
+            recSupportsBatch = false;
+          }
+        }
+
+        if (!usedBatch) {
+          for (let i = 0; i < alignedList.length; i++) {
+            const recTensor = buildRecTensor(alignedList[i].aligned);
+            const recOut = await recSession.run({ [recInputName]: recTensor });
+            const embRaw = recOut[recOutputName].data as Float32Array;
+            embeddings[i] = l2NormalizeFloat32(embRaw);
+          }
+        }
+
+        const faces = alignedList.map(({ det, blurScore }, i) => {
           const faceW = Math.max(0, det.bbox[2] - det.bbox[0]);
           const faceH = Math.max(0, det.bbox[3] - det.bbox[1]);
-          faces.push({
+          return {
             bbox: det.bbox.map((v) => Number(v.toFixed(1))),
             landmarks_5: det.landmarks5.map(([x, y]) => [Number(x.toFixed(1)), Number(y.toFixed(1))]),
             det_score: Number(det.score.toFixed(4)),
             blur_score: Number(blurScore.toFixed(1)),
             face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),
-            embedding,
-          });
-        }
+            embedding: embeddings[i],
+          };
+        });
 
         if (!isValidFaceCacheEntry(faces)) {
           throw new Error('Face recognition produced invalid embedding values.');

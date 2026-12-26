@@ -323,4 +323,97 @@ test('computeRecommendedWorkers supports fast and responsive speed profiles', as
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 4, hasWebGpu: false, highAccuracy: false, speedProfile: 'responsive' }), 1);
 });
 
+test('computeWorkerAndThreadPlan prevents thread oversubscription and leaves cores free in responsive mode', async () => {
+  const { computeWorkerAndThreadPlan } = await import('../utils/browserFaceClient');
+  // PC 8-core 8GB isolated: fast uses 4w x 2t = 8t (never 4w x 4t = 16t!)
+  const pcFast = computeWorkerAndThreadPlan({
+    hardwareConcurrency: 8,
+    deviceMemoryGb: 8,
+    hasWebGpu: false,
+    highAccuracy: false,
+    speedProfile: 'fast',
+    crossOriginIsolated: true,
+  });
+  assert.equal(pcFast.workers, 4);
+  assert.equal(pcFast.threadsPerWorker, 2);
+  assert.ok(pcFast.totalThreads <= 8);
 
+  // PC 8-core 8GB isolated: responsive leaves cores free
+  const pcResp = computeWorkerAndThreadPlan({
+    hardwareConcurrency: 8,
+    deviceMemoryGb: 8,
+    hasWebGpu: false,
+    highAccuracy: false,
+    speedProfile: 'responsive',
+    crossOriginIsolated: true,
+  });
+  assert.equal(pcResp.workers, 2);
+  assert.ok(pcResp.totalThreads < 8);
+
+  // PC 16-core 16GB isolated: fast uses 4w x 4t = 16t
+  const pc16Fast = computeWorkerAndThreadPlan({
+    hardwareConcurrency: 16,
+    deviceMemoryGb: 16,
+    hasWebGpu: false,
+    highAccuracy: false,
+    speedProfile: 'fast',
+    crossOriginIsolated: true,
+  });
+  assert.equal(pc16Fast.workers, 4);
+  assert.equal(pc16Fast.threadsPerWorker, 4);
+  assert.equal(pc16Fast.totalThreads, 16);
+
+  // Phone 6-core 4GB (e.g. iPhone/Android mid-range) isolated: no oversubscription
+  const phoneFast = computeWorkerAndThreadPlan({
+    hardwareConcurrency: 6,
+    deviceMemoryGb: 4,
+    hasWebGpu: false,
+    highAccuracy: false,
+    speedProfile: 'fast',
+    crossOriginIsolated: true,
+  });
+  assert.ok(phoneFast.totalThreads <= 6);
+
+  // Non-isolated fallback keeps threadsPerWorker = 1
+  const noCoi = computeWorkerAndThreadPlan({
+    hardwareConcurrency: 8,
+    deviceMemoryGb: 8,
+    hasWebGpu: false,
+    highAccuracy: false,
+    speedProfile: 'fast',
+    crossOriginIsolated: false,
+  });
+  assert.equal(noCoi.threadsPerWorker, 1);
+  assert.equal(noCoi.workers, 4);
+});
+
+test('shouldRunDetailedPass skips 640px only for 1-3 clear large faces', async () => {
+  const { shouldRunDetailedPass } = await import('../utils/scrfdMath');
+  const face = (x1: number, y1: number, x2: number, y2: number, score: number) => ({
+    bbox: [x1, y1, x2, y2] as [number, number, number, number],
+    score,
+    landmarks5: [] as Array<[number, number]>,
+  });
+  // 0 faces -> must escalate to 640px
+  assert.equal(shouldRunDetailedPass([], 960, 720), true);
+  // 1 clear large face -> skip 640px
+  assert.equal(shouldRunDetailedPass([face(200, 100, 420, 360, 0.88)], 960, 720), false);
+  // Small face -> escalate to 640px
+  assert.equal(shouldRunDetailedPass([face(200, 100, 250, 160, 0.88)], 960, 720), true);
+  // Borderline score -> escalate to 640px
+  assert.equal(shouldRunDetailedPass([face(200, 100, 420, 360, 0.52)], 960, 720), true);
+  // 4+ faces (group photo) -> escalate to 640px
+  assert.equal(
+    shouldRunDetailedPass(
+      [
+        face(10, 10, 180, 200, 0.9),
+        face(200, 10, 370, 200, 0.9),
+        face(400, 10, 570, 200, 0.9),
+        face(600, 10, 770, 200, 0.9),
+      ],
+      960,
+      720
+    ),
+    true
+  );
+});

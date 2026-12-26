@@ -172,6 +172,39 @@ export function mergeTiledDetections(
 }
 
 /**
+ * Decides whether a quick 320px SCRFD detection pass needs a follow-up detailed
+ * 640px pass to preserve recall and landmark precision on small, borderline, or
+ * group-photo faces.
+ */
+export function shouldRunDetailedPass(
+  quickDets: ReadonlyArray<ScrfdDetection>,
+  imageWidth: number,
+  imageHeight: number,
+  options?: {
+    minClearScore?: number;
+    minFacePx?: number;
+    minFaceRatio?: number;
+    maxQuickFaces?: number;
+  }
+): boolean {
+  if (quickDets.length === 0) return true;
+  const maxQuickFaces = options?.maxQuickFaces ?? 4;
+  if (quickDets.length >= maxQuickFaces) return true;
+
+  const minClearScore = options?.minClearScore ?? 0.62;
+  const maxSide = Math.max(1, imageWidth, imageHeight);
+  const minSize = Math.max(options?.minFacePx ?? 72, maxSide * (options?.minFaceRatio ?? 0.1));
+
+  for (const d of quickDets) {
+    if (!Number.isFinite(d.score) || d.score < minClearScore) return true;
+    const w = Math.max(0, d.bbox[2] - d.bbox[0]);
+    const h = Math.max(0, d.bbox[3] - d.bbox[1]);
+    if (Math.max(w, h) < minSize) return true;
+  }
+  return false;
+}
+
+/**
  * Decodes InsightFace SCRFD 3-stride outputs (strides 8, 16, 32 with 2 anchors per cell)
  * back to original image pixel coordinates.
  */

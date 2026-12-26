@@ -32,7 +32,10 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        registerType: 'prompt',
+        strategies: 'injectManifest',
+        srcDir: 'src',
+        filename: 'sw.ts',
+        registerType: 'autoUpdate',
         includeAssets: [
           'icon.svg',
           'apple-touch-icon.png',
@@ -72,120 +75,13 @@ export default defineConfig(() => {
             },
           ],
         },
-        workbox: {
+        injectManifest: {
           maximumFileSizeToCacheInBytes: 40 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/models\//, /^\/ort\//, /^\/ffmpeg\//, /^\/pdfjs\//, /^\/audio\//, /^\/api\//],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs,mp3}'],
           globIgnores: ['**/ort/*.wasm', '**/models/*.onnx', '**/models/w600k_r50/**', '**/ffmpeg/*.wasm', '**/ffmpeg/*.js'],
-          runtimeCaching: [
-            {
-              urlPattern: /\/models\/.*\.onnx$/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'facenest-offline-models-v2',
-                expiration: {
-                  maxEntries: 6,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {statuses: [0, 200]},
-                plugins: [
-                  {
-                    cacheWillUpdate: async ({response}) => {
-                      const ct = (response.headers.get('content-type') || '').toLowerCase();
-                      return ct.includes('text/html') ? null : response;
-                    },
-                  },
-                ],
-              },
-            },
-            {
-              urlPattern: /\/models\/w600k_r50\/.*$/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'facenest-offline-models-r50-v1',
-                expiration: {
-                  maxEntries: 8,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {statuses: [0, 200]},
-                plugins: [
-                  {
-                    cacheWillUpdate: async ({response}) => {
-                      const ct = (response.headers.get('content-type') || '').toLowerCase();
-                      return ct.includes('text/html') ? null : response;
-                    },
-                  },
-                ],
-              },
-            },
-            {
-              urlPattern: /\/ort\/.*\.(wasm|mjs)$/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'facenest-offline-runtime-v2',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {statuses: [0, 200]},
-                plugins: [
-                  {
-                    cacheWillUpdate: async ({response}) => {
-                      const ct = (response.headers.get('content-type') || '').toLowerCase();
-                      return ct.includes('text/html') ? null : response;
-                    },
-                  },
-                ],
-              },
-            },
-            {
-              urlPattern: /\/ffmpeg\/.*\.(wasm|js)$/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'facenest-offline-ffmpeg-v1',
-                expiration: {
-                  maxEntries: 6,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {statuses: [0, 200]},
-                plugins: [
-                  {
-                    cacheWillUpdate: async ({response}) => {
-                      const ct = (response.headers.get('content-type') || '').toLowerCase();
-                      return ct.includes('text/html') ? null : response;
-                    },
-                  },
-                ],
-              },
-            },
-            {
-              urlPattern: /\/pdfjs\/.*\.mjs$/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'facenest-offline-pdf-v2',
-                expiration: {
-                  maxEntries: 4,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {statuses: [0, 200]},
-              },
-            },
-            {
-              urlPattern: /\/audio\/.*\.mp3$/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'facenest-offline-audio-v2',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {statuses: [0, 200]},
-              },
-            },
-          ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
         },
       }),

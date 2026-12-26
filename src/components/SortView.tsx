@@ -1647,7 +1647,8 @@ export function SortView({
                 <div>
                   <span className="text-[var(--fn-muted)] uppercase tracking-[0.1em] block text-[10px]">Threads</span>
                   <span className="font-medium">
-                    {progress.numThreads} {progress.crossOriginIsolated ? '(isolated)' : '(single)'}
+                    {progress.totalThreads ?? progress.numThreads * progress.workerCount} total ({progress.numThreads}/w){' '}
+                    {progress.crossOriginIsolated ? '(isolated)' : '(single)'}
                   </span>
                 </div>
                 <div>
