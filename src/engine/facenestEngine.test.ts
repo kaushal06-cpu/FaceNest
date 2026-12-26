@@ -109,3 +109,64 @@ test('rename, merge, and split operate on real engine result structures', () => 
   const split = splitFaceToNewCluster(merged, 'p1', 'f3');
   assert.equal(split.clusters.length, 2);
 });
+
+test('average-link clustering is order-independent across shuffled inputs', async () => {
+  const { clusterByAverageLink } = await import('./facenestEngine');
+  const vec = (a: number, b: number, c: number) => [a, b, c, 0, 0, 0, 0, 0];
+  const baseFaces: EngineFaceObservation[] = [
+    { face_id: 'f1', constraint_key: 'k1', photo_path: '/1.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: vec(0.95, 0.3, 0) },
+    { face_id: 'f2', constraint_key: 'k2', photo_path: '/2.jpg', bbox: [0, 0, 100, 100], det_score: 0.92, blur_score: 200, face_size_px: 120, embedding: vec(0.92, 0.35, 0.05) },
+    { face_id: 'f3', constraint_key: 'k3', photo_path: '/3.jpg', bbox: [0, 0, 100, 100], det_score: 0.90, blur_score: 200, face_size_px: 120, embedding: vec(0.60, 0.78, 0.1) },
+    { face_id: 'f4', constraint_key: 'k4', photo_path: '/4.jpg', bbox: [0, 0, 100, 100], det_score: 0.93, blur_score: 200, face_size_px: 120, embedding: vec(0.05, 0.95, 0.3) },
+    { face_id: 'f5', constraint_key: 'k5', photo_path: '/5.jpg', bbox: [0, 0, 100, 100], det_score: 0.91, blur_score: 200, face_size_px: 120, embedding: vec(0, 0.97, 0.22) },
+    { face_id: 'f6', constraint_key: 'k6', photo_path: '/6.jpg', bbox: [0, 0, 100, 100], det_score: 0.94, blur_score: 200, face_size_px: 120, embedding: vec(0, 0.05, 0.99) },
+  ];
+
+  const signature = (list: EngineFaceObservation[]) => {
+    const res = clusterByAverageLink(list, 0.72);
+    return res.clusters
+      .map((c) => [...c.face_ids].sort().join(','))
+      .sort()
+      .join('|');
+  };
+
+  const refSig = signature(baseFaces);
+  assert.equal(signature([...baseFaces].reverse()), refSig);
+  assert.equal(signature([baseFaces[2], baseFaces[5], baseFaces[0], baseFaces[4], baseFaces[1], baseFaces[3]]), refSig);
+  assert.equal(signature([baseFaces[4], baseFaces[3], baseFaces[2], baseFaces[1], baseFaces[0], baseFaces[5]]), refSig);
+});
+
+test('average-link clustering enforces must-link and cannot-link corrections (split overrides merge)', async () => {
+  const { clusterByAverageLink } = await import('./facenestEngine');
+  const faces: EngineFaceObservation[] = [
+    { face_id: 'a1', constraint_key: 'ka1', photo_path: '/a1.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: basis(0) },
+    { face_id: 'a2', constraint_key: 'ka2', photo_path: '/a2.jpg', bbox: [0, 0, 100, 100], det_score: 0.94, blur_score: 200, face_size_px: 120, embedding: basis(0) },
+    { face_id: 'b1', constraint_key: 'kb1', photo_path: '/b1.jpg', bbox: [0, 0, 100, 100], det_score: 0.95, blur_score: 200, face_size_px: 120, embedding: basis(1) },
+  ];
+
+  // Must-link forces orthogonal faces ka1 and kb1 together
+  const mergedRes = clusterByAverageLink(faces, 0.45, 0.6, 75, 56, {
+    mustLink: [['ka1', 'kb1']],
+    cannotLink: [],
+  });
+  assert.equal(mergedRes.clusters.length, 1);
+  assert.equal(mergedRes.clusters[0].face_ids.length, 3);
+
+  // Cannot-link splits identical faces ka1 and ka2, and overrides older must-link on ka1/kb1
+  const splitRes = clusterByAverageLink(faces, 0.45, 0.6, 75, 56, {
+    mustLink: [['ka1', 'kb1']],
+    cannotLink: [['ka1', 'ka2'], ['ka1', 'kb1']],
+  });
+  assert.equal(splitRes.clusters.length, 3);
+});
+
+test('computeRecommendedWorkers respects WebGPU, memory, cores, and high-accuracy mode', async () => {
+  const { computeRecommendedWorkers } = await import('../utils/browserFaceClient');
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 16, deviceMemoryGb: 16, hasWebGpu: true, highAccuracy: false }), 1);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 8, deviceMemoryGb: 2, hasWebGpu: false, highAccuracy: false }), 1);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 2, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: false }), 1);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 8, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: false }), 3);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 4, hasWebGpu: false, highAccuracy: true }), 1);
+  assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 8, hasWebGpu: false, highAccuracy: true }), 2);
+});
+

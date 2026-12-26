@@ -93,10 +93,9 @@ async function loadFfmpegIfNeeded(onStatus?: (message: string) => void): Promise
         // ignore
       }
       loadPromise = null;
+      const detail = err instanceof Error ? (err.message || err.name) : String(err);
       throw new Error(
-        `Could not load the built-in video decoder. Make sure you are online once so it can be cached for offline use.${
-          err instanceof Error && err.message ? ` (${err.message})` : ''
-        }`
+        `Could not load the built-in video decoder from ${coreURL} / ${wasmURL}: ${detail}`
       );
     }
   })();

@@ -1,0 +1,12 @@
+{
+  "file": "w600k_r50.onnx",
+  "totalBytes": 174383860,
+  "sha256": "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+  "partBytes": 46137344,
+  "parts": [
+    "w600k_r50.onnx.part1",
+    "w600k_r50.onnx.part2",
+    "w600k_r50.onnx.part3",
+    "w600k_r50.onnx.part4"
+  ]
+}

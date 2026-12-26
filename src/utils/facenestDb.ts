@@ -97,6 +97,7 @@ export interface SortDraftRecord {
   sourceLabel: string | null;
   matchThreshold: number;
   fastMode: boolean;
+  highAccuracy?: boolean;
   retryCloseup: boolean;
   includeGroupInPersonZip: boolean;
   checkedIds: string[];

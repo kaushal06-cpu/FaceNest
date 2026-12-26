@@ -10,8 +10,12 @@ import {
 
 import { publicAssetUrl } from '../utils/assetUrl';
 
+type RecModelKind = 'mbf' | 'r50';
+
 const DET_MODEL_URL = publicAssetUrl('models/det_500m.onnx');
-const REC_MODEL_URL = publicAssetUrl('models/w600k_mbf.onnx');
+const REC_MBF_MODEL_URL = publicAssetUrl('models/w600k_mbf.onnx');
+const REC_R50_MANIFEST_URL = publicAssetUrl('models/w600k_r50/manifest.json');
+const REC_R50_CACHE_KEY = publicAssetUrl('models/w600k_r50/w600k_r50.onnx');
 
 ort.env.wasm.wasmPaths = new URL(publicAssetUrl('ort/'), self.location.origin).href;
 ort.env.wasm.numThreads = 1; // safe without COOP/COEP headers across all PC & phone browsers
@@ -19,6 +23,7 @@ ort.env.wasm.proxy = false;
 
 let detSession: ort.InferenceSession | null = null;
 let recSession: ort.InferenceSession | null = null;
+let activeRecModel: RecModelKind | null = null;
 let activeProvider: 'WebGPU' | 'WASM' = 'WASM';
 let initPromise: Promise<'WebGPU' | 'WASM'> | null = null;
 
@@ -96,6 +101,69 @@ async function fetchModelBytes(url: string): Promise<ArrayBuffer> {
   }
 }
 
+async function fetchSplitR50ModelBytes(): Promise<ArrayBuffer> {
+  await purgeStaleV1Caches();
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open('facenest-onnx-models-v2');
+      const hit = await cache.match(REC_R50_CACHE_KEY);
+      if (hit) {
+        const hitBuf = await hit.arrayBuffer();
+        if (!looksLikeHtmlBytes(hitBuf) && hitBuf.byteLength > 100 * 1024 * 1024) {
+          return hitBuf;
+        }
+        await cache.delete(REC_R50_CACHE_KEY);
+      }
+    } catch {
+      // ignore Cache API errors
+    }
+  }
+
+  const mResp = await fetch(REC_R50_MANIFEST_URL);
+  if (!mResp.ok) {
+    throw new Error(`Could not load high-accuracy model manifest (${mResp.status}): ${REC_R50_MANIFEST_URL}`);
+  }
+  const manifest = (await mResp.json()) as {
+    totalBytes: number;
+    parts: string[];
+  };
+  if (!Array.isArray(manifest.parts) || manifest.parts.length === 0) {
+    throw new Error('High-accuracy model manifest is invalid.');
+  }
+
+  const partBuffers = await Promise.all(
+    manifest.parts.map((part) => fetchValidModelBytes(publicAssetUrl(`models/w600k_r50/${part}`)))
+  );
+  const totalBytes = partBuffers.reduce((acc, b) => acc + b.byteLength, 0);
+  if (manifest.totalBytes && totalBytes !== manifest.totalBytes) {
+    throw new Error(
+      `High-accuracy model download is incomplete (${totalBytes} of ${manifest.totalBytes} bytes).`
+    );
+  }
+  const assembled = new Uint8Array(totalBytes);
+  let off = 0;
+  for (const b of partBuffers) {
+    assembled.set(new Uint8Array(b), off);
+    off += b.byteLength;
+  }
+
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open('facenest-onnx-models-v2');
+      await cache.put(
+        REC_R50_CACHE_KEY,
+        new Response(assembled.buffer, {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return assembled.buffer;
+}
+
 async function hasWebGpuAdapter(): Promise<boolean> {
   try {
     const nav = self.navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown | null> } };
@@ -107,14 +175,21 @@ async function hasWebGpuAdapter(): Promise<boolean> {
   }
 }
 
-async function ensureInitialized(preferWebGpu = true): Promise<'WebGPU' | 'WASM'> {
-  if (detSession && recSession) return activeProvider;
-  if (initPromise) return initPromise;
+async function ensureInitialized(
+  preferWebGpu = true,
+  recModel: RecModelKind = 'mbf'
+): Promise<'WebGPU' | 'WASM'> {
+  if (detSession && recSession && activeRecModel === recModel) return activeProvider;
+  if (initPromise) {
+    await initPromise.catch(() => {});
+    if (detSession && recSession && activeRecModel === recModel) return activeProvider;
+  }
 
   initPromise = (async () => {
+    const needDet = !detSession;
     const [detBytes, recBytes] = await Promise.all([
-      fetchModelBytes(DET_MODEL_URL),
-      fetchModelBytes(REC_MODEL_URL),
+      needDet ? fetchModelBytes(DET_MODEL_URL) : Promise.resolve(null),
+      recModel === 'r50' ? fetchSplitR50ModelBytes() : fetchModelBytes(REC_MBF_MODEL_URL),
     ]);
 
     const tryProviders: Array<{ name: 'WebGPU' | 'WASM'; eps: string[] }> = [];
@@ -126,16 +201,19 @@ async function ensureInitialized(preferWebGpu = true): Promise<'WebGPU' | 'WASM'
     let lastErr: unknown = null;
     for (const candidate of tryProviders) {
       try {
-        const det = await ort.InferenceSession.create(detBytes, {
-          executionProviders: candidate.eps,
-          graphOptimizationLevel: 'all',
-        });
+        const det =
+          detSession ??
+          (await ort.InferenceSession.create(detBytes!, {
+            executionProviders: candidate.eps,
+            graphOptimizationLevel: 'all',
+          }));
         const rec = await ort.InferenceSession.create(recBytes, {
           executionProviders: candidate.eps,
           graphOptimizationLevel: 'all',
         });
         detSession = det;
         recSession = rec;
+        activeRecModel = recModel;
         activeProvider = candidate.name;
         return activeProvider;
       } catch (err) {
@@ -150,6 +228,8 @@ async function ensureInitialized(preferWebGpu = true): Promise<'WebGPU' | 'WASM'
   } catch (err) {
     initPromise = null;
     throw err;
+  } finally {
+    initPromise = null;
   }
 }
 
@@ -259,7 +339,7 @@ async function detectOnRgba(
 
 self.onmessage = async (event: MessageEvent) => {
   const msg = event.data as
-    | { type: 'init'; preferWebGpu?: boolean }
+    | { type: 'init'; preferWebGpu?: boolean; recModel?: RecModelKind }
     | {
         type: 'analyze';
         id: string;
@@ -269,18 +349,19 @@ self.onmessage = async (event: MessageEvent) => {
         inputSize: number;
         retryCloseup?: boolean;
         detScoreThreshold?: number;
+        recModel?: RecModelKind;
       };
 
   try {
     if (msg.type === 'init') {
-      const provider = await ensureInitialized(msg.preferWebGpu !== false);
-      self.postMessage({ type: 'ready', provider });
+      const provider = await ensureInitialized(msg.preferWebGpu !== false, msg.recModel ?? 'mbf');
+      self.postMessage({ type: 'ready', provider, recModel: msg.recModel ?? 'mbf' });
       return;
     }
 
     if (msg.type === 'analyze') {
       const t0 = performance.now();
-      const provider = await ensureInitialized(true);
+      const provider = await ensureInitialized(true, msg.recModel ?? 'mbf');
       const rgba = new Uint8ClampedArray(msg.rgba);
       const inputSize = msg.inputSize || 640;
       const scoreThresh = msg.detScoreThreshold ?? 0.45;

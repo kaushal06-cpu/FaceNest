@@ -15,6 +15,7 @@ export interface EngineFaceObservation {
   blur_score: number;
   face_size_px: number;
   embedding: number[];
+  constraint_key?: string;
 }
 
 export interface EnginePersonCluster {

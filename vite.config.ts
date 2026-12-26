@@ -76,7 +76,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 40 * 1024 * 1024,
           navigateFallbackDenylist: [/^\/models\//, /^\/ort\//, /^\/ffmpeg\//, /^\/pdfjs\//, /^\/audio\//, /^\/api\//],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs,mp3}'],
-          globIgnores: ['**/ort/*.wasm', '**/models/*.onnx', '**/ffmpeg/*.wasm', '**/ffmpeg/*.js'],
+          globIgnores: ['**/ort/*.wasm', '**/models/*.onnx', '**/models/w600k_r50/**', '**/ffmpeg/*.wasm', '**/ffmpeg/*.js'],
           runtimeCaching: [
             {
               urlPattern: /\/models\/.*\.onnx$/i,
@@ -85,6 +85,26 @@ export default defineConfig(() => {
                 cacheName: 'facenest-offline-models-v2',
                 expiration: {
                   maxEntries: 6,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {statuses: [0, 200]},
+                plugins: [
+                  {
+                    cacheWillUpdate: async ({response}) => {
+                      const ct = (response.headers.get('content-type') || '').toLowerCase();
+                      return ct.includes('text/html') ? null : response;
+                    },
+                  },
+                ],
+              },
+            },
+            {
+              urlPattern: /\/models\/w600k_r50\/.*$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'facenest-offline-models-r50-v1',
+                expiration: {
+                  maxEntries: 8,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
                 },
                 cacheableResponse: {statuses: [0, 200]},
@@ -194,16 +214,21 @@ export default defineConfig(() => {
           });
           server.middlewares.use('/models', (req, res, next) => {
             const clean = (req.url ?? '').split('?')[0];
-            if (!/^\/[a-zA-Z0-9._-]+\.onnx$/.test(clean)) return next();
+            if (!/^\/[a-zA-Z0-9._/-]+$/.test(clean) || clean.includes('..')) return next();
+            if (!/\.(onnx|json|part\d+)$/i.test(clean)) return next();
             const filePath = path.resolve(__dirname, 'public', 'models', clean.slice(1));
-            if (!fs.existsSync(filePath)) {
+            const modelsRoot = path.resolve(__dirname, 'public', 'models');
+            if (!filePath.startsWith(modelsRoot + path.sep) || !fs.existsSync(filePath)) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-              res.end(`Missing ONNX model: /models${clean}`);
+              res.end(`Missing model asset: /models${clean}`);
               return;
             }
             const stat = fs.statSync(filePath);
-            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader(
+              'Content-Type',
+              clean.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/octet-stream'
+            );
             res.setHeader('Content-Length', String(stat.size));
             res.setHeader('Cache-Control', 'public, max-age=3600');
             fs.createReadStream(filePath).pipe(res);

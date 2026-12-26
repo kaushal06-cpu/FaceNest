@@ -4,11 +4,13 @@
  * SHA-256 IndexedDB caching, pause/resume/cancel, speed, and ETA.
  */
 import {
-  clusterByCosine,
+  clusterByAverageLink,
   resolveUniqueFilename,
   sanitizeFolderName,
+  type ClusteringConstraints,
 } from '../engine/facenestEngine';
 import type { EngineCopyAction, EngineFaceObservation, EngineImportResult } from '../types/facenest';
+import { loadClusteringConstraints } from './clusteringConstraints';
 import {
   getCachedFaces,
   makeThumbnailDataUrl,
@@ -19,6 +21,29 @@ import {
   type StoredRunItem,
 } from './facenestDb';
 import { hydrateClusterPhotoPaths } from './scrfdMath';
+
+export type RecModelKind = 'mbf' | 'r50';
+
+/**
+ * Picks a safe worker count based on GPU availability, CPU cores, device RAM,
+ * and model size (w600k_r50 uses ~167 MB per worker, so we stay conservative).
+ */
+export function computeRecommendedWorkers(options: {
+  hardwareConcurrency?: number;
+  deviceMemoryGb?: number;
+  hasWebGpu: boolean;
+  highAccuracy: boolean;
+}): number {
+  if (options.hasWebGpu) return 1; // GPU already parallelizes and avoids duplicating VRAM
+  const cores = Math.max(1, Math.floor(options.hardwareConcurrency ?? 2));
+  const ramGb = options.deviceMemoryGb ?? 4;
+  if (options.highAccuracy) {
+    if (ramGb < 6 || cores < 4) return 1;
+    return 2;
+  }
+  if (ramGb < 4 || cores <= 2) return 1;
+  return Math.min(3, Math.max(1, cores - 1));
+}
 
 export interface BrowserSortProgress {
   status: 'loading-model' | 'running' | 'paused' | 'completed' | 'cancelled' | 'error';
@@ -52,37 +77,53 @@ type WorkerPending = {
   reject: (err: Error) => void;
 };
 
-let sharedWorker: Worker | null = null;
+type WorkerSlot = {
+  worker: Worker;
+  provider: 'WebGPU' | 'WASM' | null;
+  recModel: RecModelKind | null;
+  pending: Map<string, WorkerPending>;
+};
+
+let sharedSlots: WorkerSlot[] = [];
 let sharedProvider: 'WebGPU' | 'WASM' | null = null;
-let initPromise: Promise<'WebGPU' | 'WASM'> | null = null;
-const pendingMap = new Map<string, WorkerPending>();
+let sharedRecModel: RecModelKind | null = null;
 let reqSeq = 0;
 
-function getOrCreateWorker(): Worker {
-  if (sharedWorker) return sharedWorker;
+function createWorkerSlot(): WorkerSlot {
   const worker = new Worker(new URL('../workers/faceWorker.ts', import.meta.url), {
     type: 'module',
   });
+  const slot: WorkerSlot = {
+    worker,
+    provider: null,
+    recModel: null,
+    pending: new Map(),
+  };
   worker.onmessage = (ev: MessageEvent) => {
     const msg = ev.data as {
       type: 'ready' | 'result' | 'error';
       id?: string;
       provider?: 'WebGPU' | 'WASM';
+      recModel?: RecModelKind;
       faces?: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       elapsedMs?: number;
       message?: string;
     };
     if (msg.type === 'ready' && msg.provider) {
+      slot.provider = msg.provider;
+      slot.recModel = msg.recModel ?? slot.recModel;
       sharedProvider = msg.provider;
+      sharedRecModel = slot.recModel;
       return;
     }
     if (msg.type === 'result' && msg.id) {
-      const p = pendingMap.get(msg.id);
+      const p = slot.pending.get(msg.id);
       if (p) {
-        pendingMap.delete(msg.id);
-        sharedProvider = msg.provider ?? sharedProvider ?? 'WASM';
+        slot.pending.delete(msg.id);
+        slot.provider = msg.provider ?? slot.provider ?? 'WASM';
+        sharedProvider = slot.provider;
         p.resolve({
-          provider: msg.provider ?? 'WASM',
+          provider: slot.provider,
           faces: msg.faces ?? [],
           elapsedMs: msg.elapsedMs ?? 0,
         });
@@ -91,14 +132,14 @@ function getOrCreateWorker(): Worker {
     }
     if (msg.type === 'error') {
       if (msg.id) {
-        const p = pendingMap.get(msg.id);
+        const p = slot.pending.get(msg.id);
         if (p) {
-          pendingMap.delete(msg.id);
+          slot.pending.delete(msg.id);
           p.reject(new Error(msg.message || 'Face worker error.'));
         }
       } else {
-        for (const [k, p] of pendingMap.entries()) {
-          pendingMap.delete(k);
+        for (const [k, p] of slot.pending.entries()) {
+          slot.pending.delete(k);
           p.reject(new Error(msg.message || 'Face worker error.'));
         }
       }
@@ -106,41 +147,115 @@ function getOrCreateWorker(): Worker {
   };
   worker.onerror = (ev) => {
     const err = new Error(ev.message || 'Face worker crashed.');
-    for (const [k, p] of pendingMap.entries()) {
-      pendingMap.delete(k);
+    for (const [k, p] of slot.pending.entries()) {
+      slot.pending.delete(k);
       p.reject(err);
     }
   };
-  sharedWorker = worker;
-  return worker;
+  return slot;
 }
 
-export async function ensureBrowserFaceEngine(preferWebGpu = true): Promise<'WebGPU' | 'WASM'> {
-  if (sharedProvider) return sharedProvider;
-  if (initPromise) return initPromise;
-  initPromise = new Promise<'WebGPU' | 'WASM'>((resolve, reject) => {
-    const worker = getOrCreateWorker();
+function terminatePoolSlots(): void {
+  for (const s of sharedSlots) {
+    try {
+      s.worker.terminate();
+    } catch {
+      // ignore
+    }
+  }
+  sharedSlots = [];
+  sharedProvider = null;
+  sharedRecModel = null;
+}
+
+async function initSlot(
+  slot: WorkerSlot,
+  preferWebGpu: boolean,
+  recModel: RecModelKind
+): Promise<'WebGPU' | 'WASM'> {
+  if (slot.provider && slot.recModel === recModel) return slot.provider;
+  return new Promise<'WebGPU' | 'WASM'>((resolve, reject) => {
     const onMsg = (ev: MessageEvent) => {
-      const msg = ev.data as { type?: string; provider?: 'WebGPU' | 'WASM'; message?: string };
+      const msg = ev.data as {
+        type?: string;
+        provider?: 'WebGPU' | 'WASM';
+        recModel?: RecModelKind;
+        message?: string;
+      };
       if (msg.type === 'ready' && msg.provider) {
-        worker.removeEventListener('message', onMsg);
+        slot.worker.removeEventListener('message', onMsg);
+        slot.provider = msg.provider;
+        slot.recModel = msg.recModel ?? recModel;
         sharedProvider = msg.provider;
+        sharedRecModel = slot.recModel;
         resolve(msg.provider);
       } else if (msg.type === 'error') {
-        worker.removeEventListener('message', onMsg);
-        initPromise = null;
-        sharedProvider = null;
-        if (sharedWorker === worker) {
-          worker.terminate();
-          sharedWorker = null;
-        }
+        slot.worker.removeEventListener('message', onMsg);
+        slot.provider = null;
         reject(new Error(msg.message || 'Could not start face detection engine.'));
       }
     };
-    worker.addEventListener('message', onMsg);
-    worker.postMessage({ type: 'init', preferWebGpu });
+    slot.worker.addEventListener('message', onMsg);
+    slot.worker.postMessage({ type: 'init', preferWebGpu, recModel });
   });
-  return initPromise;
+}
+
+export async function ensureBrowserFaceEngine(
+  preferWebGpu = true,
+  recModel: RecModelKind = 'mbf'
+): Promise<'WebGPU' | 'WASM'> {
+  if (sharedSlots.length > 0 && sharedProvider && sharedRecModel === recModel) {
+    return sharedProvider;
+  }
+  if (sharedSlots.length === 0) {
+    sharedSlots.push(createWorkerSlot());
+  }
+  try {
+    return await initSlot(sharedSlots[0], preferWebGpu, recModel);
+  } catch (err) {
+    terminatePoolSlots();
+    throw err;
+  }
+}
+
+async function ensureWorkerPool(
+  recModel: RecModelKind,
+  preferWebGpu = true
+): Promise<{ slots: WorkerSlot[]; provider: 'WebGPU' | 'WASM' }> {
+  const primaryProvider = await ensureBrowserFaceEngine(preferWebGpu, recModel);
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const targetCount = computeRecommendedWorkers({
+    hardwareConcurrency: navigator.hardwareConcurrency,
+    deviceMemoryGb: nav.deviceMemory,
+    hasWebGpu: primaryProvider === 'WebGPU',
+    highAccuracy: recModel === 'r50',
+  });
+
+  // Shrink extra workers if switching to WebGPU or high-accuracy on low-RAM device
+  while (sharedSlots.length > targetCount) {
+    const extra = sharedSlots.pop();
+    try {
+      extra?.worker.terminate();
+    } catch {
+      // ignore
+    }
+  }
+  // Grow pool safely when CPU WASM + enough memory & cores
+  while (sharedSlots.length < targetCount) {
+    const slot = createWorkerSlot();
+    try {
+      await initSlot(slot, false, recModel);
+      sharedSlots.push(slot);
+    } catch {
+      try {
+        slot.worker.terminate();
+      } catch {
+        // ignore
+      }
+      break;
+    }
+  }
+  return { slots: sharedSlots, provider: primaryProvider };
 }
 
 async function decodeBlobToRgba(
@@ -224,22 +339,23 @@ async function decodeBlobToRgba(
 
 export async function analyzeSingleImageInBrowser(
   blob: Blob,
-  inputSize = 640
+  inputSize = 640,
+  recModel: RecModelKind = 'mbf'
 ): Promise<{
   provider: 'WebGPU' | 'WASM';
   faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
 }> {
-  const provider = await ensureBrowserFaceEngine(true);
-  const worker = getOrCreateWorker();
-  const decoded = await decodeBlobToRgba(blob, Math.max(960, inputSize));
+  const provider = await ensureBrowserFaceEngine(true, recModel);
+  const slot = sharedSlots[0];
+  const decoded = await decodeBlobToRgba(blob, Math.max(640, inputSize));
   const id = `single_${++reqSeq}`;
   const res = await new Promise<{
     provider: 'WebGPU' | 'WASM';
     faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
     elapsedMs: number;
   }>((resolve, reject) => {
-    pendingMap.set(id, { resolve, reject });
-    worker.postMessage(
+    slot.pending.set(id, { resolve, reject });
+    slot.worker.postMessage(
       {
         type: 'analyze',
         id,
@@ -249,6 +365,7 @@ export async function analyzeSingleImageInBrowser(
         inputSize,
         retryCloseup: true,
         detScoreThreshold: 0.4,
+        recModel,
       },
       [decoded.rgba]
     );
@@ -272,14 +389,17 @@ export function buildResultFromObservations(
   matchThreshold: number,
   provider: string,
   cacheHits: number,
-  elapsedSeconds: number
+  elapsedSeconds: number,
+  constraints?: ClusteringConstraints
 ): EngineImportResult {
-  const { clusters: rawClusters, review } = clusterByCosine(
+  const effectiveConstraints = constraints ?? loadClusteringConstraints();
+  const { clusters: rawClusters, review } = clusterByAverageLink(
     allFaces,
     matchThreshold,
     0.55,
     45.0,
-    40.0
+    40.0,
+    effectiveConstraints
   );
   const clusters = hydrateClusterPhotoPaths(rawClusters, allFaces);
   const reviewPaths = Array.from(new Set(review.map((f) => f.photo_path)));
@@ -361,6 +481,7 @@ export async function runBrowserFaceSort(
     runName?: string;
     matchThreshold: number;
     fastMode: boolean;
+    highAccuracy?: boolean;
     retryCloseup: boolean;
     videoFps?: number;
     resumeCheckpoint?: SortCheckpointState | null;
@@ -414,7 +535,10 @@ export async function runBrowserFaceSort(
 
   const cp = options.resumeCheckpoint ?? null;
   const completedSet = new Set<string>(cp?.completedIds ?? []);
+  const recModel: RecModelKind = options.highAccuracy ? 'r50' : 'mbf';
   const inputSize = options.fastMode ? 320 : 640;
+  // Shrink oversized phone photos before worker transfer to reduce decode & RAM cost
+  const decodeMaxSide = options.fastMode ? 640 : 960;
   const startMs = performance.now();
   const baseElapsedMs = cp?.elapsedBeforeMs ?? 0;
   let doneCount = completedSet.size;
@@ -424,7 +548,13 @@ export async function runBrowserFaceSort(
     return s > 0.05 ? doneCount / s : 0;
   };
   const friendlyProvider = (p: 'WebGPU' | 'WASM' | 'initializing') =>
-    p === 'WebGPU' ? 'Fast graphics mode' : p === 'WASM' ? 'On-device mode' : 'Starting...';
+    p === 'WebGPU'
+      ? 'Fast graphics mode'
+      : p === 'WASM'
+        ? recModel === 'r50'
+          ? 'High-accuracy mode'
+          : 'On-device mode'
+        : 'Starting...';
 
   options.onProgress({
     status: 'loading-model',
@@ -437,11 +567,13 @@ export async function runBrowserFaceSort(
     etaSeconds: null,
     cacheHits,
     currentName: '',
-    message: 'Preparing on-device face sorting...',
+    message:
+      recModel === 'r50'
+        ? 'Preparing high-accuracy ResNet-50 face sorting (first load downloads ~167 MB)...'
+        : 'Preparing on-device face sorting...',
   });
 
-  const provider = await ensureBrowserFaceEngine(true);
-  const worker = getOrCreateWorker();
+  const { slots, provider } = await ensureWorkerPool(recModel, true);
 
   const runId = cp?.runId ?? `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const allFaces: EngineFaceObservation[] = cp ? [...cp.allFaces] : [];
@@ -451,32 +583,13 @@ export async function runBrowserFaceSort(
   const thumbnails: string[] = cp ? [...cp.thumbnails] : [];
   let faceSeq = cp?.faceSeq ?? 0;
 
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (completedSet.has(item.id)) continue;
-    if (cancelled) break;
-    await waitIfPaused();
-    if (cancelled) break;
+  const pendingItems = items.filter((it) => !completedSet.has(it.id));
+  let cursor = 0;
 
-    const ips = currentIps();
-    const eta = ips > 0 ? Math.max(0, (items.length - doneCount) / ips) : null;
-    options.onProgress({
-      status: 'running',
-      provider,
-      done: doneCount,
-      total: items.length,
-      percent: items.length ? (doneCount / items.length) * 100 : 0,
-      imagesPerSec: ips,
-      elapsedSeconds: (baseElapsedMs + (performance.now() - startMs)) / 1000,
-      etaSeconds: eta,
-      cacheHits,
-      currentName: item.name,
-      message: `Scanning ${item.name} (${friendlyProvider(provider)})...`,
-    });
-
+  const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
       const hash = await sha256Blob(item.blob);
-      const cacheKey = `${hash}:${inputSize}`;
+      const cacheKey = `${hash}:${inputSize}:${recModel}`;
       const cached = await getCachedFaces(cacheKey);
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
@@ -485,11 +598,11 @@ export async function runBrowserFaceSort(
         cacheHits += 1;
         rawFaces = cached.faces;
         if (previewBlob.size > 480 * 1024) {
-          const dec = await decodeBlobToRgba(item.blob, 1280);
+          const dec = await decodeBlobToRgba(item.blob, decodeMaxSide);
           previewBlob = dec.previewBlob;
         }
       } else {
-        const decoded = await decodeBlobToRgba(item.blob, 1280);
+        const decoded = await decodeBlobToRgba(item.blob, decodeMaxSide);
         previewBlob = decoded.previewBlob;
         const reqId = `job_${++reqSeq}`;
         const workerRes = await new Promise<{
@@ -497,8 +610,8 @@ export async function runBrowserFaceSort(
           faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
           elapsedMs: number;
         }>((resolve, reject) => {
-          pendingMap.set(reqId, { resolve, reject });
-          worker.postMessage(
+          slot.pending.set(reqId, { resolve, reject });
+          slot.worker.postMessage(
             {
               type: 'analyze',
               id: reqId,
@@ -508,6 +621,7 @@ export async function runBrowserFaceSort(
               inputSize,
               retryCloseup: options.retryCloseup,
               detScoreThreshold: 0.45,
+              recModel,
             },
             [decoded.rgba]
           );
@@ -541,10 +655,14 @@ export async function runBrowserFaceSort(
         noFacePaths.push(item.id);
       } else {
         for (const f of rawFaces) {
+          const bbox = f.bbox;
+          const cx = bbox ? Math.round(((bbox[0] + bbox[2]) / 2) / 20) : 0;
+          const cy = bbox ? Math.round(((bbox[1] + bbox[3]) / 2) / 20) : 0;
           allFaces.push({
             ...f,
             face_id: `f-${++faceSeq}`,
             photo_path: item.id,
+            constraint_key: `${hash.slice(0, 16)}:${cx}_${cy}`,
           });
         }
       }
@@ -557,6 +675,21 @@ export async function runBrowserFaceSort(
 
     completedSet.add(item.id);
     doneCount += 1;
+    const ips = currentIps();
+    const eta = ips > 0 ? Math.max(0, (items.length - doneCount) / ips) : null;
+    options.onProgress({
+      status: 'running',
+      provider,
+      done: doneCount,
+      total: items.length,
+      percent: items.length ? (doneCount / items.length) * 100 : 0,
+      imagesPerSec: ips,
+      elapsedSeconds: (baseElapsedMs + (performance.now() - startMs)) / 1000,
+      etaSeconds: eta,
+      cacheHits,
+      currentName: item.name,
+      message: `Scanning ${item.name} (${friendlyProvider(provider)}${slots.length > 1 ? ` · ${slots.length} workers` : ''})...`,
+    });
 
     if (options.onCheckpoint) {
       await options.onCheckpoint({
@@ -573,7 +706,19 @@ export async function runBrowserFaceSort(
         faceSeq,
       });
     }
-  }
+  };
+
+  await Promise.all(
+    slots.map(async (slot) => {
+      while (!cancelled) {
+        await waitIfPaused();
+        if (cancelled) break;
+        const idx = cursor++;
+        if (idx >= pendingItems.length) break;
+        await processOne(slot, pendingItems[idx]);
+      }
+    })
+  );
 
   const elapsedSeconds = (baseElapsedMs + (performance.now() - startMs)) / 1000;
   if (cancelled) {
@@ -593,7 +738,10 @@ export async function runBrowserFaceSort(
     throw new Error('Sorting cancelled.');
   }
 
-  const providerLabel = provider === 'WebGPU' ? 'Fast graphics mode' : 'On-device';
+  const baseProviderLabel = provider === 'WebGPU' ? 'Fast graphics mode' : 'On-device';
+  const providerLabel = `${baseProviderLabel}${recModel === 'r50' ? ' · ResNet-50' : ''}${
+    slots.length > 1 ? ` · ${slots.length} workers` : ''
+  }`;
   const result = buildResultFromObservations(
     runId,
     options.sourceLabel,

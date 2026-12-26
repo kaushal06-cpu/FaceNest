@@ -170,16 +170,33 @@ export function meanEmbedding(vectors: number[][]): number[] {
   return l2Normalize(acc);
 }
 
+export interface ClusteringConstraints {
+  /** Pairs of face constraint keys that MUST belong to the same person. */
+  mustLink: Array<[string, string]>;
+  /** Pairs of face constraint keys that must NEVER be merged into the same person. */
+  cannotLink: Array<[string, string]>;
+}
+
+export function faceConstraintKey(face: EngineFaceObservation): string {
+  return face.constraint_key || `${face.photo_path}::${face.face_id}`;
+}
+
+function pairKey(a: string, b: string): string {
+  return a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`;
+}
+
 /**
- * Cosine-similarity clustering matching the Python and Dart engines exactly.
+ * Order-independent average-link (UPGMA) agglomerative clustering with cosine similarity.
+ * Supports remembered must-link (merge) and cannot-link (split) user corrections.
  * A person seen only once still receives their own folder.
  */
-export function clusterByCosine(
+export function clusterByAverageLink(
   faces: EngineFaceObservation[],
   similarityThreshold = 0.45,
   minDetScore = 0.60,
   minBlurScore = 75.0,
-  minFaceSizePx = 56.0
+  minFaceSizePx = 56.0,
+  constraints?: ClusteringConstraints
 ): { clusters: EnginePersonCluster[]; review: EngineFaceObservation[] } {
   const good: EngineFaceObservation[] = [];
   const review: EngineFaceObservation[] = [];
@@ -192,34 +209,145 @@ export function clusterByCosine(
     }
   }
 
-  good.sort((a, b) => b.det_score - a.det_score || b.blur_score - a.blur_score);
+  // Canonical sort ensures identical output regardless of input ordering.
+  good.sort((a, b) => {
+    const ka = faceConstraintKey(a);
+    const kb = faceConstraintKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : a.face_id < b.face_id ? -1 : a.face_id > b.face_id ? 1 : 0;
+  });
 
-  const buckets: EngineFaceObservation[][] = [];
-  const centroids: number[][] = [];
-
-  for (const face of good) {
-    const vec = l2Normalize(face.embedding);
-    let bestIdx = -1;
-    let bestSim = -1;
-    for (let i = 0; i < centroids.length; i++) {
-      const sim = cosineSimilarity(vec, centroids[i]);
-      if (sim > bestSim) {
-        bestSim = sim;
-        bestIdx = i;
-      }
+  const mustSet = new Set<string>();
+  const cannotSet = new Set<string>();
+  if (constraints) {
+    for (const [a, b] of constraints.mustLink) {
+      if (a && b && a !== b) mustSet.add(pairKey(a, b));
     }
-    if (bestIdx >= 0 && bestSim >= similarityThreshold) {
-      buckets[bestIdx].push(face);
-      centroids[bestIdx] = meanEmbedding(buckets[bestIdx].map((x) => x.embedding));
-    } else {
-      buckets.push([face]);
-      centroids.push(vec);
+    for (const [a, b] of constraints.cannotLink) {
+      if (a && b && a !== b) {
+        const pk = pairKey(a, b);
+        cannotSet.add(pk);
+        mustSet.delete(pk); // explicit split overrides older merge
+      }
     }
   }
 
+  const n = good.length;
+  const norms = good.map((f) => l2Normalize(f.embedding));
+  const keys = good.map((f) => faceConstraintKey(f));
+
+  // Initial singleton clusters stored as lists of indices into `good`
+  const active: boolean[] = new Array(n).fill(true);
+  const members: number[][] = Array.from({ length: n }, (_, i) => [i]);
+  // Dense symmetric matrix of current average-link similarities between active clusters
+  const avgSim: Float64Array[] = Array.from({ length: n }, () => new Float64Array(n));
+  const forbidden: Uint8Array[] = Array.from({ length: n }, () => new Uint8Array(n));
+  const forced: Uint8Array[] = Array.from({ length: n }, () => new Uint8Array(n));
+
+  for (let i = 0; i < n; i++) {
+    avgSim[i][i] = 1;
+    const ni = norms[i];
+    const dim = ni.length;
+    for (let j = i + 1; j < n; j++) {
+      const nj = norms[j];
+      let dot = 0;
+      const m = Math.min(dim, nj.length);
+      for (let d = 0; d < m; d++) dot += ni[d] * nj[d];
+      const s = dot > 1 ? 1 : dot < -1 ? -1 : dot;
+      avgSim[i][j] = s;
+      avgSim[j][i] = s;
+
+      const pk = pairKey(keys[i], keys[j]);
+      if (cannotSet.has(pk)) {
+        forbidden[i][j] = 1;
+        forbidden[j][i] = 1;
+      } else if (mustSet.has(pk)) {
+        forced[i][j] = 1;
+        forced[j][i] = 1;
+      }
+    }
+  }
+
+  const mergePair = (a: number, b: number) => {
+    const sizeA = members[a].length;
+    const sizeB = members[b].length;
+    const total = sizeA + sizeB;
+    members[a].push(...members[b]);
+    active[b] = false;
+
+    for (let c = 0; c < n; c++) {
+      if (!active[c] || c === a) continue;
+      const updated = (avgSim[a][c] * sizeA + avgSim[b][c] * sizeB) / total;
+      avgSim[a][c] = updated;
+      avgSim[c][a] = updated;
+      if (forbidden[b][c]) {
+        forbidden[a][c] = 1;
+        forbidden[c][a] = 1;
+      }
+      if (forced[b][c]) {
+        forced[a][c] = 1;
+        forced[c][a] = 1;
+      }
+    }
+  };
+
+  // Phase 1: honor remembered user must-link (merge) corrections first.
+  while (true) {
+    let bestA = -1;
+    let bestB = -1;
+    let bestSim = -2;
+    for (let i = 0; i < n; i++) {
+      if (!active[i]) continue;
+      for (let j = i + 1; j < n; j++) {
+        if (!active[j] || !forced[i][j] || forbidden[i][j]) continue;
+        if (avgSim[i][j] > bestSim) {
+          bestSim = avgSim[i][j];
+          bestA = i;
+          bestB = j;
+        }
+      }
+    }
+    if (bestA < 0) break;
+    mergePair(bestA, bestB);
+  }
+
+  // Phase 2: exact average-link (UPGMA) agglomerative merging down to similarityThreshold.
+  while (true) {
+    let bestA = -1;
+    let bestB = -1;
+    let bestSim = similarityThreshold - 1e-12;
+    for (let i = 0; i < n; i++) {
+      if (!active[i]) continue;
+      for (let j = i + 1; j < n; j++) {
+        if (!active[j] || forbidden[i][j]) continue;
+        const s = avgSim[i][j];
+        if (s > bestSim) {
+          bestSim = s;
+          bestA = i;
+          bestB = j;
+        }
+      }
+    }
+    if (bestA < 0) break;
+    mergePair(bestA, bestB);
+  }
+
+  const buckets: EngineFaceObservation[][] = [];
+  for (let i = 0; i < n; i++) {
+    if (!active[i]) continue;
+    buckets.push(members[i].map((idx) => good[idx]));
+  }
+
   const paired = buckets
-    .map((bucket, idx) => ({ bucket, centroid: centroids[idx] }))
-    .sort((a, b) => b.bucket.length - a.bucket.length);
+    .map((bucket) => ({
+      bucket,
+      centroid: meanEmbedding(bucket.map((x) => x.embedding)),
+    }))
+    .sort((a, b) => {
+      if (b.bucket.length !== a.bucket.length) return b.bucket.length - a.bucket.length;
+      const ka = faceConstraintKey(a.bucket[0]);
+      const kb = faceConstraintKey(b.bucket[0]);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
 
   const clusters: EnginePersonCluster[] = paired.map((pair, i) => ({
     cluster_id: `person-${i + 1}`,
@@ -229,13 +357,26 @@ export function clusterByCosine(
     centroid: pair.centroid,
   }));
 
-  // Blurry or small faces may still join an existing person on a close match.
+  const faceById = new Map<string, EngineFaceObservation>();
+  for (const f of good) faceById.set(f.face_id, f);
+
+  // Blurry or small faces may still join an existing person on a close match (respecting cannot-link).
   const unsure = review.filter((f) => {
     if (f.det_score < 0.5) return true;
+    const fKey = faceConstraintKey(f);
     const vec = l2Normalize(f.embedding);
     let best: EnginePersonCluster | null = null;
     let bestSim = similarityThreshold - 0.05;
     for (const c of clusters) {
+      let blocked = false;
+      for (const memberId of c.face_ids) {
+        const mf = faceById.get(memberId);
+        if (mf && cannotSet.has(pairKey(fKey, faceConstraintKey(mf)))) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) continue;
       const sim = cosineSimilarity(vec, c.centroid);
       if (sim >= bestSim) {
         best = c;
@@ -247,6 +388,27 @@ export function clusterByCosine(
   });
 
   return { clusters, review: unsure };
+}
+
+/**
+ * Backwards-compatible alias delegating to order-independent average-link clustering.
+ */
+export function clusterByCosine(
+  faces: EngineFaceObservation[],
+  similarityThreshold = 0.45,
+  minDetScore = 0.60,
+  minBlurScore = 75.0,
+  minFaceSizePx = 56.0,
+  constraints?: ClusteringConstraints
+): { clusters: EnginePersonCluster[]; review: EngineFaceObservation[] } {
+  return clusterByAverageLink(
+    faces,
+    similarityThreshold,
+    minDetScore,
+    minBlurScore,
+    minFaceSizePx,
+    constraints
+  );
 }
 
 export function renameEngineCluster(

@@ -20,11 +20,18 @@ import {
 } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
 import {
+  faceConstraintKey,
   mergeEngineClusters,
   renameEngineCluster,
   sanitizeFolderName,
   splitFaceToNewCluster,
 } from '../engine/facenestEngine';
+import {
+  clearClusteringConstraints,
+  countClusteringConstraints,
+  recordMergeConstraint,
+  recordSplitConstraint,
+} from '../utils/clusteringConstraints';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import {
   buildResultFromObservations,
@@ -158,7 +165,9 @@ export function SortView({
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
+  const [highAccuracy, setHighAccuracy] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(true);
+  const [savedCorrectionsCount, setSavedCorrectionsCount] = useState(() => countClusteringConstraints());
   const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(false);
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -239,6 +248,7 @@ export function SortView({
         setSourceLabel(draft.sourceLabel);
         setMatchThreshold(draft.matchThreshold);
         setFastMode(draft.fastMode);
+        setHighAccuracy(Boolean(draft.highAccuracy));
         setRetryCloseup(draft.retryCloseup);
         setIncludeGroupInPersonZip(draft.includeGroupInPersonZip);
       }
@@ -273,6 +283,7 @@ export function SortView({
         sourceLabel,
         matchThreshold,
         fastMode,
+        highAccuracy,
         retryCloseup,
         includeGroupInPersonZip,
         checkedIds: Array.from(checkedIds),
@@ -288,7 +299,7 @@ export function SortView({
       }).catch(() => {});
     }, 500);
     return () => window.clearTimeout(t);
-  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, retryCloseup, includeGroupInPersonZip]);
+  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, highAccuracy, retryCloseup, includeGroupInPersonZip]);
 
   useEffect(() => {
     if (activeResult?.match_threshold) {
@@ -568,6 +579,7 @@ export function SortView({
         sourceLabel: sourceLabel ?? `${inputItems.length} items`,
         matchThreshold,
         fastMode,
+        highAccuracy,
         retryCloseup,
         resumeCheckpoint: checkpoint,
         onCheckpoint: async (cp) => {
@@ -577,6 +589,7 @@ export function SortView({
             sourceLabel,
             matchThreshold,
             fastMode,
+            highAccuracy,
             retryCloseup,
             includeGroupInPersonZip,
             checkedIds: Array.from(checkedIds),
@@ -602,6 +615,7 @@ export function SortView({
         sourceLabel,
         matchThreshold,
         fastMode,
+        highAccuracy,
         retryCloseup,
         includeGroupInPersonZip,
         checkedIds: Array.from(checkedIds),
@@ -729,10 +743,25 @@ export function SortView({
   const handleMergeIntoSelected = async (sourceId: string) => {
     if (!activeCluster || sourceId === activeCluster.cluster_id) return;
     if (activeBrowserRun) {
+      const allFaces = activeBrowserRun.result.all_faces ?? [];
+      const targetCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === activeCluster.cluster_id);
+      const sourceCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === sourceId);
+      if (targetCluster && sourceCluster) {
+        const targetKeys = targetCluster.face_ids
+          .map((fid) => allFaces.find((f) => f.face_id === fid))
+          .filter((f): f is NonNullable<typeof f> => Boolean(f))
+          .map(faceConstraintKey);
+        const sourceKeys = sourceCluster.face_ids
+          .map((fid) => allFaces.find((f) => f.face_id === fid))
+          .filter((f): f is NonNullable<typeof f> => Boolean(f))
+          .map(faceConstraintKey);
+        const updatedConstraints = recordMergeConstraint(targetKeys, sourceKeys);
+        setSavedCorrectionsCount(countClusteringConstraints(updatedConstraints));
+      }
       const next = mergeEngineClusters(activeBrowserRun.result, activeCluster.cluster_id, sourceId);
       applyBrowserMutation('Merge people', next);
       setShowMergePicker(false);
-      setNotice('Merged people together.');
+      setNotice('Merged people together and remembered this correction.');
     } else if (activeRunId && health?.ok) {
       try {
         const res = await backendApi.mergeClusters(activeRunId, activeCluster.cluster_id, sourceId);
@@ -746,15 +775,22 @@ export function SortView({
 
   const handleSplitPhoto = (clusterId: string, photoPath: string) => {
     if (!activeBrowserRun) return;
-    const face = (activeBrowserRun.result.all_faces ?? []).find(
-      (f) =>
-        f.photo_path === photoPath &&
-        activeBrowserRun.result.clusters.find((c) => c.cluster_id === clusterId)?.face_ids.includes(f.face_id)
+    const allFaces = activeBrowserRun.result.all_faces ?? [];
+    const cluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === clusterId);
+    const face = allFaces.find(
+      (f) => f.photo_path === photoPath && cluster?.face_ids.includes(f.face_id)
     );
-    if (!face) return;
+    if (!face || !cluster) return;
+    const remainingKeys = cluster.face_ids
+      .filter((fid) => fid !== face.face_id)
+      .map((fid) => allFaces.find((f) => f.face_id === fid))
+      .filter((f): f is NonNullable<typeof f> => Boolean(f))
+      .map(faceConstraintKey);
+    const updatedConstraints = recordSplitConstraint(faceConstraintKey(face), remainingKeys);
+    setSavedCorrectionsCount(countClusteringConstraints(updatedConstraints));
     const next = splitFaceToNewCluster(activeBrowserRun.result, clusterId, face.face_id);
     applyBrowserMutation('Split photo to new person', next);
-    setNotice('Split selected photo into its own new person.');
+    setNotice('Split selected photo into its own new person and remembered this correction.');
   };
 
   const handleDownloadPersonZip = async (clusterId: string) => {
@@ -1148,6 +1184,20 @@ export function SortView({
                   <span className="text-xs text-[var(--fn-muted)]">Catches tightly cropped faces</span>
                 </span>
               </label>
+              <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
+                <input
+                  type="checkbox"
+                  checked={highAccuracy}
+                  onChange={(e) => setHighAccuracy(e.target.checked)}
+                  className="mt-0.5 accent-[var(--fn-accent)]"
+                />
+                <span>
+                  <span className="font-medium block">High-accuracy mode (ResNet-50)</span>
+                  <span className="text-xs text-[var(--fn-muted)]">
+                    Uses InsightFace w600k_r50 for tougher angles &amp; lighting (optional ~167 MB download, cached offline after first use)
+                  </span>
+                </span>
+              </label>
               {acceleratorReady && (
                 <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
                   <input
@@ -1337,6 +1387,25 @@ export function SortView({
               Regroup people instantly without rescanning. Raise if different people mix together; lower if one person splits into two.
             </p>
 
+            {savedCorrectionsCount > 0 && (
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--fn-border)] text-xs">
+                <span className="text-[var(--fn-muted)] tabular-nums">
+                  {savedCorrectionsCount} saved merge/split correction{savedCorrectionsCount === 1 ? '' : 's'} active
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearClusteringConstraints();
+                    setSavedCorrectionsCount(0);
+                    setNotice('Forgot saved merge/split corrections.');
+                  }}
+                  className="text-[var(--fn-accent)] hover:underline cursor-pointer"
+                >
+                  Forget corrections
+                </button>
+              </div>
+            )}
+
             {activeResult && (
               <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--fn-border)]">
                 <button
@@ -1406,11 +1475,13 @@ export function SortView({
                         type="button"
                         onClick={async () => {
                           await clearAllBrowserData();
+                          clearClusteringConstraints();
+                          setSavedCorrectionsCount(0);
                           onClearActiveRun();
                           setSavedDraft(null);
                           setConfirmClearAll(false);
                           await refreshStorage();
-                          setNotice('All saved runs, drafts, cache, and video frames cleared.');
+                          setNotice('All saved runs, drafts, cache, corrections, and video frames cleared.');
                         }}
                         className="text-[var(--fn-accent)] font-medium underline cursor-pointer"
                       >
@@ -1515,6 +1586,29 @@ export function SortView({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  const allFaces = activeBrowserRun.result.all_faces ?? [];
+                                  const moved = allFaces.find((f) => f.face_id === flag.faceId);
+                                  const srcCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === flag.clusterId);
+                                  const dstCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === flag.closestOtherClusterId);
+                                  if (moved) {
+                                    const mk = faceConstraintKey(moved);
+                                    if (srcCluster) {
+                                      const srcKeys = srcCluster.face_ids
+                                        .filter((fid) => fid !== flag.faceId)
+                                        .map((fid) => allFaces.find((f) => f.face_id === fid))
+                                        .filter((f): f is NonNullable<typeof f> => Boolean(f))
+                                        .map(faceConstraintKey);
+                                      recordSplitConstraint(mk, srcKeys);
+                                    }
+                                    if (dstCluster) {
+                                      const dstKeys = dstCluster.face_ids
+                                        .map((fid) => allFaces.find((f) => f.face_id === fid))
+                                        .filter((f): f is NonNullable<typeof f> => Boolean(f))
+                                        .map(faceConstraintKey);
+                                      const updated = recordMergeConstraint([mk], dstKeys);
+                                      setSavedCorrectionsCount(countClusteringConstraints(updated));
+                                    }
+                                  }
                                   const next = moveFaceToCluster(
                                     activeBrowserRun.result,
                                     flag.clusterId,
@@ -1532,6 +1626,18 @@ export function SortView({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  const allFaces = activeBrowserRun.result.all_faces ?? [];
+                                  const splitFace = allFaces.find((f) => f.face_id === flag.faceId);
+                                  const srcCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === flag.clusterId);
+                                  if (splitFace && srcCluster) {
+                                    const remKeys = srcCluster.face_ids
+                                      .filter((fid) => fid !== flag.faceId)
+                                      .map((fid) => allFaces.find((f) => f.face_id === fid))
+                                      .filter((f): f is NonNullable<typeof f> => Boolean(f))
+                                      .map(faceConstraintKey);
+                                    const updated = recordSplitConstraint(faceConstraintKey(splitFace), remKeys);
+                                    setSavedCorrectionsCount(countClusteringConstraints(updated));
+                                  }
                                   const next = splitFaceToNewCluster(activeBrowserRun.result, flag.clusterId, flag.faceId);
                                   applyBrowserMutation('Split flagged face', next);
                                 }}
