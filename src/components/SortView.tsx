@@ -1837,7 +1837,7 @@ export function SortView({
                         <div key={face.face_id} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 text-xs space-y-2">
                           <div className="flex items-center gap-2.5">
                             {src && (
-                              <img src={src} alt={label} className="w-14 h-14 object-cover shrink-0 border border-[var(--fn-border)]" />
+                              <img loading="lazy" decoding="async" src={src} alt={label} className="w-14 h-14 object-cover shrink-0 border border-[var(--fn-border)]" />
                             )}
                             <div className="min-w-0">
                               <p className="font-medium truncate">{label}</p>
@@ -1894,7 +1894,7 @@ export function SortView({
                       const label = itemById.get(flag.photoPath)?.name || flag.photoPath;
                       return (
                         <div key={`rv-${flag.faceId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
-                          {src && <img src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
+                          {src && <img loading="lazy" decoding="async" src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
                           <div className="min-w-0 flex-1 space-y-1">
                             <p className="font-medium truncate">{label}</p>
                             <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
@@ -1961,7 +1961,7 @@ export function SortView({
                     const label = itemById.get(flag.photoPath)?.name || flag.photoPath;
                     return (
                       <div key={`${flag.faceId}-${flag.clusterId}`} className="flex items-center gap-2.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 text-xs">
-                        {src && <img src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
+                        {src && <img loading="lazy" decoding="async" src={src} alt={label} className="w-12 h-12 object-cover shrink-0 border border-[var(--fn-border)]" />}
                         <div className="min-w-0 flex-1 space-y-1">
                           <p className="font-medium truncate">{label}</p>
                           <p className="text-[11px] text-[var(--fn-muted)]">{flag.reason}</p>
