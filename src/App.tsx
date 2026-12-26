@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { FaceNestLogo } from './components/FaceNestLogo';
 import { ScanView } from './components/ScanView';
+import { VideoView } from './components/VideoView';
 import { FoldersView } from './components/FoldersView';
 import { ReviewView } from './components/ReviewView';
 import { CodeGuideView } from './components/CodeGuideView';
@@ -39,9 +40,10 @@ function loadSavedResult(): EngineImportResult | null {
 
 const TABS: Array<{ id: AppTab; label: string; shortLabel: string }> = [
   { id: 'scan', label: 'Scan', shortLabel: 'Scan' },
+  { id: 'video', label: 'Video', shortLabel: 'Video' },
   { id: 'folders', label: 'Folders', shortLabel: 'Folders' },
   { id: 'review', label: 'Review', shortLabel: 'Review' },
-  { id: 'code', label: 'Engine & Flutter', shortLabel: 'Engine' },
+  { id: 'code', label: 'Engine', shortLabel: 'Code' },
 ];
 
 export default function App() {
@@ -290,7 +292,7 @@ export default function App() {
             <span className="text-[16px] sm:text-[17px] font-semibold tracking-tight">FaceNest</span>
           </button>
 
-          <nav className="flex items-center gap-3.5 sm:gap-7" aria-label="Main navigation">
+          <nav className="flex items-center gap-2.5 sm:gap-7" aria-label="Main navigation">
             {TABS.map((tab) => {
               const active = activeTab === tab.id;
               return (
@@ -298,7 +300,7 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`text-[13px] sm:text-sm font-medium whitespace-nowrap shrink-0 py-1 border-b-2 fn-transition cursor-pointer ${
+                  className={`text-[12px] sm:text-sm font-medium whitespace-nowrap shrink-0 py-1 border-b-2 fn-transition cursor-pointer ${
                     active
                       ? 'text-[#F2EFE9] border-[#D99B26]'
                       : 'text-[#9A968F] hover:text-[#F2EFE9] border-transparent'
@@ -336,6 +338,8 @@ export default function App() {
             importError={importError}
           />
         )}
+
+        {activeTab === 'video' && <VideoView />}
 
         {activeTab === 'folders' && (
           <FoldersView

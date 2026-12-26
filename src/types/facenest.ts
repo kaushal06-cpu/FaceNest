@@ -67,4 +67,4 @@ export interface HistoryEntry {
   result: EngineImportResult;
 }
 
-export type AppTab = 'scan' | 'folders' | 'review' | 'code';
+export type AppTab = 'scan' | 'video' | 'folders' | 'review' | 'code';

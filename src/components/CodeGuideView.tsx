@@ -3,30 +3,38 @@ import { Check, Copy } from 'lucide-react';
 
 const COMMAND_GROUPS = [
   {
-    title: '1. PC Engine (test before UI)',
-    note: 'Lives in facenest_pc_engine/. Recursive scan excludes the output folder, preserves duplicate filenames, keeps singletons, handles EXIF/HEIC, logs unreadable files, and saves state in SQLite.',
+    title: 'Fixed facenest_sort.py (photo folder + video)',
+    note: 'Fixes both bugs from the previous script: (1) raises default cosine match to 0.55 with conservative complete/anchor merging so different people stay in separate folders instead of snowballing into Person 1, and excludes prior *_FaceNest_* output folders; (2) adds GPU auto-selection (CUDA, DirectML, CoreML), --fast mode (buffalo_s + 320px), removes the slow 4x border re-scan, and writes video frames asynchronously so every frame extracts smoothly without interruption.',
     commands: [
       {
-        label: 'Run core unit tests (works with Python stdlib)',
+        label: 'Run unit tests verifying separate people, group copies, and output exclusion',
         cmd: 'PYTHONPATH=facenest_pc_engine python3 -m unittest discover -s facenest_pc_engine/tests -v',
       },
       {
-        label: 'Install ONNX Runtime & image dependencies',
-        cmd: 'pip install -r facenest_pc_engine/requirements.txt',
+        label: 'Install dependencies (+ optional DirectML on Windows or GPU on NVIDIA)',
+        cmd: 'pip install insightface onnxruntime opencv-python pillow numpy pillow-heif',
       },
       {
-        label: 'Run offline scan on a real folder and export JSON',
-        cmd: 'python3 facenest_pc_engine/facenest_engine.py --input /path/to/photos --output /path/to/FaceNest_Sorted --models-dir ./models --export-json facenest_results.json',
+        label: 'Sort a photo folder fast (singletons kept, separate people)',
+        cmd: 'python facenest_pc_engine/facenest_sort.py "path/to/folder" --fast --match 0.55',
       },
       {
-        label: 'Undo last copy batch (originals stay untouched)',
-        cmd: 'python3 facenest_pc_engine/facenest_engine.py --undo --db facenest.sqlite',
+        label: 'Extract EVERY frame from a video cleanly (no face sorting)',
+        cmd: 'python facenest_pc_engine/facenest_sort.py "path/to/video.mp4" --video-mode extract-only',
+      },
+      {
+        label: 'Extract ALL frames AND classify them into Person folders',
+        cmd: 'python facenest_pc_engine/facenest_sort.py "path/to/video.mp4" --video-mode both --match 0.55',
+      },
+      {
+        label: 'Faster video classification (check faces every 3rd frame while saving all frames)',
+        cmd: 'python facenest_pc_engine/facenest_sort.py "path/to/video.mp4" --video-mode both --classify-every 3 --fast',
       },
     ],
   },
   {
-    title: '2. 200+ Real Photo Benchmark',
-    note: 'Compares engine output against your ground_truth.json and honestly reports precision, recall, F1, false merges (wrong matches), and false splits.',
+    title: '200+ Real Photo Benchmark',
+    note: 'Compares engine output against ground_truth.json and honestly prints precision, recall, F1, false merges (wrong matches), and false splits.',
     commands: [
       {
         label: 'Run benchmark report',
@@ -35,8 +43,8 @@ const COMMAND_GROUPS = [
     ],
   },
   {
-    title: '3. Flutter App (Android, iOS, Windows, macOS)',
-    note: 'Lives in flutter_app/. Uses det_10g.onnx + w600k_r50.onnx on desktop and lighter det_500m.onnx + w600k_mbf.onnx on phones. AndroidManifest omits INTERNET permission.',
+    title: 'Flutter App (Android, iOS, Windows, macOS)',
+    note: 'Lives in flutter_app/. Uses det_10g.onnx + w600k_r50.onnx on desktop and lighter det_500m.onnx + w600k_mbf.onnx on phones.',
     commands: [
       { label: 'Install Flutter packages', cmd: 'cd flutter_app && flutter pub get' },
       { label: 'Run on desktop', cmd: 'flutter run -d windows   # or: macos' },
@@ -54,7 +62,7 @@ export function CodeGuideView() {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1600);
     } catch {
-      // ignore clipboard errors in restricted contexts
+      // ignore clipboard restriction
     }
   };
 
@@ -63,7 +71,7 @@ export function CodeGuideView() {
       <div className="space-y-1.5">
         <h1 className="text-2xl font-semibold text-[#F2EFE9]">PC engine and Flutter app</h1>
         <p className="text-sm text-[#9A968F] leading-relaxed">
-          Flutter, ONNX Runtime, and a 200+ real photo dataset are not available inside this web sandbox. Both codebases are saved in the workspace ready to run locally on your machine.
+          All fixed Python code is saved in <span className="text-[#F2EFE9]">facenest_pc_engine/facenest_sort.py</span> and the Flutter scaffold is in <span className="text-[#F2EFE9]">flutter_app/</span>.
         </p>
       </div>
 
