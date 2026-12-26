@@ -1,13 +1,14 @@
 /**
  * Pure-browser media helpers for FaceNest.
- * Enables picking, previewing, SHA-256 duplicate finding, video frame extraction,
- * contact-sheet PDF generation, slideshow WebM recording, and ZIP downloads
- * even when the local Python backend is offline.
+ * Enables picking, previewing, SHA-256 duplicate finding, streaming video frame
+ * extraction (including long 10-minute videos), contact-sheet PDF generation,
+ * slideshow WebM recording, and ZIP downloads — completely offline in the browser.
  */
 
 const IMAGE_EXT = /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i;
 const VIDEO_EXT = /\.(mp4|mov|avi|mkv|webm|m4v|3gp)$/i;
 const AUDIO_EXT = /\.(mp3|wav|m4a|aac|flac|ogg)$/i;
+const PDF_EXT = /\.pdf$/i;
 
 export function isImageFile(file: File): boolean {
   return file.type.startsWith('image/') || IMAGE_EXT.test(file.name);
@@ -19,6 +20,10 @@ export function isVideoFile(file: File): boolean {
 
 export function isAudioFile(file: File): boolean {
   return file.type.startsWith('audio/') || AUDIO_EXT.test(file.name);
+}
+
+export function isPdfFile(file: File): boolean {
+  return file.type === 'application/pdf' || PDF_EXT.test(file.name);
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -46,7 +51,8 @@ export function triggerUrlDownload(url: string, filename: string): void {
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 export function sanitizeFilename(name: string, fallback = 'facenest_output'): string {
@@ -95,10 +101,10 @@ export function createZipBlob(entries: ZipEntry[]): Blob {
 
     const localHeader = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(localHeader.buffer);
-    lv.setUint32(0, 0x04034b50, true); // Local file header signature
-    lv.setUint16(4, 20, true); // Version needed
-    lv.setUint16(6, 0, true); // Flags
-    lv.setUint16(8, 0, true); // Compression = STORE
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0, true);
+    lv.setUint16(8, 0, true);
     lv.setUint16(10, 0, true);
     lv.setUint16(12, 0, true);
     lv.setUint32(14, crc, true);
@@ -110,7 +116,7 @@ export function createZipBlob(entries: ZipEntry[]): Blob {
 
     const centralHeader = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(centralHeader.buffer);
-    cv.setUint32(0, 0x02014b50, true); // Central dir signature
+    cv.setUint32(0, 0x02014b50, true);
     cv.setUint16(4, 20, true);
     cv.setUint16(6, 20, true);
     cv.setUint16(8, 0, true);
@@ -157,17 +163,17 @@ export function createZipBlob(entries: ZipEntry[]): Blob {
 }
 
 // ---------------------------------------------------------------------------
-// Browser-side SHA-256 duplicate finder (no Python required)
+// Browser-side SHA-256 duplicate finder
 // ---------------------------------------------------------------------------
 export interface BrowserDuplicateGroup {
   sha256: string;
   count: number;
   wastedBytes: number;
-  files: File[];
+  files: Array<{ name: string; size: number }>;
 }
 
 export async function findBrowserDuplicates(files: File[]): Promise<BrowserDuplicateGroup[]> {
-  const buckets = new Map<string, File[]>();
+  const buckets = new Map<string, Array<{ name: string; size: number }>>();
   for (const file of files) {
     const buf = await file.arrayBuffer();
     const digest = await crypto.subtle.digest('SHA-256', buf);
@@ -175,7 +181,7 @@ export async function findBrowserDuplicates(files: File[]): Promise<BrowserDupli
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
     const list = buckets.get(hex) ?? [];
-    list.push(file);
+    list.push({ name: file.name, size: file.size });
     buckets.set(hex, list);
   }
   const groups: BrowserDuplicateGroup[] = [];
@@ -193,20 +199,24 @@ export async function findBrowserDuplicates(files: File[]): Promise<BrowserDupli
 }
 
 // ---------------------------------------------------------------------------
-// Browser-side video frame extractor (HTML5 <video> + <canvas>)
+// Browser-side streaming video frame extractor (memory-safe for long videos)
 // ---------------------------------------------------------------------------
-export interface BrowserExtractedFrame {
+export interface BrowserExtractedFrameMeta {
   index: number;
   timestampSeconds: number;
   name: string;
+  sizeBytes: number;
+}
+
+export interface BrowserExtractedFrame extends BrowserExtractedFrameMeta {
   blob: Blob;
-  url: string;
 }
 
 export async function probeBrowserVideo(file: File): Promise<{
   width: number;
   height: number;
   durationSeconds: number;
+  estimatedSourceFps: number;
 }> {
   const url = URL.createObjectURL(file);
   const video = document.createElement('video');
@@ -219,10 +229,12 @@ export async function probeBrowserVideo(file: File): Promise<{
       video.onerror = () => reject(new Error('Browser could not decode this video format.'));
       video.src = url;
     });
+    const durationSeconds = Number.isFinite(video.duration) ? video.duration : 0;
     return {
       width: video.videoWidth || 0,
       height: video.videoHeight || 0,
-      durationSeconds: Number.isFinite(video.duration) ? video.duration : 0,
+      durationSeconds,
+      estimatedSourceFps: 30,
     };
   } finally {
     video.src = '';
@@ -230,18 +242,26 @@ export async function probeBrowserVideo(file: File): Promise<{
   }
 }
 
-export async function extractBrowserVideoFrames(
+/**
+ * Streams extracted frames ONE BY ONE from 0s to the end of the video.
+ * Supports either 'fps' (N frames per second) or 'every' (uses requestVideoFrameCallback
+ * when available, falling back to fine stepping).
+ * Caller stores each Blob in IndexedDB so RAM stays flat even on 10+ minute videos.
+ */
+export async function streamBrowserVideoFrames(
   file: File,
   options: {
+    mode: 'fps' | 'every';
     fps: number;
-    maxFrames?: number;
+    maxEdge?: number;
     jpegQuality?: number;
-    onProgress?: (done: number, total: number) => void;
+    expectedTotal?: number;
+    onFrame: (frame: BrowserExtractedFrame, done: number, expectedTotal: number) => Promise<void> | void;
     shouldCancel?: () => boolean;
   }
-): Promise<BrowserExtractedFrame[]> {
-  const fps = Math.max(0.1, Math.min(30, options.fps));
-  const jpegQuality = Math.max(0.4, Math.min(0.95, options.jpegQuality ?? 0.85));
+): Promise<{ extractedCount: number; durationSeconds: number; cancelled: boolean }> {
+  const maxEdge = options.maxEdge ?? 800;
+  const jpegQuality = Math.max(0.45, Math.min(0.95, options.jpegQuality ?? 0.82));
   const url = URL.createObjectURL(file);
   const video = document.createElement('video');
   video.muted = true;
@@ -258,24 +278,108 @@ export async function extractBrowserVideoFrames(
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
     const width = video.videoWidth || 640;
     const height = video.videoHeight || 360;
-    const scale = Math.min(1, 960 / Math.max(width, height));
+    const scale = maxEdge > 0 ? Math.min(1, maxEdge / Math.max(width, height)) : 1;
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(width * scale));
     canvas.height = Math.max(1, Math.round(height * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context is unavailable.');
 
-    const step = 1 / fps;
-    const maxCap = options.maxFrames && options.maxFrames > 0 ? options.maxFrames : Math.max(1, Math.floor(duration * fps) + 1);
+    const grabBlob = async (): Promise<Blob | null> => {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      return await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', jpegQuality)
+      );
+    };
+
+    let count = 0;
+
+    // Mode 1: Every decoded frame via requestVideoFrameCallback (plays muted from 0s to end)
+    if (options.mode === 'every' && typeof video.requestVideoFrameCallback === 'function') {
+      const expected = options.expectedTotal ?? Math.max(1, Math.round(duration * 30));
+      let cancelled = false;
+
+      await new Promise<void>((resolve, reject) => {
+        let finished = false;
+        let lastMediaTime = -1;
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          video.pause();
+          resolve();
+        };
+
+        const onEnded = () => finish();
+        const onError = () => {
+          if (finished) return;
+          finished = true;
+          reject(new Error('Video playback failed during frame extraction.'));
+        };
+        video.addEventListener('ended', onEnded, { once: true });
+        video.addEventListener('error', onError, { once: true });
+
+        const step = async (_now: number, meta: VideoFrameCallbackMetadata) => {
+          if (finished) return;
+          if (options.shouldCancel?.()) {
+            cancelled = true;
+            finish();
+            return;
+          }
+          if (meta.mediaTime !== lastMediaTime) {
+            lastMediaTime = meta.mediaTime;
+            video.pause();
+            const blob = await grabBlob();
+            if (blob) {
+              count += 1;
+              await options.onFrame(
+                {
+                  index: count,
+                  timestampSeconds: Number(meta.mediaTime.toFixed(2)),
+                  name: `frame_${String(count).padStart(5, '0')}.jpg`,
+                  sizeBytes: blob.size,
+                  blob,
+                },
+                count,
+                Math.max(count, expected)
+              );
+            }
+            if (options.shouldCancel?.()) {
+              cancelled = true;
+              finish();
+              return;
+            }
+            if (video.ended || meta.mediaTime >= duration - 0.02) {
+              finish();
+              return;
+            }
+            video.play().catch(() => finish());
+          }
+          video.requestVideoFrameCallback(step);
+        };
+
+        video.currentTime = 0;
+        video.requestVideoFrameCallback(step);
+        video.play().catch(() => finish());
+      });
+
+      return { extractedCount: count, durationSeconds: duration, cancelled };
+    }
+
+    // Mode 2: Seek-based extraction (N frames/sec, or 15fps fallback if rVFC unavailable)
+    const effectiveFps = options.mode === 'every' ? 15 : Math.max(0.05, Math.min(30, options.fps));
+    const step = 1 / effectiveFps;
     const timestamps: number[] = [];
-    for (let t = 0; t <= Math.max(0, duration - 0.01) && timestamps.length < maxCap; t += step) {
+    for (let t = 0; t <= Math.max(0, duration - 0.01); t += step) {
       timestamps.push(t);
     }
     if (timestamps.length === 0) timestamps.push(0);
 
-    const frames: BrowserExtractedFrame[] = [];
+    let cancelled = false;
     for (let i = 0; i < timestamps.length; i++) {
-      if (options.shouldCancel?.()) break;
+      if (options.shouldCancel?.()) {
+        cancelled = true;
+        break;
+      }
       const t = timestamps[i];
       await new Promise<void>((resolve, reject) => {
         const onSeeked = () => {
@@ -293,23 +397,24 @@ export async function extractBrowserVideoFrames(
         video.currentTime = Math.min(t, Math.max(0, duration - 0.001));
       });
 
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', jpegQuality)
-      );
+      const blob = await grabBlob();
       if (blob) {
-        const name = `frame_${String(i + 1).padStart(5, '0')}.jpg`;
-        frames.push({
-          index: i + 1,
-          timestampSeconds: Number(t.toFixed(2)),
-          name,
-          blob,
-          url: URL.createObjectURL(blob),
-        });
+        count += 1;
+        await options.onFrame(
+          {
+            index: count,
+            timestampSeconds: Number(t.toFixed(2)),
+            name: `frame_${String(count).padStart(5, '0')}.jpg`,
+            sizeBytes: blob.size,
+            blob,
+          },
+          i + 1,
+          timestamps.length
+        );
       }
-      options.onProgress?.(i + 1, timestamps.length);
     }
-    return frames;
+
+    return { extractedCount: count, durationSeconds: duration, cancelled };
   } finally {
     video.src = '';
     URL.revokeObjectURL(url);
@@ -319,9 +424,9 @@ export async function extractBrowserVideoFrames(
 // ---------------------------------------------------------------------------
 // Zero-dependency browser Contact Sheet PDF generator (embeds real JPEGs)
 // ---------------------------------------------------------------------------
-function loadImageElement(file: File): Promise<HTMLImageElement> {
+function loadImageElementFromBlob(blob: Blob, label = 'image'): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
+    const url = URL.createObjectURL(blob);
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
@@ -329,14 +434,18 @@ function loadImageElement(file: File): Promise<HTMLImageElement> {
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
-      reject(new Error(`Could not decode image: ${file.name}`));
+      reject(new Error(`Could not decode image: ${label}`));
     };
     img.src = url;
   });
 }
 
-async function renderFileToJpegBytes(file: File, maxDim = 480): Promise<{ bytes: Uint8Array; width: number; height: number }> {
-  const img = await loadImageElement(file);
+async function renderBlobToJpegBytes(
+  blob: Blob,
+  label: string,
+  maxDim = 480
+): Promise<{ bytes: Uint8Array; width: number; height: number }> {
+  const img = await loadImageElementFromBlob(blob, label);
   const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
   const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
   const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
@@ -348,9 +457,9 @@ async function renderFileToJpegBytes(file: File, maxDim = 480): Promise<{ bytes:
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, w, h);
   ctx.drawImage(img, 0, 0, w, h);
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.86));
-  if (!blob) throw new Error(`Could not encode JPEG for ${file.name}`);
-  return { bytes: new Uint8Array(await blob.arrayBuffer()), width: w, height: h };
+  const outBlob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.86));
+  if (!outBlob) throw new Error(`Could not encode JPEG for ${label}`);
+  return { bytes: new Uint8Array(await outBlob.arrayBuffer()), width: w, height: h };
 }
 
 function pdfEscape(text: string): string {
@@ -358,25 +467,25 @@ function pdfEscape(text: string): string {
 }
 
 export async function generateBrowserContactSheetPdf(
-  files: File[],
+  items: Array<{ name: string; blob: Blob }>,
   title = 'FaceNest Contact Sheet',
   cols = 4,
   rows = 5
 ): Promise<{ blob: Blob; pages: number; imageCount: number }> {
-  if (files.length === 0) throw new Error('Choose at least one photo first.');
+  if (items.length === 0) throw new Error('Choose at least one photo first.');
   const encoded: Array<{ name: string; bytes: Uint8Array; width: number; height: number }> = [];
-  for (const f of files) {
+  for (const it of items) {
     try {
-      const jpg = await renderFileToJpegBytes(f, 480);
-      encoded.push({ name: f.name, ...jpg });
+      const jpg = await renderBlobToJpegBytes(it.blob, it.name, 480);
+      encoded.push({ name: it.name, ...jpg });
     } catch {
       // skip undecodable files gracefully
     }
   }
   if (encoded.length === 0) throw new Error('None of the selected images could be decoded.');
 
-  const pageW = 595.28; // A4 width pt
-  const pageH = 841.89; // A4 height pt
+  const pageW = 595.28;
+  const pageH = 841.89;
   const margin = 32;
   const headerH = 38;
   const gap = 10;
@@ -398,25 +507,7 @@ export async function generateBrowserContactSheetPdf(
 
   pushStr('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
 
-  const objects: Array<() => void> = [];
-  const addObj = (writer: () => void): number => {
-    objects.push(writer);
-    return objects.length;
-  };
-
-  // Reserve obj 1 (Catalog), obj 2 (Pages), obj 3 (Helvetica font)
-  const catalogId = addObj(() => {
-    pushStr(`1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n`);
-  });
-  const fontId = addObj(() => {
-    pushStr(`3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n`);
-  });
-  // Keep Pages at obj 2 by swapping cleanly: rebuild explicitly with fixed IDs
-  void catalogId;
-  void fontId;
-
   const pageObjIds: number[] = [];
-  const imgEntriesPerPage: Array<Array<{ objId: number; name: string; width: number; height: number }>> = [];
   const rawObjects: Array<{ id: number; write: () => void }> = [];
   let nextId = 4;
 
@@ -438,7 +529,6 @@ export async function generateBrowserContactSheetPdf(
         },
       });
     }
-    imgEntriesPerPage.push(imgsMeta);
 
     const contentLines: string[] = [
       'BT /F1 14 Tf 32 802 Td ' + `(${pdfEscape(title)} — Page ${p + 1}/${totalPages}) Tj ET`,
@@ -460,7 +550,7 @@ export async function generateBrowserContactSheetPdf(
       contentLines.push(
         `q ${drawW.toFixed(2)} 0 0 ${drawH.toFixed(2)} ${drawX.toFixed(2)} ${drawY.toFixed(2)} cm ${refName} Do Q`
       );
-      const shortLabel = im.name.length > 18 ? im.name.slice(0, 17) + '…' : im.name;
+      const shortLabel = im.name.length > 18 ? im.name.slice(0, 17) + '...' : im.name;
       contentLines.push(
         `BT /F1 7 Tf ${x.toFixed(2)} ${(boxTop - cellH + 3).toFixed(2)} Td (${pdfEscape(shortLabel)}) Tj ET`
       );
@@ -530,17 +620,18 @@ export async function generateBrowserContactSheetPdf(
 // Browser-side slideshow WebM recorder (<canvas> + MediaRecorder)
 // ---------------------------------------------------------------------------
 export async function renderBrowserSlideshowWebM(
-  files: File[],
+  blobs: Blob[],
   options: {
     secondsPerImage: number;
+    fadeSeconds?: number;
     resolution: string;
     musicFile?: File | null;
     onProgress?: (pct: number) => void;
   }
 ): Promise<{ blob: Blob; durationSeconds: number; mimeType: string }> {
-  if (files.length === 0) throw new Error('Select at least one photo first.');
+  if (blobs.length === 0) throw new Error('Select at least one photo first.');
   if (typeof MediaRecorder === 'undefined') {
-    throw new Error('This browser does not support MediaRecorder video export. Start the local backend for FFmpeg MP4 export.');
+    throw new Error('This browser does not support MediaRecorder video export.');
   }
 
   const dims: Record<string, [number, number]> = {
@@ -557,7 +648,7 @@ export async function renderBrowserSlideshowWebM(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas 2D context unavailable.');
 
-  const imgs = await Promise.all(files.map((f) => loadImageElement(f)));
+  const imgs = await Promise.all(blobs.map((b, i) => loadImageElementFromBlob(b, `slide_${i + 1}`)));
   const stream = canvas.captureStream(24);
   const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
   const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? 'video/webm';
@@ -574,7 +665,7 @@ export async function renderBrowserSlideshowWebM(
       for (const track of dest.stream.getAudioTracks()) stream.addTrack(track);
       await audioEl.play().catch(() => {});
     } catch {
-      // Proceed silently without audio if blocked by browser autoplay policy
+      // Proceed silently without audio if blocked by autoplay policy
     }
   }
 
@@ -585,6 +676,7 @@ export async function renderBrowserSlideshowWebM(
   };
 
   const perMs = Math.max(400, Math.round(options.secondsPerImage * 1000));
+  const fadeMs = Math.min(Math.round((options.fadeSeconds ?? 0) * 1000), Math.floor(perMs * 0.4));
   const totalMs = imgs.length * perMs;
 
   const done = new Promise<Blob>((resolve, reject) => {
@@ -592,18 +684,43 @@ export async function renderBrowserSlideshowWebM(
     recorder.onerror = () => reject(new Error('Browser video recorder failed.'));
   });
 
+  const drawSlide = (img: HTMLImageElement, alpha = 1) => {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    const scale = Math.min(w / (img.naturalWidth || 1), h / (img.naturalHeight || 1));
+    const dw = (img.naturalWidth || 1) * scale;
+    const dh = (img.naturalHeight || 1) * scale;
+    ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+    ctx.restore();
+  };
+
   recorder.start(200);
   try {
     for (let i = 0; i < imgs.length; i++) {
       const img = imgs[i];
-      ctx.fillStyle = '#0A0A0B';
-      ctx.fillRect(0, 0, w, h);
-      const scale = Math.min(w / (img.naturalWidth || 1), h / (img.naturalHeight || 1));
-      const dw = (img.naturalWidth || 1) * scale;
-      const dh = (img.naturalHeight || 1) * scale;
-      ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
-      options.onProgress?.(Math.round(((i + 1) / imgs.length) * 100));
-      await new Promise((r) => window.setTimeout(r, perMs));
+      const prevImg = i > 0 ? imgs[i - 1] : null;
+      if (prevImg && fadeMs > 80) {
+        const steps = 6;
+        const stepMs = Math.max(16, Math.floor(fadeMs / steps));
+        for (let s = 1; s <= steps; s++) {
+          ctx.fillStyle = '#0A0A0B';
+          ctx.fillRect(0, 0, w, h);
+          drawSlide(prevImg, 1 - s / steps);
+          drawSlide(img, s / steps);
+          await new Promise((r) => window.setTimeout(r, stepMs));
+        }
+        ctx.fillStyle = '#0A0A0B';
+        ctx.fillRect(0, 0, w, h);
+        drawSlide(img, 1);
+        options.onProgress?.(Math.round(((i + 1) / imgs.length) * 100));
+        await new Promise((r) => window.setTimeout(r, Math.max(80, perMs - fadeMs)));
+      } else {
+        ctx.fillStyle = '#0A0A0B';
+        ctx.fillRect(0, 0, w, h);
+        drawSlide(img, 1);
+        options.onProgress?.(Math.round(((i + 1) / imgs.length) * 100));
+        await new Promise((r) => window.setTimeout(r, perMs));
+      }
     }
   } finally {
     recorder.stop();

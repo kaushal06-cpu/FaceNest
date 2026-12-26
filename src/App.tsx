@@ -8,6 +8,7 @@ import { VideoExtractView } from './components/VideoExtractView';
 import { StudioView } from './components/StudioView';
 import { HistoryView } from './components/HistoryView';
 import { ExtrasView } from './components/ExtrasView';
+import { saveBrowserRun, type StoredBrowserRun } from './utils/facenestDb';
 import type {
   AppTab,
   BackendHealth,
@@ -29,7 +30,6 @@ const TABS: Array<{ id: AppTab; label: string }> = [
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('sort');
-  // Light is the DEFAULT theme
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
@@ -53,6 +53,7 @@ export default function App() {
   const [health, setHealth] = useState<BackendHealth | null>(null);
   const [activeResult, setActiveResult] = useState<EngineImportResult | null>(null);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [activeBrowserRun, setActiveBrowserRun] = useState<StoredBrowserRun | null>(null);
   const [undoDepth, setUndoDepth] = useState(0);
 
   useEffect(() => {
@@ -84,6 +85,25 @@ export default function App() {
   useEffect(() => {
     void refreshHealth();
   }, [refreshHealth]);
+
+  const updateBrowserRunState = useCallback(async (updated: StoredBrowserRun) => {
+    setActiveBrowserRun(updated);
+    setActiveResult(updated.result);
+    setActiveRunId(updated.id);
+    setUndoDepth(updated.undoStack.length);
+    try {
+      await saveBrowserRun(updated);
+    } catch {
+      // quota error surfaced by callers if needed
+    }
+  }, []);
+
+  const clearActiveRunState = useCallback(() => {
+    setActiveBrowserRun(null);
+    setActiveResult(null);
+    setActiveRunId(null);
+    setUndoDepth(0);
+  }, []);
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
@@ -175,35 +195,70 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-10 sm:py-12">
+      <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-8 sm:py-12">
         {activeTab === 'sort' && (
           <SortView
             health={health}
             activeResult={activeResult}
             activeRunId={activeRunId}
+            activeBrowserRun={activeBrowserRun}
             undoDepth={undoDepth}
+            onBrowserRunReady={(run) => {
+              setActiveBrowserRun(run);
+              setActiveResult(run.result);
+              setActiveRunId(run.id);
+              setUndoDepth(run.undoStack.length);
+            }}
+            onBrowserRunUpdated={updateBrowserRunState}
             onResultReady={(res, rid, depth) => {
+              setActiveBrowserRun(null);
               setActiveResult(res);
               if (rid !== undefined) setActiveRunId(rid);
               if (depth !== undefined) setUndoDepth(depth);
             }}
+            onClearActiveRun={clearActiveRunState}
             onRefreshHealth={refreshHealth}
           />
         )}
 
-        {activeTab === 'video' && <VideoExtractView health={health} />}
+        {activeTab === 'video' && (
+          <VideoExtractView
+            health={health}
+            onSortedVideoRun={(run) => {
+              setActiveBrowserRun(run);
+              setActiveResult(run.result);
+              setActiveRunId(run.id);
+              setUndoDepth(run.undoStack.length);
+              setActiveTab('sort');
+            }}
+          />
+        )}
 
-        {activeTab === 'studio' && <StudioView health={health} />}
+        {activeTab === 'studio' && (
+          <StudioView
+            health={health}
+            activeBrowserRun={activeBrowserRun}
+          />
+        )}
 
         {activeTab === 'history' && (
           <HistoryView
             health={health}
+            onReopenBrowserRun={(run) => {
+              setActiveBrowserRun(run);
+              setActiveResult(run.result);
+              setActiveRunId(run.id);
+              setUndoDepth(run.undoStack.length);
+              setActiveTab('sort');
+            }}
             onReopenRun={(res, rid, depth) => {
+              setActiveBrowserRun(null);
               setActiveResult(res);
               setActiveRunId(rid);
               setUndoDepth(depth);
               setActiveTab('sort');
             }}
+            onAllDataCleared={clearActiveRunState}
           />
         )}
 
@@ -212,7 +267,9 @@ export default function App() {
             health={health}
             activeRunId={activeRunId}
             activeResult={activeResult}
+            activeBrowserRun={activeBrowserRun}
             undoDepth={undoDepth}
+            onBrowserRunUpdated={updateBrowserRunState}
             onResultUpdated={(res, rid, depth) => {
               setActiveResult(res);
               setActiveRunId(rid);
@@ -224,8 +281,12 @@ export default function App() {
 
       <footer className="border-t border-[var(--fn-border)] py-6 px-4 sm:px-8">
         <div className="max-w-[1280px] mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[var(--fn-muted)]">
-          <span>FaceNest — Offline PC archive · Copy-only safety</span>
-          <span>Start command: python3 start_facenest.py</span>
+          <span>FaceNest — Private, on-device photo sorting · Originals never modified</span>
+          <span>
+            {health?.engine_ready
+              ? `Optional local accelerator connected (${health.active_provider})`
+              : 'Runs fully inside your browser · Local models cached offline'}
+          </span>
         </div>
       </footer>
 

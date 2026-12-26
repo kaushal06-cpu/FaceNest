@@ -1,147 +1,250 @@
 import { useEffect, useState } from 'react';
-import { Download, Pencil, Trash2 } from 'lucide-react';
+import { Download, HardDrive, Pencil, Trash2 } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
-import { triggerUrlDownload } from '../utils/browserMedia';
+import { sanitizeFolderName } from '../engine/facenestEngine';
+import {
+  clearAllBrowserData,
+  deleteBrowserRun,
+  getBrowserRun,
+  getStorageEstimateInfo,
+  listBrowserRunSummaries,
+  renameBrowserRun,
+  type StorageEstimateInfo,
+  type StoredBrowserRun,
+  type StoredBrowserRunSummary,
+} from '../utils/facenestDb';
+import { createZipBlob, formatBytes, sanitizeFilename, triggerBlobDownload, triggerUrlDownload } from '../utils/browserMedia';
 import type { BackendHealth, BackendRunSummary, EngineImportResult } from '../types/facenest';
 
 interface HistoryViewProps {
   health: BackendHealth | null;
+  onReopenBrowserRun: (run: StoredBrowserRun) => void;
   onReopenRun: (result: EngineImportResult, runId: string, undoDepth: number) => void;
+  onAllDataCleared: () => void;
 }
 
-export function HistoryView({ health, onReopenRun }: HistoryViewProps) {
-  const [runs, setRuns] = useState<BackendRunSummary[]>([]);
-  const [loading, setLoading] = useState(false);
+export function HistoryView({
+  health,
+  onReopenBrowserRun,
+  onReopenRun,
+  onAllDataCleared,
+}: HistoryViewProps) {
+  const [browserRuns, setBrowserRuns] = useState<StoredBrowserRunSummary[]>([]);
+  const [serverRuns, setServerRuns] = useState<BackendRunSummary[]>([]);
+  const [storage, setStorage] = useState<StorageEstimateInfo | null>(null);
+  const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const backendOnline = Boolean(health?.ok);
 
-  const loadRuns = async () => {
-    if (!backendOnline) return;
+  const loadAll = async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await backendApi.listRuns();
-      setRuns(res.runs);
+      const [localRuns, est] = await Promise.all([
+        listBrowserRunSummaries(),
+        getStorageEstimateInfo(),
+      ]);
+      setBrowserRuns(localRuns);
+      setStorage(est);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load SQLite history.');
-    } finally {
-      setLoading(false);
+      setError(err instanceof Error ? err.message : 'Could not read browser history.');
     }
+
+    if (backendOnline) {
+      try {
+        const res = await backendApi.listRuns();
+        setServerRuns(res.runs);
+      } catch {
+        setServerRuns([]);
+      }
+    } else {
+      setServerRuns([]);
+    }
+    setLoading(false);
   };
 
   useEffect(() => {
-    void loadRuns();
+    void loadAll();
   }, [backendOnline]);
 
-  const handleRename = async (id: string) => {
+  const handleRenameBrowser = async (id: string) => {
     if (!draftName.trim()) return;
-    try {
-      await backendApi.renameRun(id, draftName.trim());
-      setEditingId(null);
-      await loadRuns();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Rename failed.');
-    }
+    await renameBrowserRun(id, draftName.trim());
+    setEditingId(null);
+    await loadAll();
   };
 
-  const handleReopen = async (id: string) => {
-    try {
-      const detail = await backendApi.getRun(id);
-      onReopenRun(detail.payload as unknown as EngineImportResult, id, detail.undo_depth ?? 0);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not reopen run.');
+  const handleReopenBrowser = async (id: string) => {
+    const full = await getBrowserRun(id);
+    if (!full) {
+      setError('This run could not be loaded from browser storage.');
+      return;
     }
+    onReopenBrowserRun(full);
   };
 
-  const handleRemove = async (id: string) => {
-    try {
-      await backendApi.removeRun(id);
-      setRuns((prev) => prev.filter((r) => r.id !== id));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not remove history entry.');
+  const handleDownloadBrowserZip = async (id: string) => {
+    const full = await getBrowserRun(id);
+    if (!full) return;
+    const byId = new Map(full.items.map((it) => [it.id, it]));
+    const entries: Array<{ name: string; data: Uint8Array }> = [];
+
+    const addFolder = async (folder: string, ids: string[]) => {
+      const clean = sanitizeFolderName(folder);
+      const used = new Set<string>();
+      for (const pid of ids) {
+        const rec = byId.get(pid);
+        if (!rec) continue;
+        let nm = rec.name;
+        let n = 1;
+        while (used.has(nm.toLowerCase())) {
+          const dot = rec.name.lastIndexOf('.');
+          nm = dot >= 0 ? `${rec.name.slice(0, dot)}_${n}${rec.name.slice(dot)}` : `${rec.name}_${n}`;
+          n++;
+        }
+        used.add(nm.toLowerCase());
+        entries.push({ name: `${clean}/${nm}`, data: new Uint8Array(await rec.blob.arrayBuffer()) });
+      }
+    };
+
+    for (const c of full.result.clusters) {
+      await addFolder(c.name, c.photo_paths ?? []);
     }
+    const reviewIds = full.result.review_paths ?? Array.from(new Set(full.result.review_faces.map((f) => f.photo_path)));
+    await addFolder('Review', reviewIds);
+    await addFolder('No Face', full.result.no_face_paths);
+
+    triggerBlobDownload(createZipBlob(entries), `${sanitizeFilename(full.name)}_sorted.zip`);
+    setNotice(`Downloaded ${entries.length} sorted files as ZIP.`);
+  };
+
+  const handleDeleteBrowser = async (id: string) => {
+    await deleteBrowserRun(id);
+    setBrowserRuns((prev) => prev.filter((r) => r.id !== id));
+    setStorage(await getStorageEstimateInfo());
   };
 
   return (
     <div className="space-y-10">
-      <section className="pb-7 border-b border-[var(--fn-border)] max-w-2xl">
-        <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
-          04 / History
-        </p>
-        <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
-          Every past run, kept locally in SQLite.
-        </h1>
-        <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-          Reopen earlier photo sorts, rename runs, jump straight to their output folders, or remove entries from the log. Removing history never deletes your photos.
-        </p>
-      </section>
-
-      {!backendOnline && (
-        <div className="fn-card p-6 text-sm text-[var(--fn-muted)] space-y-2">
-          <p className="font-medium text-[var(--fn-ink)]">Local SQLite history requires the Python backend.</p>
-          <p>
-            Launch FaceNest locally with{' '}
-            <code className="font-mono text-[var(--fn-accent)]">python3 start_facenest.py</code> to store and reopen every run across restarts.
+      <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div className="max-w-2xl">
+          <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
+            04 / History
+          </p>
+          <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
+            Every past run, saved right in your browser.
+          </h1>
+          <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
+            Runs and thumbnails stay inside IndexedDB across browser reloads and restarts. Tap Reopen to inspect people, regroup, use Extras, or download ZIPs.
           </p>
         </div>
-      )}
+
+        {storage && (
+          <div className="fn-card p-3.5 text-xs space-y-1.5 shrink-0 min-w-[230px] tabular-nums">
+            <div className="flex items-center gap-1.5 text-[var(--fn-muted)] uppercase tracking-[0.12em] text-[10px]">
+              <HardDrive className="w-3 h-3" /> Browser Storage
+            </div>
+            <p className="font-medium text-sm">
+              {formatBytes(storage.usedBytes)}
+              {storage.quotaBytes > 0 ? ` / ${formatBytes(storage.quotaBytes)}` : ''}
+            </p>
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              {storage.runsCount} runs · {storage.cacheCount} cached · {storage.videoFramesCount} frames
+            </p>
+            {!confirmClearAll ? (
+              <button
+                type="button"
+                onClick={() => setConfirmClearAll(true)}
+                className="text-[11px] text-[var(--fn-accent)] font-medium cursor-pointer"
+              >
+                Clear all browser data
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await clearAllBrowserData();
+                    onAllDataCleared();
+                    setConfirmClearAll(false);
+                    setNotice('Cleared all saved runs, cache, and extracted frames.');
+                    await loadAll();
+                  }}
+                  className="text-[11px] text-[var(--fn-accent)] font-medium underline cursor-pointer"
+                >
+                  Confirm clear
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAll(false)}
+                  className="text-[11px] text-[var(--fn-muted)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       {error && (
         <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm">
           {error}
         </div>
       )}
-
-      {backendOnline && loading && (
-        <p className="text-sm text-[var(--fn-muted)]">Loading runs from SQLite...</p>
+      {notice && (
+        <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-4 py-3 text-sm">
+          {notice}
+        </div>
       )}
 
-      {backendOnline && !loading && runs.length === 0 && (
+      {loading && <p className="text-sm text-[var(--fn-muted)]">Loading saved runs...</p>}
+
+      {!loading && browserRuns.length === 0 && serverRuns.length === 0 && (
         <div className="fn-card p-8 text-center space-y-2">
           <p className="fn-serif text-2xl">No runs recorded yet.</p>
           <p className="text-sm text-[var(--fn-muted)]">
-            Sort a folder, extract a video, or render a slideshow and it will appear here automatically.
+            Sort photos, PDFs, or extracted video frames in the Sort or Video tab and they will appear here automatically.
           </p>
         </div>
       )}
 
-      {runs.length > 0 && (
+      {browserRuns.length > 0 && (
         <div className="divide-y divide-[var(--fn-border)] border-t border-b border-[var(--fn-border)]">
-          {runs.map((run) => {
-            const dateStr = new Date(run.created_at * 1000).toLocaleString();
+          {browserRuns.map((run) => {
+            const dateStr = new Date(run.createdAt).toLocaleString();
             const isEditing = editingId === run.id;
             return (
               <article key={run.id} className="py-6 flex flex-col md:flex-row md:items-center gap-5">
                 <div className="flex items-center gap-1.5 shrink-0">
                   {run.thumbnails.length > 0 ? (
-                    run.thumbnails.slice(0, 3).map((thumb) => (
+                    run.thumbnails.slice(0, 3).map((thumb, idx) => (
                       <div
-                        key={thumb}
+                        key={idx}
                         className="w-14 h-16 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden"
                       >
-                        <img
-                          src={mediaUrl(thumb)}
-                          alt=""
-                          loading="lazy"
-                          className="w-full h-full object-cover"
-                        />
+                        <img src={thumb} alt="" className="w-full h-full object-cover" />
                       </div>
                     ))
                   ) : (
                     <div className="w-14 h-16 bg-[var(--fn-surface)] border border-[var(--fn-border)] flex items-center justify-center text-[10px] uppercase text-[var(--fn-muted)]">
-                      {run.run_type}
+                      {run.runType}
                     </div>
                   )}
                 </div>
 
                 <div className="flex-1 min-w-0 space-y-1">
-                  <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)]">
-                    <span className="text-[var(--fn-accent)] font-medium">{run.run_type}</span>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)]">
+                    <span className="text-[var(--fn-accent)] font-medium">{run.runType}</span>
                     <span>·</span>
                     <span className="tabular-nums">{dateStr}</span>
+                    <span>·</span>
+                    <span className="tabular-nums">{formatBytes(run.storageBytes)}</span>
                   </div>
 
                   {isEditing ? (
@@ -150,14 +253,14 @@ export function HistoryView({ health, onReopenRun }: HistoryViewProps) {
                         type="text"
                         value={draftName}
                         onChange={(e) => setDraftName(e.target.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && handleRename(run.id)}
+                        onKeyDown={(e) => e.key === 'Enter' && handleRenameBrowser(run.id)}
                         className="flex-1 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-1 text-sm"
                         autoFocus
                       />
                       <button
                         type="button"
-                        onClick={() => handleRename(run.id)}
-                        className="px-3 py-1 bg-[var(--fn-accent)] text-[#F6F3EE] text-xs font-medium cursor-pointer"
+                        onClick={() => handleRenameBrowser(run.id)}
+                        className="px-3 py-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer"
                       >
                         Save
                       </button>
@@ -173,24 +276,23 @@ export function HistoryView({ health, onReopenRun }: HistoryViewProps) {
                     <h2 className="fn-serif text-2xl font-medium truncate">{run.name}</h2>
                   )}
 
-                  <p className="text-xs text-[var(--fn-muted)] truncate">{run.source_path}</p>
+                  <p className="text-xs text-[var(--fn-muted)] truncate">{run.sourceLabel}</p>
                   <p className="text-xs text-[var(--fn-muted)] tabular-nums pt-0.5">
-                    {run.total_items} items · {run.people_count} people · {run.review_count} Review ·{' '}
-                    {run.no_face_count} No Face
-                    {run.images_per_sec > 0 ? ` · ${run.images_per_sec.toFixed(1)}/s` : ''}
+                    {run.totalItems} items · {run.peopleCount} people · {run.reviewCount} Review ·{' '}
+                    {run.noFaceCount} No Face
+                    {run.imagesPerSec > 0 ? ` · ${run.imagesPerSec.toFixed(1)}/s` : ''}
+                    {run.cacheHits > 0 ? ` · ${run.cacheHits} cached` : ''}
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {run.run_type === 'photos' && (
-                    <button
-                      type="button"
-                      onClick={() => handleReopen(run.id)}
-                      className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
-                    >
-                      Reopen
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleReopenBrowser(run.id)}
+                    className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
+                  >
+                    Reopen
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -198,26 +300,26 @@ export function HistoryView({ health, onReopenRun }: HistoryViewProps) {
                       setDraftName(run.name);
                     }}
                     className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] cursor-pointer"
-                    aria-label="Rename run"
+                    aria-label={`Rename ${run.name}`}
                     title="Rename"
                   >
                     <Pencil className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={() => triggerUrlDownload(runZipUrl(run.id), `facenest_${run.id}.zip`)}
+                    onClick={() => handleDownloadBrowserZip(run.id)}
                     className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] cursor-pointer"
-                    aria-label="Download run results as ZIP"
-                    title="Download ZIP"
+                    aria-label={`Download ${run.name} ZIP`}
+                    title="Download sorted ZIP"
                   >
                     <Download className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleRemove(run.id)}
+                    onClick={() => handleDeleteBrowser(run.id)}
                     className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] hover:text-[var(--fn-accent)] cursor-pointer"
-                    aria-label="Remove from history"
-                    title="Remove from SQLite history"
+                    aria-label={`Remove ${run.name}`}
+                    title="Remove from history"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -226,6 +328,49 @@ export function HistoryView({ health, onReopenRun }: HistoryViewProps) {
             );
           })}
         </div>
+      )}
+
+      {serverRuns.length > 0 && (
+        <section className="space-y-4">
+          <h2 className="fn-serif text-2xl font-medium">Local accelerator runs</h2>
+          <div className="divide-y divide-[var(--fn-border)] border-t border-b border-[var(--fn-border)]">
+            {serverRuns.map((run) => (
+              <article key={run.id} className="py-5 flex flex-col md:flex-row md:items-center gap-4">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {run.thumbnails.slice(0, 3).map((t) => (
+                    <img key={t} src={mediaUrl(t)} alt="" className="w-12 h-14 object-cover border border-[var(--fn-border)]" />
+                  ))}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <p className="fn-serif text-xl truncate">{run.name}</p>
+                  <p className="text-xs text-[var(--fn-muted)] tabular-nums">
+                    {run.total_items} items · {run.people_count} people
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const d = await backendApi.getRun(run.id);
+                      onReopenRun(d.payload as unknown as EngineImportResult, run.id, d.undo_depth ?? 0);
+                    }}
+                    className="px-3 py-1.5 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
+                  >
+                    Reopen
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerUrlDownload(runZipUrl(run.id), `facenest_${run.id}.zip`)}
+                    className="p-2 border border-[var(--fn-border)] cursor-pointer"
+                    aria-label={`Download ${run.name} ZIP`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
       )}
     </div>
   );

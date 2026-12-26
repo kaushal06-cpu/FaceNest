@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   Clock,
   Copy,
@@ -15,23 +15,43 @@ import {
   Users,
 } from 'lucide-react';
 import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
+import {
+  cosineSimilarity,
+  mergeEngineClusters,
+  renameEngineCluster,
+} from '../engine/facenestEngine';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
+import { analyzeSingleImageInBrowser } from '../utils/browserFaceClient';
+import type { StoredBrowserRun } from '../utils/facenestDb';
 import {
   findBrowserDuplicates,
   formatBytes,
   generateBrowserContactSheetPdf,
   isImageFile,
+  renderBrowserSlideshowWebM,
   sanitizeFilename,
   triggerBlobDownload,
   triggerUrlDownload,
   type BrowserDuplicateGroup,
 } from '../utils/browserMedia';
+import {
+  computeBestShots,
+  computeTogetherAlbums,
+  computeVideoTimelines,
+  findBlurryPhotosInResult,
+  hydrateClusterPhotoPaths,
+  type BrowserBestShot,
+  type BrowserPersonTimeline,
+  type BrowserTogetherAlbum,
+} from '../utils/scrfdMath';
 
 interface ExtrasViewProps {
   health: BackendHealth | null;
   activeRunId: string | null;
   activeResult: EngineImportResult | null;
+  activeBrowserRun: StoredBrowserRun | null;
   undoDepth: number;
+  onBrowserRunUpdated: (run: StoredBrowserRun) => void;
   onResultUpdated: (result: EngineImportResult, runId: string, undoDepth: number) => void;
 }
 
@@ -39,56 +59,38 @@ export function ExtrasView({
   health,
   activeRunId,
   activeResult,
+  activeBrowserRun,
   undoDepth,
+  onBrowserRunUpdated,
   onResultUpdated,
 }: ExtrasViewProps) {
   const [selfieFile, setSelfieFile] = useState<File | null>(null);
   const [selfieThreshold, setSelfieThreshold] = useState(0.45);
+  const [searchingSelfie, setSearchingSelfie] = useState(false);
   const [selfieMatches, setSelfieMatches] = useState<
     Array<{ photo_path: string; similarity: number }>
   >([]);
-  const [bestShots, setBestShots] = useState<
-    Array<{
-      cluster_id: string;
-      name: string;
-      best_shot: { photo_path: string; quality_score: number; blur_score: number; det_score: number } | null;
-    }>
-  >([]);
 
+  const [bestShots, setBestShots] = useState<BrowserBestShot[]>([]);
   const [browserDupGroups, setBrowserDupGroups] = useState<BrowserDuplicateGroup[]>([]);
   const [dupCountScanned, setDupCountScanned] = useState(0);
-  const [blurThreshold, setBlurThreshold] = useState(45);
+  const [blurThreshold, setBlurThreshold] = useState(75);
   const [blurry, setBlurry] = useState<Array<{ photo_path: string; blur_score: number }>>([]);
-  const [lastManifest, setLastManifest] = useState<string | null>(null);
+  const [hiddenBlurrySnapshot, setHiddenBlurrySnapshot] = useState<EngineImportResult | null>(null);
 
   const [pdfFiles, setPdfFiles] = useState<File[]>([]);
   const [pdfTitle, setPdfTitle] = useState('FaceNest Contact Sheet');
   const [pdfBusy, setPdfBusy] = useState(false);
 
-  const [togetherAlbums, setTogetherAlbums] = useState<
-    Array<{ album_id: string; title: string; photo_count: number; photo_paths: string[] }>
-  >([]);
-  const [timelineFps, setTimelineFps] = useState(25);
-  const [timelines, setTimelines] = useState<
-    Array<{
-      cluster_id: string;
-      name: string;
-      total_frames_present: number;
-      total_duration_seconds: number;
-      segments: Array<{
-        start_frame: number;
-        end_frame: number;
-        start_seconds: number;
-        end_seconds: number;
-        frame_count: number;
-      }>;
-    }>
-  >([]);
+  const [togetherAlbums, setTogetherAlbums] = useState<BrowserTogetherAlbum[]>([]);
+  const [timelineFps, setTimelineFps] = useState(activeBrowserRun?.videoFps ?? 1);
+  const [timelines, setTimelines] = useState<BrowserPersonTimeline[]>([]);
 
   const [mergeTarget, setMergeTarget] = useState('');
   const [mergeSource, setMergeSource] = useState('');
   const [selectedPersonId, setSelectedPersonId] = useState('');
   const [renameText, setRenameText] = useState('');
+  const [exportingReel, setExportingReel] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -99,6 +101,58 @@ export function ExtrasView({
 
   const backendOnline = Boolean(health?.ok);
   const clusters = activeResult?.clusters ?? [];
+  const hasActiveFaces = Boolean(activeResult && (activeResult.all_faces?.length ?? 0) > 0);
+  const isVideoRun = activeBrowserRun?.runType === 'video' || Boolean(
+    activeResult?.all_faces?.some((f) => /frame_\d+/i.test(f.photo_path))
+  );
+
+  useEffect(() => {
+    if (activeBrowserRun?.videoFps) setTimelineFps(activeBrowserRun.videoFps);
+  }, [activeBrowserRun?.id]);
+
+  // Build Object URL map for activeBrowserRun items inside useEffect (StrictMode-safe)
+  const [itemUrlMap, setItemUrlMap] = useState<Map<string, string>>(() => new Map());
+
+  useEffect(() => {
+    if (!activeBrowserRun) {
+      setItemUrlMap(new Map());
+      return;
+    }
+    const map = new Map<string, string>();
+    for (const it of activeBrowserRun.items) {
+      map.set(it.id, URL.createObjectURL(it.blob));
+    }
+    setItemUrlMap(map);
+    return () => {
+      for (const u of map.values()) URL.revokeObjectURL(u);
+    };
+  }, [activeBrowserRun]);
+
+  const itemById = useMemo(() => {
+    const map = new Map<string, { name: string; blob: Blob; url: string }>();
+    if (!activeBrowserRun) return map;
+    for (const it of activeBrowserRun.items) {
+      map.set(it.id, { name: it.name, blob: it.blob, url: itemUrlMap.get(it.id) ?? '' });
+    }
+    return map;
+  }, [activeBrowserRun, itemUrlMap]);
+
+  const resolveThumbUrl = (pid: string): string => {
+    return itemById.get(pid)?.url || (backendOnline ? mediaUrl(pid) : '');
+  };
+
+  const persistBrowserMutation = (action: string, nextResult: EngineImportResult) => {
+    if (!activeBrowserRun) return;
+    const hydrated: EngineImportResult = {
+      ...nextResult,
+      clusters: hydrateClusterPhotoPaths(nextResult.clusters, nextResult.all_faces ?? []),
+    };
+    onBrowserRunUpdated({
+      ...activeBrowserRun,
+      result: hydrated,
+      undoStack: [...activeBrowserRun.undoStack.slice(-19), { action, result: activeBrowserRun.result }],
+    });
+  };
 
   const handleSelfiePicked = (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0] ?? null;
@@ -106,30 +160,48 @@ export function ExtrasView({
     if (!f) return;
     setError(null);
     setSelfieFile(f);
-    if (!backendOnline || !activeRunId) {
-      setNotice(
-        `Selected selfie "${f.name}". Matching faces requires the local Python backend and a completed sort run.`
-      );
-    }
+    setSelfieMatches([]);
+    setNotice(
+      hasActiveFaces
+        ? `Selected selfie "${f.name}". Tap Search to find matching photos in the active run.`
+        : `Selected selfie "${f.name}". Sort photos first or reopen a run from History to search.`
+    );
   };
 
   const handleSelfieSearch = async () => {
-    if (!selfieFile) {
-      setError('Choose a selfie image first.');
-      return;
-    }
-    if (!backendOnline || !activeRunId) {
-      setError('Selfie face matching requires the local Python backend and an active sort run.');
-      return;
-    }
+    if (!selfieFile || !activeResult) return;
     setError(null);
     setNotice(null);
+    setSearchingSelfie(true);
     try {
-      const res = await backendApi.selfieSearch(activeRunId, selfieFile, selfieThreshold);
-      setSelfieMatches(res.matches);
-      setNotice(res.message ?? `Found ${res.matches.length} matching photo(s).`);
+      if (activeBrowserRun || (activeResult.all_faces?.length ?? 0) > 0) {
+        const res = await analyzeSingleImageInBrowser(selfieFile, 640);
+        if (res.faces.length === 0) {
+          setError('No clear face was detected in that selfie. Try a brighter, front-facing photo.');
+          return;
+        }
+        const queryEmb = res.faces[0].embedding;
+        const bestByPhoto = new Map<string, number>();
+        for (const f of activeResult.all_faces ?? []) {
+          const sim = cosineSimilarity(queryEmb, f.embedding);
+          const prev = bestByPhoto.get(f.photo_path) ?? -1;
+          if (sim > prev) bestByPhoto.set(f.photo_path, sim);
+        }
+        const matches = Array.from(bestByPhoto.entries())
+          .filter(([, sim]) => sim >= selfieThreshold)
+          .sort((a, b) => b[1] - a[1])
+          .map(([photo_path, similarity]) => ({ photo_path, similarity }));
+        setSelfieMatches(matches);
+        setNotice(`Found ${matches.length} matching photo(s) using ${res.provider} in your browser.`);
+      } else if (backendOnline && activeRunId) {
+        const res = await backendApi.selfieSearch(activeRunId, selfieFile, selfieThreshold);
+        setSelfieMatches(res.matches);
+        setNotice(res.message ?? `Found ${res.matches.length} matching photo(s).`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Selfie search failed.');
+    } finally {
+      setSearchingSelfie(false);
     }
   };
 
@@ -146,9 +218,7 @@ export function ExtrasView({
       const groups = await findBrowserDuplicates(images);
       setDupCountScanned(images.length);
       setBrowserDupGroups(groups);
-      setNotice(
-        `Scanned ${images.length} photo(s) in the browser: found ${groups.length} exact duplicate group(s).`
-      );
+      setNotice(`Scanned ${images.length} photo(s): found ${groups.length} exact duplicate group(s).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Duplicate scan failed.');
     }
@@ -168,32 +238,40 @@ export function ExtrasView({
     setNotice('Downloaded duplicate report JSON.');
   };
 
-  const handleMoveBlurry = async () => {
-    if (blurry.length === 0 || !activeResult?.input_dir) return;
-    setError(null);
-    try {
-      const res = await backendApi.cleanupMove(
-        blurry.map((b) => b.photo_path),
-        `${activeResult.input_dir}/_FaceNest_Cleanup_Trash`
-      );
-      setLastManifest(res.manifest_path);
-      setNotice(`Moved ${res.moved_count} blurry photo(s) to reversible Trash folder.`);
-      setBlurry([]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Blur cleanup failed.');
-    }
+  const handleFindBlurry = () => {
+    if (!activeResult) return;
+    const found = findBlurryPhotosInResult(activeResult, blurThreshold);
+    setBlurry(found);
+    setNotice(
+      found.length > 0
+        ? `Found ${found.length} blurry photo(s) below sharpness ${blurThreshold}.`
+        : `No blurry photos found below sharpness ${blurThreshold}.`
+    );
   };
 
-  const handleRestoreCleanup = async () => {
-    if (!lastManifest) return;
-    setError(null);
-    try {
-      const res = await backendApi.cleanupRestore(lastManifest);
-      setNotice(`Restored ${res.restored_count} file(s) back to their original locations.`);
-      setLastManifest(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Restore failed.');
-    }
+  const handleExcludeBlurryFromRun = () => {
+    if (!activeBrowserRun || blurry.length === 0) return;
+    setHiddenBlurrySnapshot(activeBrowserRun.result);
+    const dropSet = new Set(blurry.map((b) => b.photo_path));
+    const filteredFaces = (activeBrowserRun.result.all_faces ?? []).filter((f) => !dropSet.has(f.photo_path));
+    const keptFaceIds = new Set(filteredFaces.map((f) => f.face_id));
+    const nextClusters = activeBrowserRun.result.clusters
+      .map((c) => ({ ...c, face_ids: c.face_ids.filter((id) => keptFaceIds.has(id)) }))
+      .filter((c) => c.face_ids.length > 0);
+    persistBrowserMutation('Exclude blurry photos', {
+      ...activeBrowserRun.result,
+      all_faces: filteredFaces,
+      clusters: nextClusters,
+    });
+    setNotice(`Excluded ${blurry.length} blurry photo(s) from this run view (originals untouched).`);
+    setBlurry([]);
+  };
+
+  const handleRestoreBlurry = () => {
+    if (!activeBrowserRun || !hiddenBlurrySnapshot) return;
+    persistBrowserMutation('Restore blurry photos', hiddenBlurrySnapshot);
+    setHiddenBlurrySnapshot(null);
+    setNotice('Restored excluded blurry photos back into the run.');
   };
 
   const handlePdfFilesPicked = (e: ChangeEvent<HTMLInputElement>) => {
@@ -218,11 +296,38 @@ export function ExtrasView({
     if (pdfFiles.length > 0) {
       setPdfBusy(true);
       try {
-        const out = await generateBrowserContactSheetPdf(pdfFiles, pdfTitle.trim() || 'FaceNest Contact Sheet', 4, 5);
+        const items = pdfFiles.map((f) => ({ name: f.name, blob: f }));
+        const out = await generateBrowserContactSheetPdf(items, pdfTitle.trim() || 'FaceNest Contact Sheet', 4, 5);
         triggerBlobDownload(out.blob, safeName);
-        setNotice(`Generated & downloaded ${out.pages}-page PDF (${out.imageCount} images) right in the browser.`);
+        setNotice(`Generated & downloaded ${out.pages}-page PDF (${out.imageCount} images).`);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Browser PDF generation failed.');
+        setError(err instanceof Error ? err.message : 'PDF generation failed.');
+      } finally {
+        setPdfBusy(false);
+      }
+      return;
+    }
+
+    if (activeBrowserRun) {
+      const targetIds = selectedPersonId
+        ? activeBrowserRun.result.clusters.find((c) => c.cluster_id === selectedPersonId)?.photo_paths ?? []
+        : activeBrowserRun.items.map((it) => it.id);
+      const items = targetIds
+        .slice(0, 120)
+        .map((id) => itemById.get(id))
+        .filter((v): v is { name: string; blob: Blob; url: string } => Boolean(v))
+        .map((v) => ({ name: v.name, blob: v.blob }));
+      if (items.length === 0) {
+        setError('No photos found in this run to export.');
+        return;
+      }
+      setPdfBusy(true);
+      try {
+        const out = await generateBrowserContactSheetPdf(items, pdfTitle.trim() || 'FaceNest Contact Sheet', 4, 5);
+        triggerBlobDownload(out.blob, safeName);
+        setNotice(`Generated & downloaded ${out.pages}-page PDF (${out.imageCount} images) from active run.`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'PDF generation failed.');
       } finally {
         setPdfBusy(false);
       }
@@ -233,16 +338,11 @@ export function ExtrasView({
       const imagePaths = selectedPersonId
         ? activeResult.clusters.find((x) => x.cluster_id === selectedPersonId)?.photo_paths ?? []
         : activeResult.clusters.flatMap((c) => c.photo_paths ?? []).slice(0, 200);
-      if (imagePaths.length === 0) {
-        setError('No images available. Use Choose photos for PDF first.');
-        return;
-      }
       setPdfBusy(true);
       try {
-        const savePath = `${activeResult.output_dir}/${safeName}`;
         const out = await backendApi.contactSheetPdf({
           image_paths: imagePaths,
-          output_path: savePath,
+          output_path: `${activeResult.output_dir}/${safeName}`,
           title: pdfTitle.trim() || 'FaceNest Contact Sheet',
           cols: 4,
           rows: 5,
@@ -250,29 +350,89 @@ export function ExtrasView({
         triggerUrlDownload(mediaDownloadUrl(out.output_path), safeName);
         setNotice(`Downloaded ${out.pages}-page PDF (${out.image_count} images).`);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Backend PDF generation failed.');
+        setError(err instanceof Error ? err.message : 'PDF generation failed.');
       } finally {
         setPdfBusy(false);
+      }
+    }
+  };
+
+  const handleHighlightVideo = async () => {
+    if (!activeResult || clusters.length === 0) return;
+    setError(null);
+    setNotice(null);
+    const targetId = selectedPersonId || clusters[0].cluster_id;
+    const cluster = clusters.find((c) => c.cluster_id === targetId);
+    if (!cluster) return;
+
+    if (activeBrowserRun) {
+      const blobs = (cluster.photo_paths ?? [])
+        .map((pid) => itemById.get(pid)?.blob)
+        .filter((b): b is Blob => Boolean(b));
+      if (blobs.length === 0) {
+        setError(`No stored photos found for ${cluster.name}.`);
+        return;
+      }
+      setExportingReel(true);
+      try {
+        const out = await renderBrowserSlideshowWebM(blobs.slice(0, 60), {
+          secondsPerImage: 1.6,
+          fadeSeconds: 0.35,
+          resolution: '720p',
+        });
+        const fname = `${sanitizeFilename(cluster.name)}_highlight.webm`;
+        triggerBlobDownload(out.blob, fname);
+        setNotice(`Exported & downloaded highlight reel: ${fname} (${out.durationSeconds}s).`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Highlight reel export failed.');
+      } finally {
+        setExportingReel(false);
       }
       return;
     }
 
-    setError('Click "Choose photos for PDF" first to build a downloadable contact sheet in the browser.');
+    if (backendOnline && activeRunId) {
+      try {
+        const out = await backendApi.exportPersonVideo(activeRunId, targetId, {
+          resolution: '1080p',
+          seconds_per_image: 1.8,
+          fade_seconds: 0.35,
+        });
+        const fname = `${sanitizeFilename(cluster.name)}_highlight.mp4`;
+        triggerUrlDownload(mediaDownloadUrl(out.output_path), fname);
+        setNotice(`Downloaded highlight video: ${fname}`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Highlight video export failed.');
+      }
+    }
   };
 
   const handleUndo = async () => {
-    if (!activeRunId) return;
-    setError(null);
-    try {
-      const res = await backendApi.undoRun(activeRunId);
-      if (res.ok && res.payload) {
-        onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth ?? 0);
-        setNotice(`Undid: ${res.undone_action ?? 'last action'}`);
+    if (activeBrowserRun && activeBrowserRun.undoStack.length > 0) {
+      const stack = [...activeBrowserRun.undoStack];
+      const prev = stack.pop()!;
+      onBrowserRunUpdated({
+        ...activeBrowserRun,
+        result: prev.result,
+        undoStack: stack,
+      });
+      setNotice(`Undid: ${prev.action}`);
+      return;
+    }
+    if (activeRunId && backendOnline) {
+      try {
+        const res = await backendApi.undoRun(activeRunId);
+        if (res.ok && res.payload) {
+          onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth ?? 0);
+          setNotice(`Undid: ${res.undone_action ?? 'last action'}`);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Undo failed.');
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Undo failed.');
     }
   };
+
+  const noRunReason = 'Sort a photo folder first or reopen a saved run from History.';
 
   return (
     <div className="space-y-10">
@@ -329,20 +489,20 @@ export function ExtrasView({
             Find, clean, print, and curate.
           </h1>
           <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-            Exact duplicate detection (SHA-256) and Contact Sheet PDFs run right in your browser with downloads. Face-embedding tools (selfie match, best shots, together albums, video timelines, highlight reels) use the local Python backend.
+            Every tool runs directly inside your browser — including selfie search, blur &amp; duplicate detection, Contact Sheet PDFs, together albums, timelines, and highlight reels — even on runs reopened from History.
           </p>
         </div>
         <div className="flex flex-wrap gap-2 self-start">
-          {lastManifest && backendOnline && (
+          {hiddenBlurrySnapshot && activeBrowserRun && (
             <button
               type="button"
-              onClick={handleRestoreCleanup}
+              onClick={handleRestoreBlurry}
               className="px-3.5 py-2 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <RotateCcw className="w-3.5 h-3.5" /> Restore trashed files
+              <RotateCcw className="w-3.5 h-3.5" /> Restore blurry photos
             </button>
           )}
-          {activeRunId && backendOnline && undoDepth > 0 && (
+          {undoDepth > 0 && (
             <button
               type="button"
               onClick={handleUndo}
@@ -387,8 +547,8 @@ export function ExtrasView({
               <span className="text-[var(--fn-muted)]">Match</span>
               <input
                 type="range"
-                min={0.3}
-                max={0.8}
+                min={0.25}
+                max={0.85}
                 step={0.01}
                 value={selfieThreshold}
                 onChange={(e) => setSelfieThreshold(Number(e.target.value))}
@@ -398,23 +558,23 @@ export function ExtrasView({
             </div>
             <button
               type="button"
-              disabled={!backendOnline || !activeRunId || !selfieFile}
+              disabled={!selfieFile || !hasActiveFaces || searchingSelfie}
               onClick={handleSelfieSearch}
-              className="px-4 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium disabled:opacity-40 cursor-pointer"
+              className="px-4 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
             >
-              Search
+              {searchingSelfie ? 'Matching...' : 'Search'}
             </button>
           </div>
-          {!backendOnline && (
+          {(!selfieFile || !hasActiveFaces) && (
             <p className="text-[11px] text-[var(--fn-muted)]">
-              Face matching requires the local Python backend and a sorted run.
+              {!hasActiveFaces ? noRunReason : 'Choose a selfie image above to search.'}
             </p>
           )}
           {selfieMatches.length > 0 && (
             <div className="grid grid-cols-4 gap-2 pt-2">
-              {selfieMatches.slice(0, 8).map((m) => (
+              {selfieMatches.slice(0, 12).map((m) => (
                 <div key={m.photo_path} className="border border-[var(--fn-border)] p-1">
-                  <img src={mediaUrl(m.photo_path)} alt="" className="aspect-square object-cover w-full" />
+                  <img src={resolveThumbUrl(m.photo_path)} alt="" className="aspect-square object-cover w-full" />
                   <p className="text-[10px] tabular-nums text-center mt-1">{(m.similarity * 100).toFixed(0)}%</p>
                 </div>
               ))}
@@ -422,7 +582,7 @@ export function ExtrasView({
           )}
         </section>
 
-        {/* Duplicate & Blur Cleanup (works in browser via SHA-256!) */}
+        {/* Duplicate & Blur Finder */}
         <section className="fn-card p-6 space-y-4">
           <div className="flex items-center gap-2">
             <Copy className="w-4 h-4 text-[var(--fn-accent)]" />
@@ -444,7 +604,7 @@ export function ExtrasView({
               <Images className="w-3.5 h-3.5" /> Choose photos
             </button>
           </div>
-          <div className="flex items-center gap-2 text-xs pt-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs pt-1">
             <span className="text-[var(--fn-muted)]">Blur &lt;</span>
             <input
               type="number"
@@ -454,20 +614,15 @@ export function ExtrasView({
             />
             <button
               type="button"
-              disabled={!backendOnline || !activeRunId}
-              onClick={async () => {
-                if (!activeRunId) return;
-                try {
-                  const res = await backendApi.blurryItems(activeRunId, blurThreshold);
-                  setBlurry(res.blurry);
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : 'Could not scan blurry photos.');
-                }
-              }}
-              className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
+              disabled={!hasActiveFaces}
+              onClick={handleFindBlurry}
+              className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
             >
               Find blurry
             </button>
+            {!hasActiveFaces && (
+              <span className="text-[11px] text-[var(--fn-muted)]">{noRunReason}</span>
+            )}
           </div>
 
           {dupCountScanned > 0 && (
@@ -502,19 +657,21 @@ export function ExtrasView({
             <div className="space-y-2 text-xs border-t border-[var(--fn-border)] pt-3">
               <div className="flex items-center justify-between">
                 <span className="font-medium">{blurry.length} blurry photo(s)</span>
-                <button
-                  type="button"
-                  onClick={handleMoveBlurry}
-                  className="text-[var(--fn-accent)] inline-flex items-center gap-1 font-medium cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> Move blurry to Trash
-                </button>
+                {activeBrowserRun && (
+                  <button
+                    type="button"
+                    onClick={handleExcludeBlurryFromRun}
+                    className="text-[var(--fn-accent)] inline-flex items-center gap-1 font-medium cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Exclude from run view
+                  </button>
+                )}
               </div>
             </div>
           )}
         </section>
 
-        {/* Contact Sheet PDF (works directly in browser with download!) */}
+        {/* Best Shots & Contact Sheet PDF */}
         <section className="fn-card p-6 space-y-4">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[var(--fn-accent)]" />
@@ -530,24 +687,26 @@ export function ExtrasView({
             </button>
             <button
               type="button"
-              disabled={!backendOnline || !activeRunId}
-              onClick={async () => {
-                if (!activeRunId) return;
-                try {
-                  const res = await backendApi.bestShots(activeRunId);
-                  setBestShots(res.best_shots);
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : 'Best shots failed.');
-                }
+              disabled={!hasActiveFaces}
+              onClick={() => {
+                if (!activeResult) return;
+                const ranked = computeBestShots(activeResult);
+                setBestShots(ranked);
+                setNotice(`Ranked best shot for ${ranked.length} person(s).`);
               }}
-              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
+              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
             >
               Rank best shots
             </button>
           </div>
+          {!hasActiveFaces && (
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              Rank best shots needs an active sorted run. Contact Sheet PDF works anytime with picked photos.
+            </p>
+          )}
           {pdfFiles.length > 0 && (
             <p className="text-xs text-[var(--fn-muted)] tabular-nums">
-              {pdfFiles.length} photo(s) ready for browser PDF export.
+              {pdfFiles.length} picked photo(s) ready for PDF export.
             </p>
           )}
           <div className="flex flex-wrap gap-2">
@@ -560,35 +719,33 @@ export function ExtrasView({
             />
             <button
               type="button"
-              disabled={pdfBusy || (pdfFiles.length === 0 && !(backendOnline && activeResult))}
+              disabled={pdfBusy || (pdfFiles.length === 0 && !activeResult)}
               onClick={handleContactSheetPdf}
-              className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
             >
               <FileText className="w-3.5 h-3.5" /> {pdfBusy ? 'Building PDF...' : 'Download PDF'}
             </button>
           </div>
           {bestShots.length > 0 && (
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
-              {bestShots.map((b) =>
-                b.best_shot ? (
-                  <div key={b.cluster_id} className="border border-[var(--fn-border)] p-1">
-                    <img
-                      src={mediaUrl(b.best_shot.photo_path)}
-                      alt={b.name}
-                      className="aspect-[4/5] object-cover w-full"
-                    />
-                    <p className="text-[11px] font-medium truncate mt-1">{b.name}</p>
-                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
-                      Score {b.best_shot.quality_score.toFixed(2)}
-                    </p>
-                  </div>
-                ) : null
-              )}
+              {bestShots.map((b) => (
+                <div key={b.cluster_id} className="border border-[var(--fn-border)] p-1">
+                  <img
+                    src={resolveThumbUrl(b.photo_path)}
+                    alt={b.name}
+                    className="aspect-[4/5] object-cover w-full"
+                  />
+                  <p className="text-[11px] font-medium truncate mt-1">{b.name}</p>
+                  <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                    Score {b.quality_score.toFixed(2)}
+                  </p>
+                </div>
+              ))}
             </div>
           )}
         </section>
 
-        {/* Who Appears Together Albums */}
+        {/* Who Appears Together */}
         <section className="fn-card p-6 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -597,24 +754,23 @@ export function ExtrasView({
             </div>
             <button
               type="button"
-              disabled={!backendOnline || !activeRunId}
-              onClick={async () => {
-                if (!activeRunId) return;
-                try {
-                  const res = await backendApi.togetherAlbums(activeRunId);
-                  setTogetherAlbums(res.albums);
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : 'Failed to build albums.');
-                }
+              disabled={!hasActiveFaces}
+              onClick={() => {
+                if (!activeResult) return;
+                const albums = computeTogetherAlbums(activeResult);
+                setTogetherAlbums(albums);
+                setNotice(`Found ${albums.length} shared pair album(s).`);
               }}
-              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
+              className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
             >
               Build albums
             </button>
           </div>
           {togetherAlbums.length === 0 ? (
             <p className="text-xs text-[var(--fn-muted)]">
-              Groups photos containing two or more people into shared pair albums (requires Python backend sort run).
+              {hasActiveFaces
+                ? 'Tap Build albums to find photos containing two or more people together.'
+                : noRunReason}
             </p>
           ) : (
             <div className="grid grid-cols-2 gap-3 max-h-60 overflow-y-auto">
@@ -622,7 +778,7 @@ export function ExtrasView({
                 <div key={alb.album_id} className="border border-[var(--fn-border)] p-2">
                   {alb.photo_paths[0] && (
                     <img
-                      src={mediaUrl(alb.photo_paths[0])}
+                      src={resolveThumbUrl(alb.photo_paths[0])}
                       alt={alb.title}
                       className="aspect-video object-cover w-full mb-1.5"
                     />
@@ -646,25 +802,23 @@ export function ExtrasView({
               <input
                 type="number"
                 value={timelineFps}
-                min={1}
+                min={0.1}
                 max={120}
-                onChange={(e) => setTimelineFps(Number(e.target.value))}
-                className="w-14 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1 text-xs tabular-nums"
+                step={0.1}
+                onChange={(e) => setTimelineFps(Math.max(0.1, Number(e.target.value) || 1))}
+                className="w-16 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1 text-xs tabular-nums"
                 aria-label="Video FPS"
               />
               <button
                 type="button"
-                disabled={!backendOnline || !activeRunId}
-                onClick={async () => {
-                  if (!activeRunId) return;
-                  try {
-                    const res = await backendApi.personTimeline(activeRunId, timelineFps);
-                    setTimelines(res.timelines);
-                  } catch (err) {
-                    setError(err instanceof Error ? err.message : 'Timeline failed.');
-                  }
+                disabled={!hasActiveFaces || !isVideoRun}
+                onClick={() => {
+                  if (!activeResult) return;
+                  const res = computeVideoTimelines(activeResult, timelineFps);
+                  setTimelines(res);
+                  setNotice(`Computed timestamp ranges for ${res.length} person(s).`);
                 }}
-                className="px-3.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer"
+                className="px-3.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
               >
                 Compute
               </button>
@@ -672,7 +826,9 @@ export function ExtrasView({
           </div>
           {timelines.length === 0 ? (
             <p className="text-xs text-[var(--fn-muted)]">
-              Shows timestamp ranges when each person appears in a sorted video run (requires Python backend).
+              {!hasActiveFaces || !isVideoRun
+                ? 'Extract & sort a video in the Video tab (or reopen a video run from History) to compute timelines.'
+                : 'Shows timestamp ranges when each person appears in the sorted video run.'}
             </p>
           ) : (
             <div className="space-y-3 max-h-56 overflow-y-auto text-xs">
@@ -693,7 +849,7 @@ export function ExtrasView({
           )}
         </section>
 
-        {/* Merge / Rename / One-person highlight video */}
+        {/* Merge, Rename & Highlight Video */}
         <section className="fn-card p-6 space-y-4">
           <div className="flex items-center gap-2">
             <GitMerge className="w-4 h-4 text-[var(--fn-accent)]" />
@@ -722,19 +878,23 @@ export function ExtrasView({
             />
             <button
               type="button"
-              disabled={!backendOnline || !activeRunId || !selectedPersonId || !renameText.trim()}
+              disabled={!activeResult || !selectedPersonId || !renameText.trim()}
               onClick={async () => {
-                if (!activeRunId || !selectedPersonId) return;
-                try {
+                if (!selectedPersonId || !activeResult) return;
+                if (activeBrowserRun) {
+                  persistBrowserMutation(
+                    `Rename to ${renameText.trim()}`,
+                    renameEngineCluster(activeBrowserRun.result, selectedPersonId, renameText.trim())
+                  );
+                  setRenameText('');
+                  setNotice('Renamed person and saved to History.');
+                } else if (backendOnline && activeRunId) {
                   const res = await backendApi.renameCluster(activeRunId, selectedPersonId, renameText.trim());
                   onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
                   setRenameText('');
-                  setNotice('Renamed person.');
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : 'Rename failed.');
                 }
               }}
-              className="px-3 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] font-medium disabled:opacity-40 cursor-pointer"
+              className="px-3 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
             >
               Rename
             </button>
@@ -767,18 +927,21 @@ export function ExtrasView({
             </select>
             <button
               type="button"
-              disabled={!backendOnline || !activeRunId || !mergeTarget || !mergeSource}
+              disabled={!activeResult || !mergeTarget || !mergeSource || mergeTarget === mergeSource}
               onClick={async () => {
-                if (!activeRunId) return;
-                try {
+                if (!activeResult) return;
+                if (activeBrowserRun) {
+                  persistBrowserMutation(
+                    'Merge people',
+                    mergeEngineClusters(activeBrowserRun.result, mergeTarget, mergeSource)
+                  );
+                  setNotice('Merged people and saved to History.');
+                } else if (backendOnline && activeRunId) {
                   const res = await backendApi.mergeClusters(activeRunId, mergeTarget, mergeSource);
                   onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
-                  setNotice('Merged people.');
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : 'Merge failed.');
                 }
               }}
-              className="px-3 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] font-medium disabled:opacity-40 cursor-pointer"
+              className="px-3 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
             >
               Merge
             </button>
@@ -786,28 +949,16 @@ export function ExtrasView({
 
           <button
             type="button"
-            disabled={!backendOnline || !activeRunId || clusters.length === 0}
-            onClick={async () => {
-              if (!activeRunId || clusters.length === 0) return;
-              setError(null);
-              try {
-                const target = selectedPersonId || clusters[0].cluster_id;
-                const out = await backendApi.exportPersonVideo(activeRunId, target, {
-                  resolution: '1080p',
-                  seconds_per_image: 1.8,
-                  fade_seconds: 0.35,
-                });
-                const fname = `${sanitizeFilename(target)}_highlight.mp4`;
-                triggerUrlDownload(mediaDownloadUrl(out.output_path), fname);
-                setNotice(`Downloaded highlight video: ${fname}`);
-              } catch (err) {
-                setError(err instanceof Error ? err.message : 'Highlight video export failed.');
-              }
-            }}
-            className="w-full py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
+            disabled={!activeResult || clusters.length === 0 || exportingReel}
+            onClick={handleHighlightVideo}
+            className="w-full py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
           >
-            <Film className="w-3.5 h-3.5" /> Download one-person highlight video
+            <Film className="w-3.5 h-3.5" />
+            {exportingReel ? 'Rendering highlight reel...' : 'Download one-person highlight video'}
           </button>
+          {clusters.length === 0 && (
+            <p className="text-[11px] text-[var(--fn-muted)]">{noRunReason}</p>
+          )}
         </section>
       </div>
     </div>

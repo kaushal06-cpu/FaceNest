@@ -1,0 +1,550 @@
+import type { EngineFaceObservation, EngineImportResult, EnginePersonCluster } from '../types/facenest';
+
+/**
+ * Canonical 112x112 5-point ArcFace reference landmarks
+ * (left eye, right eye, nose tip, left mouth corner, right mouth corner).
+ */
+export const ARCFACE_TEMPLATE_112: ReadonlyArray<[number, number]> = [
+  [38.2946, 51.6963],
+  [73.5318, 51.5014],
+  [56.0252, 71.7366],
+  [41.5493, 92.3655],
+  [70.7299, 92.2041],
+];
+
+export interface ScrfdDetection {
+  bbox: [number, number, number, number]; // [x1, y1, x2, y2] in original image px
+  score: number;
+  landmarks5: Array<[number, number]>;
+}
+
+export interface ScrfdStrideOutput {
+  stride: number;
+  scores: Float32Array;
+  bboxes: Float32Array;
+  kps: Float32Array;
+}
+
+export interface Affine2x3 {
+  a: number;
+  b: number;
+  tx: number;
+  c: number;
+  d: number;
+  ty: number;
+}
+
+function iou(a: [number, number, number, number], b: [number, number, number, number]): number {
+  const x1 = Math.max(a[0], b[0]);
+  const y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[2], b[2]);
+  const y2 = Math.min(a[3], b[3]);
+  const w = Math.max(0, x2 - x1);
+  const h = Math.max(0, y2 - y1);
+  const inter = w * h;
+  if (inter <= 0) return 0;
+  const areaA = Math.max(0, a[2] - a[0]) * Math.max(0, a[3] - a[1]);
+  const areaB = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+  return inter / Math.max(1e-6, areaA + areaB - inter);
+}
+
+export function nmsDetections(dets: ScrfdDetection[], iouThreshold = 0.4): ScrfdDetection[] {
+  const sorted = [...dets].sort((a, b) => b.score - a.score);
+  const keep: ScrfdDetection[] = [];
+  for (const det of sorted) {
+    let suppressed = false;
+    for (const kept of keep) {
+      if (iou(det.bbox, kept.bbox) > iouThreshold) {
+        suppressed = true;
+        break;
+      }
+    }
+    if (!suppressed) keep.push(det);
+  }
+  return keep;
+}
+
+/**
+ * Decodes InsightFace SCRFD 3-stride outputs (strides 8, 16, 32 with 2 anchors per cell)
+ * back to original image pixel coordinates.
+ */
+export function decodeScrfdStrides(
+  strideOutputs: ScrfdStrideOutput[],
+  inputSize: number,
+  detScale: number,
+  scoreThreshold = 0.45,
+  nmsThreshold = 0.4,
+  padX = 0,
+  padY = 0,
+  numAnchors = 2
+): ScrfdDetection[] {
+  const candidates: ScrfdDetection[] = [];
+  const safeScale = detScale > 1e-6 ? detScale : 1;
+
+  for (const out of strideOutputs) {
+    const { stride, scores, bboxes, kps } = out;
+    const featW = Math.floor(inputSize / stride);
+    const featH = Math.floor(inputSize / stride);
+    const totalAnchors = featH * featW * numAnchors;
+
+    for (let idx = 0; idx < totalAnchors && idx < scores.length; idx++) {
+      const score = scores[idx];
+      if (score < scoreThreshold) continue;
+
+      const cellIdx = Math.floor(idx / numAnchors);
+      const y = Math.floor(cellIdx / featW);
+      const x = cellIdx % featW;
+      const cx = x * stride;
+      const cy = y * stride;
+
+      const bOff = idx * 4;
+      const x1 = (cx - bboxes[bOff] * stride - padX) / safeScale;
+      const y1 = (cy - bboxes[bOff + 1] * stride - padY) / safeScale;
+      const x2 = (cx + bboxes[bOff + 2] * stride - padX) / safeScale;
+      const y2 = (cy + bboxes[bOff + 3] * stride - padY) / safeScale;
+
+      if (x2 <= x1 || y2 <= y1) continue;
+
+      const kOff = idx * 10;
+      const landmarks5: Array<[number, number]> = [];
+      for (let k = 0; k < 5; k++) {
+        const kx = (cx + kps[kOff + k * 2] * stride - padX) / safeScale;
+        const ky = (cy + kps[kOff + k * 2 + 1] * stride - padY) / safeScale;
+        landmarks5.push([kx, ky]);
+      }
+
+      candidates.push({
+        bbox: [x1, y1, x2, y2],
+        score,
+        landmarks5,
+      });
+    }
+  }
+
+  return nmsDetections(candidates, nmsThreshold);
+}
+
+/**
+ * Closed-form 2D Umeyama similarity transform mapping src -> dst:
+ *   x' = a*x + b*y + tx
+ *   y' = c*x + d*y + ty
+ * where a = d = s*cos(theta), c = -b = s*sin(theta).
+ */
+export function estimateSimilarityTransform(
+  src: ReadonlyArray<[number, number]>,
+  dst: ReadonlyArray<[number, number]> = ARCFACE_TEMPLATE_112
+): Affine2x3 {
+  const n = Math.min(src.length, dst.length);
+  if (n === 0) return { a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 };
+
+  let smx = 0;
+  let smy = 0;
+  let dmx = 0;
+  let dmy = 0;
+  for (let i = 0; i < n; i++) {
+    smx += src[i][0];
+    smy += src[i][1];
+    dmx += dst[i][0];
+    dmy += dst[i][1];
+  }
+  smx /= n;
+  smy /= n;
+  dmx /= n;
+  dmy /= n;
+
+  let varSrc = 0;
+  let dotCos = 0;
+  let dotSin = 0;
+  for (let i = 0; i < n; i++) {
+    const sx = src[i][0] - smx;
+    const sy = src[i][1] - smy;
+    const dx = dst[i][0] - dmx;
+    const dy = dst[i][1] - dmy;
+    varSrc += sx * sx + sy * sy;
+    dotCos += sx * dx + sy * dy;
+    dotSin += sx * dy - sy * dx;
+  }
+
+  if (varSrc < 1e-8) return { a: 1, b: 0, tx: dmx - smx, c: 0, d: 1, ty: dmy - smy };
+
+  const a = dotCos / varSrc;
+  const c = dotSin / varSrc;
+  const b = -c;
+  const d = a;
+  const tx = dmx - (a * smx + b * smy);
+  const ty = dmy - (c * smx + d * smy);
+  return { a, b, tx, c, d, ty };
+}
+
+export function invertAffine2x3(m: Affine2x3): Affine2x3 {
+  const det = m.a * m.d - m.b * m.c;
+  if (Math.abs(det) < 1e-10) return { a: 1, b: 0, tx: 0, c: 0, d: 1, ty: 0 };
+  const inv = 1 / det;
+  const a = m.d * inv;
+  const b = -m.b * inv;
+  const c = -m.c * inv;
+  const d = m.a * inv;
+  const tx = -(a * m.tx + b * m.ty);
+  const ty = -(c * m.tx + d * m.ty);
+  return { a, b, tx, c, d, ty };
+}
+
+/**
+ * Warps a 112x112 RGB aligned face crop using bilinear interpolation from RGBA pixels.
+ */
+export function warpAlignedFace112(
+  rgba: Uint8ClampedArray | Uint8Array,
+  srcW: number,
+  srcH: number,
+  landmarks5: ReadonlyArray<[number, number]>
+): Uint8ClampedArray {
+  const forward = estimateSimilarityTransform(landmarks5, ARCFACE_TEMPLATE_112);
+  const inv = invertAffine2x3(forward);
+  const out = new Uint8ClampedArray(112 * 112 * 4);
+
+  for (let y = 0; y < 112; y++) {
+    for (let x = 0; x < 112; x++) {
+      const sx = inv.a * x + inv.b * y + inv.tx;
+      const sy = inv.c * x + inv.d * y + inv.ty;
+      const oIdx = (y * 112 + x) * 4;
+      if (sx < 0 || sy < 0 || sx >= srcW - 1 || sy >= srcH - 1) {
+        out[oIdx] = 0;
+        out[oIdx + 1] = 0;
+        out[oIdx + 2] = 0;
+        out[oIdx + 3] = 255;
+        continue;
+      }
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const fx = sx - x0;
+      const fy = sy - y0;
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = i00 + 4;
+      const i01 = i00 + srcW * 4;
+      const i11 = i01 + 4;
+
+      out[oIdx] = Math.round(rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11);
+      out[oIdx + 1] = Math.round(rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11);
+      out[oIdx + 2] = Math.round(rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11);
+      out[oIdx + 3] = 255;
+    }
+  }
+  return out;
+}
+
+export function l2NormalizeFloat32(vec: Float32Array | number[]): number[] {
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) sumSq += vec[i] * vec[i];
+  const norm = Math.sqrt(sumSq);
+  const out = new Array<number>(vec.length);
+  if (norm < 1e-12) {
+    out.fill(0);
+    return out;
+  }
+  for (let i = 0; i < vec.length; i++) out[i] = vec[i] / norm;
+  return out;
+}
+
+export interface UploadCategoryStats {
+  images: { files: File[]; count: number; bytes: number };
+  videos: { files: File[]; count: number; bytes: number };
+  pdfs: { files: File[]; count: number; bytes: number };
+  unsupported: { files: File[]; count: number; bytes: number };
+  totalCount: number;
+  totalBytes: number;
+}
+
+const IMG_EXT_RE = /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i;
+const VID_EXT_RE = /\.(mp4|mov|avi|mkv|webm|m4v|3gp)$/i;
+const PDF_EXT_RE = /\.pdf$/i;
+
+export function classifyUploadedFiles(files: ReadonlyArray<File>): UploadCategoryStats {
+  const res: UploadCategoryStats = {
+    images: { files: [], count: 0, bytes: 0 },
+    videos: { files: [], count: 0, bytes: 0 },
+    pdfs: { files: [], count: 0, bytes: 0 },
+    unsupported: { files: [], count: 0, bytes: 0 },
+    totalCount: 0,
+    totalBytes: 0,
+  };
+  for (const f of files) {
+    const size = f.size || 0;
+    res.totalCount += 1;
+    res.totalBytes += size;
+    if (f.type === 'application/pdf' || PDF_EXT_RE.test(f.name)) {
+      res.pdfs.files.push(f);
+      res.pdfs.count += 1;
+      res.pdfs.bytes += size;
+    } else if (f.type.startsWith('image/') || IMG_EXT_RE.test(f.name)) {
+      res.images.files.push(f);
+      res.images.count += 1;
+      res.images.bytes += size;
+    } else if (f.type.startsWith('video/') || VID_EXT_RE.test(f.name)) {
+      res.videos.files.push(f);
+      res.videos.count += 1;
+      res.videos.bytes += size;
+    } else {
+      res.unsupported.files.push(f);
+      res.unsupported.count += 1;
+      res.unsupported.bytes += size;
+    }
+  }
+  return res;
+}
+
+export function estimateVideoFrameCount(
+  durationSeconds: number,
+  mode: 'fps' | 'every',
+  fps: number,
+  detectedSourceFps = 30
+): number {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return 0;
+  if (mode === 'every') {
+    const safeSrc = Number.isFinite(detectedSourceFps) && detectedSourceFps > 0 ? detectedSourceFps : 30;
+    return Math.max(1, Math.round(durationSeconds * safeSrc));
+  }
+  const safeFps = Math.max(0.05, Math.min(60, fps));
+  return Math.max(1, Math.floor(durationSeconds * safeFps) + 1);
+}
+
+export function formatDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return '—';
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  if (m > 0) return `${m}m ${String(s).padStart(2, '0')}s`;
+  return `${s}s`;
+}
+
+export interface BrowserBestShot {
+  cluster_id: string;
+  name: string;
+  photo_path: string;
+  quality_score: number;
+  blur_score: number;
+  det_score: number;
+}
+
+export function computeBestShots(result: EngineImportResult): BrowserBestShot[] {
+  const faceMap = new Map<string, EngineFaceObservation>();
+  for (const f of result.all_faces ?? []) faceMap.set(f.face_id, f);
+
+  const out: BrowserBestShot[] = [];
+  for (const cluster of result.clusters) {
+    let best: EngineFaceObservation | null = null;
+    let bestScore = -1;
+    for (const fid of cluster.face_ids) {
+      const f = faceMap.get(fid);
+      if (!f) continue;
+      const sharpNorm = Math.min(1, f.blur_score / 250);
+      const sizeNorm = Math.min(1, f.face_size_px / 220);
+      const q = 0.45 * sharpNorm + 0.35 * f.det_score + 0.20 * sizeNorm;
+      if (q > bestScore) {
+        bestScore = q;
+        best = f;
+      }
+    }
+    if (best) {
+      out.push({
+        cluster_id: cluster.cluster_id,
+        name: cluster.name,
+        photo_path: best.photo_path,
+        quality_score: Number(bestScore.toFixed(3)),
+        blur_score: best.blur_score,
+        det_score: best.det_score,
+      });
+    }
+  }
+  return out;
+}
+
+export interface BrowserTogetherAlbum {
+  album_id: string;
+  title: string;
+  photo_count: number;
+  photo_paths: string[];
+}
+
+export function computeTogetherAlbums(result: EngineImportResult): BrowserTogetherAlbum[] {
+  const photoToClusters = new Map<string, Set<string>>();
+  const faceMap = new Map<string, EngineFaceObservation>();
+  for (const f of result.all_faces ?? []) faceMap.set(f.face_id, f);
+
+  const nameMap = new Map<string, string>();
+  for (const c of result.clusters) {
+    nameMap.set(c.cluster_id, c.name);
+    for (const fid of c.face_ids) {
+      const f = faceMap.get(fid);
+      if (!f) continue;
+      const set = photoToClusters.get(f.photo_path) ?? new Set<string>();
+      set.add(c.cluster_id);
+      photoToClusters.set(f.photo_path, set);
+    }
+  }
+
+  const pairMap = new Map<string, { ids: [string, string]; photos: string[] }>();
+  for (const [photoPath, set] of photoToClusters.entries()) {
+    const arr = Array.from(set).sort();
+    for (let i = 0; i < arr.length; i++) {
+      for (let j = i + 1; j < arr.length; j++) {
+        const key = `${arr[i]}__${arr[j]}`;
+        const entry = pairMap.get(key) ?? { ids: [arr[i], arr[j]], photos: [] };
+        entry.photos.push(photoPath);
+        pairMap.set(key, entry);
+      }
+    }
+  }
+
+  return Array.from(pairMap.entries())
+    .map(([key, v]) => ({
+      album_id: key,
+      title: `${nameMap.get(v.ids[0]) ?? v.ids[0]} & ${nameMap.get(v.ids[1]) ?? v.ids[1]}`,
+      photo_count: v.photos.length,
+      photo_paths: v.photos,
+    }))
+    .sort((a, b) => b.photo_count - a.photo_count);
+}
+
+export interface BrowserPersonTimeline {
+  cluster_id: string;
+  name: string;
+  total_frames_present: number;
+  total_duration_seconds: number;
+  segments: Array<{
+    start_frame: number;
+    end_frame: number;
+    start_seconds: number;
+    end_seconds: number;
+    frame_count: number;
+  }>;
+}
+
+export function computeVideoTimelines(
+  result: EngineImportResult,
+  fps = 1,
+  itemTimestamps?: Record<string, number>
+): BrowserPersonTimeline[] {
+  const safeFps = Math.max(0.05, fps);
+  const faceMap = new Map<string, EngineFaceObservation>();
+  for (const f of result.all_faces ?? []) faceMap.set(f.face_id, f);
+
+  const parseFrameIdx = (photoPath: string): number | null => {
+    const m = photoPath.match(/frame_(\d+)/i);
+    return m ? parseInt(m[1], 10) : null;
+  };
+
+  const timelines: BrowserPersonTimeline[] = [];
+  for (const c of result.clusters) {
+    const frameNums = new Set<number>();
+    const tsList: number[] = [];
+    for (const fid of c.face_ids) {
+      const f = faceMap.get(fid);
+      if (!f) continue;
+      if (itemTimestamps && typeof itemTimestamps[f.photo_path] === 'number') {
+        tsList.push(itemTimestamps[f.photo_path]);
+      }
+      const idx = parseFrameIdx(f.photo_path);
+      if (idx !== null) frameNums.add(idx);
+    }
+
+    const sorted = Array.from(frameNums).sort((a, b) => a - b);
+    if (sorted.length === 0 && tsList.length === 0) continue;
+
+    const segments: BrowserPersonTimeline['segments'] = [];
+    const maxGapFrames = Math.max(2, Math.round(safeFps * 0.75));
+    let curStart = sorted[0] ?? 1;
+    let curEnd = curStart;
+    let curCount = 1;
+
+    for (let i = 1; i < sorted.length; i++) {
+      const n = sorted[i];
+      if (n - curEnd <= maxGapFrames) {
+        curEnd = n;
+        curCount += 1;
+      } else {
+        segments.push({
+          start_frame: curStart,
+          end_frame: curEnd,
+          start_seconds: Number(((curStart - 1) / safeFps).toFixed(1)),
+          end_seconds: Number(((curEnd - 1) / safeFps).toFixed(1)),
+          frame_count: curCount,
+        });
+        curStart = n;
+        curEnd = n;
+        curCount = 1;
+      }
+    }
+    if (sorted.length > 0) {
+      segments.push({
+        start_frame: curStart,
+        end_frame: curEnd,
+        start_seconds: Number(((curStart - 1) / safeFps).toFixed(1)),
+        end_seconds: Number(((curEnd - 1) / safeFps).toFixed(1)),
+        frame_count: curCount,
+      });
+    }
+
+    const totalFrames = sorted.length || tsList.length;
+    const totalDur = segments.reduce(
+      (acc, s) => acc + Math.max(1 / safeFps, s.end_seconds - s.start_seconds + 1 / safeFps),
+      0
+    );
+
+    timelines.push({
+      cluster_id: c.cluster_id,
+      name: c.name,
+      total_frames_present: totalFrames,
+      total_duration_seconds: Number(totalDur.toFixed(1)),
+      segments,
+    });
+  }
+
+  return timelines;
+}
+
+export function findBlurryPhotosInResult(
+  result: EngineImportResult,
+  blurThreshold = 75
+): Array<{ photo_path: string; blur_score: number }> {
+  const bestByPhoto = new Map<string, number>();
+  for (const f of result.all_faces ?? []) {
+    const prev = bestByPhoto.get(f.photo_path);
+    if (prev === undefined || f.blur_score < prev) {
+      bestByPhoto.set(f.photo_path, f.blur_score);
+    }
+  }
+  const out: Array<{ photo_path: string; blur_score: number }> = [];
+  for (const [photo_path, blur_score] of bestByPhoto.entries()) {
+    if (blur_score < blurThreshold) out.push({ photo_path, blur_score });
+  }
+  return out.sort((a, b) => a.blur_score - b.blur_score);
+}
+
+/** Ensures clusters always have populated deduplicated photo_paths and photo_count. */
+export function hydrateClusterPhotoPaths(
+  clusters: EnginePersonCluster[],
+  allFaces: EngineFaceObservation[]
+): EnginePersonCluster[] {
+  const faceMap = new Map<string, EngineFaceObservation>();
+  for (const f of allFaces) faceMap.set(f.face_id, f);
+  return clusters.map((c) => {
+    const paths = Array.from(
+      new Set(
+        c.face_ids
+          .map((fid) => faceMap.get(fid)?.photo_path)
+          .filter((p): p is string => Boolean(p))
+      )
+    );
+    return {
+      ...c,
+      photo_paths: paths,
+      photo_count: paths.length,
+    };
+  });
+}

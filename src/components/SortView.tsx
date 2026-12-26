@@ -1,176 +1,338 @@
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
-  AlertCircle,
+  Check,
   Download,
+  FileText,
   FolderOpen,
+  GitMerge,
+  HardDrive,
   Images,
   Pause,
+  Pencil,
   Play,
   RotateCcw,
+  Scissors,
   SlidersHorizontal,
   Square,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
-import type { BackendHealth, BackendJobSnapshot, EngineImportResult } from '../types/facenest';
+import {
+  mergeEngineClusters,
+  renameEngineCluster,
+  sanitizeFolderName,
+  splitFaceToNewCluster,
+} from '../engine/facenestEngine';
+import type { BackendHealth, EngineImportResult } from '../types/facenest';
+import {
+  buildResultFromObservations,
+  runBrowserFaceSort,
+  type BrowserSortController,
+  type BrowserSortInputItem,
+  type BrowserSortProgress,
+} from '../utils/browserFaceClient';
+import {
+  clearAllBrowserData,
+  clearFaceCache,
+  getStorageEstimateInfo,
+  type StorageEstimateInfo,
+  type StoredBrowserRun,
+} from '../utils/facenestDb';
 import {
   createZipBlob,
-  isImageFile,
+  formatBytes,
+  sanitizeFilename,
   triggerBlobDownload,
   triggerUrlDownload,
 } from '../utils/browserMedia';
+import { renderPdfToPages } from '../utils/pdfRender';
+import {
+  classifyUploadedFiles,
+  formatDuration,
+  hydrateClusterPhotoPaths,
+  type UploadCategoryStats,
+} from '../utils/scrfdMath';
 
-interface PickedBrowserPhoto {
+interface PickedSortItem {
   id: string;
-  file: File;
   name: string;
   relPath: string;
+  sourceKind: 'image' | 'pdf-page';
+  blob: Blob;
   previewUrl: string;
+  sourcePdfName?: string;
 }
 
 interface SortViewProps {
   health: BackendHealth | null;
   activeResult: EngineImportResult | null;
   activeRunId: string | null;
+  activeBrowserRun: StoredBrowserRun | null;
   undoDepth: number;
+  onBrowserRunReady: (run: StoredBrowserRun) => void;
+  onBrowserRunUpdated: (run: StoredBrowserRun) => void;
   onResultReady: (result: EngineImportResult, runId?: string, undoDepth?: number) => void;
+  onClearActiveRun: () => void;
   onRefreshHealth: () => void;
+}
+
+async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
+  const items = Array.from(dt.items ?? []);
+  const collected: File[] = [];
+
+  const readEntry = async (entry: FileSystemEntry, prefix = ''): Promise<void> => {
+    if (entry.isFile) {
+      await new Promise<void>((resolve) => {
+        (entry as FileSystemFileEntry).file(
+          (f) => {
+            if (prefix) {
+              Object.defineProperty(f, 'webkitRelativePath', {
+                value: `${prefix}${f.name}`,
+                configurable: true,
+              });
+            }
+            collected.push(f);
+            resolve();
+          },
+          () => resolve()
+        );
+      });
+    } else if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      const readBatch = async (): Promise<FileSystemEntry[]> =>
+        await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
+      let batch = await readBatch();
+      while (batch.length > 0) {
+        for (const child of batch) {
+          await readEntry(child, `${prefix}${entry.name}/`);
+        }
+        batch = await readBatch();
+      }
+    }
+  };
+
+  if (items.some((it) => typeof it.webkitGetAsEntry === 'function')) {
+    for (const it of items) {
+      const entry = it.webkitGetAsEntry?.();
+      if (entry) await readEntry(entry);
+    }
+    if (collected.length > 0) return collected;
+  }
+  return Array.from(dt.files ?? []);
 }
 
 export function SortView({
   health,
   activeResult,
   activeRunId,
+  activeBrowserRun,
   undoDepth,
+  onBrowserRunReady,
+  onBrowserRunUpdated,
   onResultReady,
+  onClearActiveRun,
   onRefreshHealth,
 }: SortViewProps) {
   const [sourceLabel, setSourceLabel] = useState<string | null>(null);
-  const [pickedPhotos, setPickedPhotos] = useState<PickedBrowserPhoto[]>([]);
+  const [pickedItems, setPickedItems] = useState<PickedSortItem[]>([]);
+  const [uploadStats, setUploadStats] = useState<UploadCategoryStats | null>(null);
+  const [showUnsupported, setShowUnsupported] = useState(false);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [matchThreshold, setMatchThreshold] = useState(activeResult?.match_threshold ?? 0.45);
   const [fastMode, setFastMode] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [job, setJob] = useState<BackendJobSnapshot | null>(null);
-  const [busyRegroup, setBusyRegroup] = useState(false);
+  const [useAccelerator, setUseAccelerator] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [renderingPdf, setRenderingPdf] = useState(false);
+  const [pdfProgress, setPdfProgress] = useState<string | null>(null);
+
+  const [progress, setProgress] = useState<BrowserSortProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [showMergePicker, setShowMergePicker] = useState(false);
+  const [storageInfo, setStorageInfo] = useState<StorageEstimateInfo | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const photosInputRef = useRef<HTMLInputElement | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const previewUrlsRef = useRef<string[]>([]);
+  const controllerRef = useRef<BrowserSortController | null>(null);
 
-  const backendOnline = Boolean(health?.ok);
-  const engineReady = Boolean(health?.engine_ready);
-  const missingItems = health?.missing ?? [
-    'Local Python backend not running (run: python3 start_facenest.py)',
-  ];
+  const acceleratorReady = Boolean(health?.engine_ready);
 
-  const revokePreviousPreviews = (next: PickedBrowserPhoto[]) => {
-    for (const url of previewUrlsRef.current) {
-      URL.revokeObjectURL(url);
+  const refreshStorage = async () => {
+    try {
+      setStorageInfo(await getStorageEstimateInfo());
+    } catch {
+      // ignore
     }
-    previewUrlsRef.current = next.map((p) => p.previewUrl);
   };
 
   useEffect(() => {
+    void refreshStorage();
     return () => {
-      if (pollTimerRef.current !== null) window.clearInterval(pollTimerRef.current);
-      for (const url of previewUrlsRef.current) URL.revokeObjectURL(url);
+      for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
     };
   }, []);
 
-  const stopPolling = () => {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
+  useEffect(() => {
+    if (activeResult?.match_threshold) {
+      setMatchThreshold(activeResult.match_threshold);
     }
-  };
+  }, [activeRunId]);
 
-  const pollJob = (jobId: string) => {
-    stopPolling();
-    pollTimerRef.current = window.setInterval(async () => {
-      try {
-        const snap = await backendApi.getJob(jobId);
-        setJob(snap);
-        if (snap.status === 'completed' && snap.run_id) {
-          stopPolling();
-          const detail = await backendApi.getRun(snap.run_id);
-          const payload = detail.payload as unknown as EngineImportResult;
-          onResultReady(payload, snap.run_id, detail.undo_depth ?? 0);
-          onRefreshHealth();
-          setNotice(
-            `Sorted ${payload.total_images_scanned} photos into ${payload.clusters.length} people folders.`
-          );
-        } else if (snap.status === 'cancelled' || snap.status === 'error') {
-          stopPolling();
-          if (snap.error) setError(snap.error);
-        }
-      } catch (err) {
-        stopPolling();
-        setError(err instanceof Error ? err.message : 'Lost connection to local backend.');
-      }
-    }, 350);
-  };
+  // Build Object URLs for reopened IndexedDB run items inside useEffect (StrictMode-safe)
+  const [runItemUrlMap, setRunItemUrlMap] = useState<Map<string, string>>(() => new Map());
 
-  const ingestFileList = (fileList: FileList | null, fromFolder: boolean) => {
-    setError(null);
-    setNotice(null);
-    if (!fileList || fileList.length === 0) return;
-
-    const all = Array.from(fileList);
-    const images = all.filter(isImageFile);
-    if (images.length === 0) {
-      setError('No supported image files (JPG, PNG, WEBP, HEIC, BMP) found in your selection.');
+  useEffect(() => {
+    if (!activeBrowserRun) {
+      setRunItemUrlMap(new Map());
       return;
     }
+    const map = new Map<string, string>();
+    for (const item of activeBrowserRun.items) {
+      map.set(item.id, URL.createObjectURL(item.blob));
+    }
+    setRunItemUrlMap(map);
+    return () => {
+      for (const u of map.values()) URL.revokeObjectURL(u);
+    };
+  }, [activeBrowserRun]);
 
-    const next: PickedBrowserPhoto[] = images.map((file, idx) => {
+  const itemById = useMemo(() => {
+    const map = new Map<string, { name: string; relPath: string; blob: Blob; previewUrl: string }>();
+    if (activeBrowserRun) {
+      for (const it of activeBrowserRun.items) {
+        const u = runItemUrlMap.get(it.id) ?? '';
+        map.set(it.id, { name: it.name, relPath: it.relPath, blob: it.blob, previewUrl: u });
+      }
+    }
+    return map;
+  }, [activeBrowserRun, runItemUrlMap]);
+
+  const revokePickedPreviews = (next: PickedSortItem[]) => {
+    for (const u of previewUrlsRef.current) URL.revokeObjectURL(u);
+    previewUrlsRef.current = next.map((p) => p.previewUrl);
+  };
+
+  const ingestFiles = async (rawFiles: File[], fromFolder: boolean) => {
+    setError(null);
+    setNotice(null);
+    if (rawFiles.length === 0) return;
+
+    const stats = classifyUploadedFiles(rawFiles);
+    setUploadStats(stats);
+
+    const nextItems: PickedSortItem[] = stats.images.files.map((file, idx) => {
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
       return {
-        id: `${file.name}-${file.size}-${file.lastModified}-${idx}`,
-        file,
+        id: `img_${idx}_${file.name}`,
         name: file.name,
         relPath: rel,
+        sourceKind: 'image',
+        blob: file,
         previewUrl: URL.createObjectURL(file),
       };
     });
 
-    revokePreviousPreviews(next);
-    setPickedPhotos(next);
-    setCheckedIds(new Set(next.map((p) => p.id)));
+    if (stats.pdfs.files.length > 0) {
+      setRenderingPdf(true);
+      try {
+        for (let pIdx = 0; pIdx < stats.pdfs.files.length; pIdx++) {
+          const pdfFile = stats.pdfs.files[pIdx];
+          setPdfProgress(`Rendering ${pdfFile.name} (${pIdx + 1}/${stats.pdfs.files.length})...`);
+          const pages = await renderPdfToPages(pdfFile, {
+            scale: 1.4,
+            maxDim: 1200,
+            onProgress: (pg, total) =>
+              setPdfProgress(`Rendering ${pdfFile.name}: page ${pg}/${total}`),
+          });
+          for (const page of pages) {
+            nextItems.push({
+              id: `pdf_${pIdx}_${page.pageNumber}_${page.name}`,
+              name: page.name,
+              relPath: `${pdfFile.name}/${page.name}`,
+              sourceKind: 'pdf-page',
+              blob: page.blob,
+              previewUrl: URL.createObjectURL(page.blob),
+              sourcePdfName: pdfFile.name,
+            });
+          }
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not render PDF pages.');
+      } finally {
+        setRenderingPdf(false);
+        setPdfProgress(null);
+      }
+    }
+
+    if (nextItems.length === 0) {
+      setError(
+        stats.videos.count > 0
+          ? 'You picked video file(s). Open the Video tab to extract frames first, then sort them.'
+          : 'No supported images (JPG, PNG, WEBP, BMP, HEIC) or PDF files found.'
+      );
+      return;
+    }
+
+    revokePickedPreviews(nextItems);
+    setPickedItems(nextItems);
+    setCheckedIds(new Set(nextItems.map((p) => p.id)));
 
     if (fromFolder) {
-      const rootFolder = next[0].relPath.includes('/')
-        ? next[0].relPath.split('/')[0]
+      const rootFolder = nextItems[0].relPath.includes('/')
+        ? nextItems[0].relPath.split('/')[0]
         : 'Selected folder';
       setSourceLabel(`Folder: ${rootFolder}`);
+    } else if (stats.pdfs.count > 0 && stats.images.count === 0) {
+      setSourceLabel(`${stats.pdfs.count} PDF (${nextItems.length} pages)`);
     } else {
-      setSourceLabel(`${next.length} selected photo${next.length === 1 ? '' : 's'}`);
+      const parts: string[] = [];
+      if (stats.images.count > 0) parts.push(`${stats.images.count} photo${stats.images.count === 1 ? '' : 's'}`);
+      if (stats.pdfs.count > 0) parts.push(`${stats.pdfs.count} PDF (${nextItems.length - stats.images.count} pages)`);
+      setSourceLabel(parts.join(' + '));
     }
 
-    if (!engineReady) {
-      setNotice(
-        `Loaded ${next.length} photo preview${next.length === 1 ? '' : 's'} in the browser. ` +
-          `Face sorting requires the local Python backend (python3 start_facenest.py).`
-      );
-    }
+    setNotice(
+      `Ready to sort ${nextItems.length} item${nextItems.length === 1 ? '' : 's'} right in your browser` +
+        (stats.videos.count > 0 ? ` (${stats.videos.count} video(s) skipped — open Video tab for frames)` : '') +
+        '.'
+    );
   };
 
   const handleFolderPicked = (e: ChangeEvent<HTMLInputElement>) => {
-    ingestFileList(e.target.files, true);
+    const files = e.target.files ? Array.from(e.target.files) : [];
     e.currentTarget.value = '';
+    void ingestFiles(files, true);
   };
 
   const handlePhotosPicked = (e: ChangeEvent<HTMLInputElement>) => {
-    ingestFileList(e.target.files, false);
+    const files = e.target.files ? Array.from(e.target.files) : [];
     e.currentTarget.value = '';
+    void ingestFiles(files, false);
   };
 
-  const togglePhoto = (id: string) => {
+  const handlePdfPicked = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.currentTarget.value = '';
+    void ingestFiles(files, false);
+  };
+
+  const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const files = await collectDroppedFiles(e.dataTransfer);
+    void ingestFiles(files, files.some((f) => Boolean((f as File & { webkitRelativePath?: string }).webkitRelativePath)));
+  };
+
+  const toggleItem = (id: string) => {
     setCheckedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -179,95 +341,301 @@ export function SortView({
     });
   };
 
-  const checkedPhotos = pickedPhotos.filter((p) => checkedIds.has(p.id));
+  const checkedItems = pickedItems.filter((p) => checkedIds.has(p.id));
 
   const handleStartSort = async () => {
+    if (checkedItems.length === 0) {
+      setError('Choose photos, a folder, or a PDF first.');
+      return;
+    }
     setError(null);
     setNotice(null);
-    if (!engineReady) {
-      setError('Face sorting requires the local Python backend and InsightFace/ONNX Runtime (run: python3 start_facenest.py).');
-      return;
-    }
-    if (checkedPhotos.length === 0) {
-      setError('Use Choose folder or Choose photos first.');
-      return;
+
+    if (useAccelerator && acceleratorReady) {
+      try {
+        const files = checkedItems.map(
+          (p) => new File([p.blob], p.name, { type: p.blob.type || 'image/jpeg' })
+        );
+        setNotice('Uploading to local accelerator...');
+        const uploaded = await backendApi.uploadFiles(files, sanitizeFilename(sourceLabel ?? 'photos'));
+        const snap = await backendApi.startSort({
+          folder_path: uploaded.upload_dir,
+          match_threshold: matchThreshold,
+          fast: fastMode,
+          retry_closeup: retryCloseup,
+          copy_files: true,
+        });
+        const timer = window.setInterval(async () => {
+          try {
+            const cur = await backendApi.getJob(snap.job_id);
+            setProgress({
+              status: cur.status === 'queued' ? 'loading-model' : cur.status,
+              provider: 'WASM',
+              done: cur.done,
+              total: cur.total,
+              percent: cur.percent,
+              imagesPerSec: cur.images_per_sec,
+              elapsedSeconds: cur.elapsed_seconds,
+              etaSeconds: cur.eta_seconds,
+              cacheHits: cur.cache_hits,
+              currentName: '',
+              message: cur.message,
+            });
+            if (cur.status === 'completed' && cur.run_id) {
+              window.clearInterval(timer);
+              const detail = await backendApi.getRun(cur.run_id);
+              onResultReady(detail.payload as unknown as EngineImportResult, cur.run_id, detail.undo_depth ?? 0);
+              onRefreshHealth();
+              setNotice('Sort complete using local accelerator.');
+            } else if (cur.status === 'error' || cur.status === 'cancelled') {
+              window.clearInterval(timer);
+              if (cur.error) setError(cur.error);
+            }
+          } catch (err) {
+            window.clearInterval(timer);
+            setError(err instanceof Error ? err.message : 'Accelerator connection interrupted.');
+          }
+        }, 400);
+        return;
+      } catch (err) {
+        setError(
+          `Accelerator failed (${err instanceof Error ? err.message : 'error'}). Sorting in browser instead.`
+        );
+      }
     }
 
-    setUploading(true);
+    const inputItems: BrowserSortInputItem[] = checkedItems.map((it) => ({
+      id: it.id,
+      name: it.name,
+      relPath: it.relPath,
+      sourceKind: it.sourceKind,
+      blob: it.blob,
+    }));
+
     try {
-      const label = (sourceLabel ?? 'photos').replace(/[^a-zA-Z0-9_-]+/g, '_');
-      const uploaded = await backendApi.uploadFiles(
-        checkedPhotos.map((p) => p.file),
-        label
-      );
-      setUploading(false);
-      setNotice(`Uploaded ${uploaded.count} photo(s) to local backend. Starting face sort...`);
-
-      const snap = await backendApi.startSort({
-        folder_path: uploaded.upload_dir,
-        match_threshold: matchThreshold,
-        fast: fastMode,
-        retry_closeup: retryCloseup,
-        copy_files: true,
+      const savedRun = await runBrowserFaceSort(inputItems, {
+        runType: 'photos',
+        sourceLabel: sourceLabel ?? `${inputItems.length} items`,
+        matchThreshold,
+        fastMode,
+        retryCloseup,
+        onProgress: setProgress,
+        controllerRef,
       });
-      setJob(snap);
-      pollJob(snap.job_id);
-    } catch (err) {
-      setUploading(false);
-      setError(err instanceof Error ? err.message : 'Failed to upload or start sorting.');
-    }
-  };
-
-  const handleDownloadSelectedZip = async () => {
-    if (checkedPhotos.length === 0) return;
-    setError(null);
-    try {
-      const entries = await Promise.all(
-        checkedPhotos.map(async (p) => ({
-          name: p.relPath || p.name,
-          data: new Uint8Array(await p.file.arrayBuffer()),
-        }))
-      );
-      const zip = createZipBlob(entries);
-      triggerBlobDownload(zip, 'facenest_selected_photos.zip');
-      setNotice(`Downloaded ${entries.length} selected photo(s) as facenest_selected_photos.zip.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not build ZIP download.');
-    }
-  };
-
-  const handleRegroup = async (newThreshold: number, applyCopy = false) => {
-    setMatchThreshold(newThreshold);
-    if (!activeRunId || !backendOnline) return;
-    setBusyRegroup(true);
-    setError(null);
-    try {
-      const res = await backendApi.regroupRun(activeRunId, newThreshold, applyCopy);
-      const payload = res.payload as unknown as EngineImportResult;
-      onResultReady(payload, activeRunId, res.undo_depth);
+      onBrowserRunReady(savedRun);
+      setSelectedClusterId(savedRun.result.clusters[0]?.cluster_id ?? null);
+      void refreshStorage();
       setNotice(
-        applyCopy
-          ? `Regrouped at ${newThreshold.toFixed(2)} and updated copied folders.`
-          : `Regrouped instantly at ${newThreshold.toFixed(2)} (no rescan).`
+        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · saved to browser History).`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Regrouping failed.');
-    } finally {
-      setBusyRegroup(false);
+      const msg = err instanceof Error ? err.message : 'Sorting failed.';
+      if (msg !== 'Sorting cancelled.') setError(msg);
+    }
+  };
+
+  const applyBrowserMutation = (action: string, nextResult: EngineImportResult) => {
+    if (!activeBrowserRun) return;
+    const hydrated: EngineImportResult = {
+      ...nextResult,
+      clusters: hydrateClusterPhotoPaths(nextResult.clusters, nextResult.all_faces ?? []),
+    };
+    const updated: StoredBrowserRun = {
+      ...activeBrowserRun,
+      matchThreshold: hydrated.match_threshold ?? activeBrowserRun.matchThreshold,
+      result: hydrated,
+      undoStack: [...activeBrowserRun.undoStack.slice(-19), { action, result: activeBrowserRun.result }],
+    };
+    onBrowserRunUpdated(updated);
+  };
+
+  const handleRegroup = async (newThreshold: number) => {
+    setMatchThreshold(newThreshold);
+    if (!activeResult) return;
+
+    if (activeBrowserRun) {
+      const rebuilt = buildResultFromObservations(
+        activeBrowserRun.id,
+        activeBrowserRun.sourceLabel,
+        activeBrowserRun.result.all_faces ?? [],
+        activeBrowserRun.result.no_face_paths,
+        activeBrowserRun.result.unreadable_files,
+        activeBrowserRun.result.total_images_scanned,
+        newThreshold,
+        activeBrowserRun.provider,
+        activeBrowserRun.cacheHits,
+        activeBrowserRun.elapsedSeconds
+      );
+      applyBrowserMutation(`Regroup at ${newThreshold.toFixed(2)}`, rebuilt);
+      setNotice(`Regrouped instantly at ${newThreshold.toFixed(2)} without rescanning.`);
+      return;
+    }
+
+    if (activeRunId && health?.ok) {
+      try {
+        const res = await backendApi.regroupRun(activeRunId, newThreshold, false);
+        onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
+        setNotice(`Regrouped at ${newThreshold.toFixed(2)}.`);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Regrouping failed.');
+      }
     }
   };
 
   const handleUndo = async () => {
-    if (!activeRunId) return;
-    try {
-      const res = await backendApi.undoRun(activeRunId);
-      if (res.ok && res.payload) {
-        onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth ?? 0);
-        setNotice(`Undid: ${res.undone_action ?? 'last change'}`);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Undo failed.');
+    if (activeBrowserRun && activeBrowserRun.undoStack.length > 0) {
+      const stack = [...activeBrowserRun.undoStack];
+      const prev = stack.pop()!;
+      const updated: StoredBrowserRun = {
+        ...activeBrowserRun,
+        result: prev.result,
+        matchThreshold: prev.result.match_threshold ?? activeBrowserRun.matchThreshold,
+        undoStack: stack,
+      };
+      onBrowserRunUpdated(updated);
+      setNotice(`Undid: ${prev.action}`);
+      return;
     }
+    if (activeRunId && health?.ok) {
+      try {
+        const res = await backendApi.undoRun(activeRunId);
+        if (res.ok && res.payload) {
+          onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth ?? 0);
+          setNotice(`Undid: ${res.undone_action ?? 'last change'}`);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Undo failed.');
+      }
+    }
+  };
+
+  const handleRenameSelected = async () => {
+    if (!activeCluster || !renameDraft.trim()) return;
+    if (activeBrowserRun) {
+      const trimmed = renameDraft.trim();
+      const next = renameEngineCluster(activeBrowserRun.result, activeCluster.cluster_id, trimmed);
+      applyBrowserMutation(`Rename to ${trimmed}`, next);
+      setRenameDraft(trimmed);
+      setNotice(`Renamed to "${trimmed}".`);
+    } else if (activeRunId && health?.ok) {
+      try {
+        const res = await backendApi.renameCluster(activeRunId, activeCluster.cluster_id, renameDraft.trim());
+        onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
+        setRenameDraft('');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Rename failed.');
+      }
+    }
+  };
+
+  const handleMergeIntoSelected = async (sourceId: string) => {
+    if (!activeCluster || sourceId === activeCluster.cluster_id) return;
+    if (activeBrowserRun) {
+      const next = mergeEngineClusters(activeBrowserRun.result, activeCluster.cluster_id, sourceId);
+      applyBrowserMutation('Merge people', next);
+      setShowMergePicker(false);
+      setNotice('Merged people together.');
+    } else if (activeRunId && health?.ok) {
+      try {
+        const res = await backendApi.mergeClusters(activeRunId, activeCluster.cluster_id, sourceId);
+        onResultReady(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
+        setShowMergePicker(false);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Merge failed.');
+      }
+    }
+  };
+
+  const handleSplitPhoto = (clusterId: string, photoPath: string) => {
+    if (!activeBrowserRun) return;
+    const face = (activeBrowserRun.result.all_faces ?? []).find(
+      (f) => f.photo_path === photoPath &&
+        activeBrowserRun.result.clusters.find((c) => c.cluster_id === clusterId)?.face_ids.includes(f.face_id)
+    );
+    if (!face) return;
+    const next = splitFaceToNewCluster(activeBrowserRun.result, clusterId, face.face_id);
+    applyBrowserMutation('Split photo to new person', next);
+    setNotice('Split selected photo into its own new person.');
+  };
+
+  const handleDownloadPersonZip = async (clusterId: string) => {
+    const cluster = activeResult?.clusters.find((c) => c.cluster_id === clusterId);
+    if (!cluster || !activeBrowserRun) return;
+    const paths = cluster.photo_paths ?? [];
+    const entries: Array<{ name: string; data: Uint8Array }> = [];
+    const used = new Set<string>();
+    for (const pid of paths) {
+      const rec = itemById.get(pid);
+      if (!rec) continue;
+      let nm = rec.name;
+      let n = 1;
+      while (used.has(nm.toLowerCase())) {
+        const dot = rec.name.lastIndexOf('.');
+        nm = dot >= 0 ? `${rec.name.slice(0, dot)}_${n}${rec.name.slice(dot)}` : `${rec.name}_${n}`;
+        n++;
+      }
+      used.add(nm.toLowerCase());
+      entries.push({ name: nm, data: new Uint8Array(await rec.blob.arrayBuffer()) });
+    }
+    if (entries.length === 0) return;
+    const zip = createZipBlob(entries);
+    triggerBlobDownload(zip, `${sanitizeFilename(cluster.name)}.zip`);
+    setNotice(`Downloaded ${entries.length} photo(s) for ${cluster.name}.`);
+  };
+
+  const handleDownloadAllSortedZip = async () => {
+    if (activeBrowserRun && activeResult) {
+      const entries: Array<{ name: string; data: Uint8Array }> = [];
+      const addFromList = async (folder: string, ids: string[]) => {
+        const clean = sanitizeFolderName(folder);
+        const used = new Set<string>();
+        for (const pid of ids) {
+          const rec = itemById.get(pid);
+          if (!rec) continue;
+          let nm = rec.name;
+          let n = 1;
+          while (used.has(nm.toLowerCase())) {
+            const dot = rec.name.lastIndexOf('.');
+            nm = dot >= 0 ? `${rec.name.slice(0, dot)}_${n}${rec.name.slice(dot)}` : `${rec.name}_${n}`;
+            n++;
+          }
+          used.add(nm.toLowerCase());
+          entries.push({ name: `${clean}/${nm}`, data: new Uint8Array(await rec.blob.arrayBuffer()) });
+        }
+      };
+
+      for (const c of activeResult.clusters) {
+        await addFromList(c.name, c.photo_paths ?? []);
+      }
+      const reviewIds = activeResult.review_paths ?? Array.from(new Set(activeResult.review_faces.map((f) => f.photo_path)));
+      await addFromList('Review', reviewIds);
+      await addFromList('No Face', activeResult.no_face_paths);
+
+      if (entries.length === 0) {
+        setError('No photos available to zip.');
+        return;
+      }
+      const zip = createZipBlob(entries);
+      triggerBlobDownload(zip, `${sanitizeFilename(activeBrowserRun.name)}_sorted.zip`);
+      setNotice(`Downloaded full sorted archive (${entries.length} files across folders).`);
+      return;
+    }
+
+    if (activeRunId && health?.ok) {
+      triggerUrlDownload(runZipUrl(activeRunId), `facenest_${activeRunId}.zip`);
+    }
+  };
+
+  const handleDownloadSelectedZip = async () => {
+    if (checkedItems.length === 0) return;
+    const entries = await Promise.all(
+      checkedItems.map(async (p) => ({
+        name: p.relPath || p.name,
+        data: new Uint8Array(await p.blob.arrayBuffer()),
+      }))
+    );
+    triggerBlobDownload(createZipBlob(entries), 'facenest_selected_photos.zip');
+    setNotice(`Downloaded ${entries.length} selected item(s) as facenest_selected_photos.zip.`);
   };
 
   const activeCluster =
@@ -275,9 +643,15 @@ export function SortView({
     activeResult?.clusters[0] ??
     null;
 
+  useEffect(() => {
+    if (activeCluster) setRenameDraft(activeCluster.name);
+  }, [activeCluster?.cluster_id]);
+
+  const isWorking =
+    renderingPdf || progress?.status === 'loading-model' || progress?.status === 'running' || progress?.status === 'paused';
+
   return (
     <div className="space-y-10">
-      {/* Hidden real browser file inputs (work on PC & mobile browsers, even offline) */}
       <input
         ref={folderInputRef}
         type="file"
@@ -290,77 +664,78 @@ export function SortView({
       <input
         ref={photosInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,application/pdf"
         multiple
         className="sr-only"
         aria-label="Choose photos input"
         onChange={handlePhotosPicked}
+      />
+      <input
+        ref={pdfInputRef}
+        type="file"
+        accept="application/pdf"
+        multiple
+        className="sr-only"
+        aria-label="Choose PDFs input"
+        onChange={handlePdfPicked}
       />
 
       {/* Editorial Header */}
       <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
         <div className="max-w-2xl">
           <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
-            01 / Sort Photos
+            01 / Sort Photos &amp; PDFs
           </p>
           <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
-            Sort every photo by person, offline.
+            Sort every photo by person, right in your browser.
           </h1>
           <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-            Pick a folder (on PC browsers) or select multiple photos (works on phones too). When the local Python backend is running, photos upload to it and sort into Person 1..N, Review, and No Face.
+            Runs SCRFD + ArcFace ONNX models directly on your device inside a Web Worker using WebGPU when available (WASM fallback). Drop photos, folders, or PDFs — originals never leave your device.
           </p>
         </div>
 
         <div className="flex flex-col items-start lg:items-end gap-1.5 text-xs text-[var(--fn-muted)] shrink-0">
           <div className="flex items-center gap-2">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                engineReady ? 'bg-[#2E7D4F]' : 'bg-[var(--fn-accent)]'
-              }`}
-            />
+            <span className="w-2 h-2 rounded-full bg-[#2E7D4F]" />
             <span className="text-[var(--fn-ink)] font-medium">
-              {engineReady
-                ? `Ready · ${health?.active_provider}`
-                : 'Preview mode (face sorting needs Python)'}
+              {progress?.provider && progress.provider !== 'initializing'
+                ? `Browser AI ready · ${progress.provider}`
+                : 'Ready on device (det_500m + w600k_mbf)'}
             </span>
           </div>
-          {backendOnline && (
-            <span>
-              Cache: {health?.cache.cached_files ?? 0} files · FFmpeg:{' '}
-              {health?.ffmpeg_installed ? 'ready' : 'missing'}
+          {storageInfo && (
+            <span className="tabular-nums">
+              Saved: {storageInfo.runsCount} runs · {storageInfo.cacheCount} cached · {formatBytes(storageInfo.usedBytes)}
             </span>
           )}
         </div>
       </section>
 
-      {/* Honest Missing Dependencies Banner */}
-      {!engineReady && (
-        <section className="fn-card border-l-2 border-l-[var(--fn-accent)] p-5 space-y-3">
-          <div className="flex items-center gap-2 text-sm font-medium text-[var(--fn-ink)]">
-            <AlertCircle className="w-4 h-4 text-[var(--fn-accent)]" />
-            <span>You can still pick, preview, and download photos here. Face sorting needs:</span>
-          </div>
-          <ul className="list-disc pl-6 space-y-1 text-xs text-[var(--fn-muted)]">
-            {missingItems.map((item) => (
-              <li key={item}>{item}</li>
-            ))}
-          </ul>
-          <p className="text-xs text-[var(--fn-muted)] pt-1">
-            Run locally for full offline face sorting:{' '}
-            <code className="font-mono text-[var(--fn-accent)]">python3 start_facenest.py</code>
-          </p>
-        </section>
-      )}
-
-      {/* Picker Controls (ALWAYS enabled — browser file inputs work on phone & PC) */}
+      {/* Drag & Drop + Pickers */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         <div className="lg:col-span-7 space-y-5">
-          <div className="fn-card p-6 space-y-5">
-            <div>
-              <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium mb-3">
-                Pick photos from your device
-              </p>
-              <div className="flex flex-wrap gap-3">
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={handleDrop}
+            className={`fn-card p-6 space-y-5 fn-transition ${
+              isDragging ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]' : ''
+            }`}
+          >
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
+                  Pick or drop photos, folders, or PDFs
+                </p>
+                <span className="text-[11px] text-[var(--fn-muted)] hidden sm:inline-flex items-center gap-1">
+                  <Upload className="w-3 h-3" /> Drag &amp; drop enabled
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-2.5">
                 <button
                   type="button"
                   onClick={() => folderInputRef.current?.click()}
@@ -377,17 +752,70 @@ export function SortView({
                   <Images className="w-4 h-4" />
                   Choose photos
                 </button>
+                <button
+                  type="button"
+                  onClick={() => pdfInputRef.current?.click()}
+                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer"
+                >
+                  <FileText className="w-4 h-4" />
+                  Choose PDF
+                </button>
               </div>
-              <p className="text-[11px] text-[var(--fn-muted)] mt-2">
+              <p className="text-[11px] text-[var(--fn-muted)]">
                 On phone browsers where folder picking is unsupported, use <strong>Choose photos</strong> for multi-selection.
               </p>
 
-              {(sourceLabel || pickedPhotos.length > 0) && (
-                <div className="mt-4 bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 text-xs space-y-1">
-                  {sourceLabel && <p className="font-medium break-all">{sourceLabel}</p>}
-                  <p className="text-[var(--fn-muted)] tabular-nums">
-                    {checkedPhotos.length} of {pickedPhotos.length} photos selected
-                  </p>
+              {renderingPdf && pdfProgress && (
+                <p className="text-xs text-[var(--fn-accent)] font-medium">{pdfProgress}</p>
+              )}
+
+              {/* Upload breakdown by file category */}
+              {uploadStats && (
+                <div className="mt-3 bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3.5 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium break-all">{sourceLabel}</span>
+                    <span className="text-[var(--fn-muted)] tabular-nums">
+                      Total: {uploadStats.totalCount} files ({formatBytes(uploadStats.totalBytes)})
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 tabular-nums">
+                    <div className="border border-[var(--fn-border)] bg-[var(--fn-card)] p-2">
+                      <span className="text-[10px] uppercase tracking-[0.1em] text-[var(--fn-muted)] block">Images</span>
+                      <span className="font-medium">{uploadStats.images.count}</span>{' '}
+                      <span className="text-[11px] text-[var(--fn-muted)]">({formatBytes(uploadStats.images.bytes)})</span>
+                    </div>
+                    <div className="border border-[var(--fn-border)] bg-[var(--fn-card)] p-2">
+                      <span className="text-[10px] uppercase tracking-[0.1em] text-[var(--fn-muted)] block">Videos</span>
+                      <span className="font-medium">{uploadStats.videos.count}</span>{' '}
+                      <span className="text-[11px] text-[var(--fn-muted)]">({formatBytes(uploadStats.videos.bytes)})</span>
+                    </div>
+                    <div className="border border-[var(--fn-border)] bg-[var(--fn-card)] p-2">
+                      <span className="text-[10px] uppercase tracking-[0.1em] text-[var(--fn-muted)] block">PDFs</span>
+                      <span className="font-medium">{uploadStats.pdfs.count}</span>{' '}
+                      <span className="text-[11px] text-[var(--fn-muted)]">({formatBytes(uploadStats.pdfs.bytes)})</span>
+                    </div>
+                    <div className="border border-[var(--fn-border)] bg-[var(--fn-card)] p-2">
+                      <span className="text-[10px] uppercase tracking-[0.1em] text-[var(--fn-muted)] block">Unsupported</span>
+                      <span className="font-medium">{uploadStats.unsupported.count}</span>{' '}
+                      <span className="text-[11px] text-[var(--fn-muted)]">({formatBytes(uploadStats.unsupported.bytes)})</span>
+                    </div>
+                  </div>
+                  {uploadStats.unsupported.count > 0 && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setShowUnsupported((s) => !s)}
+                        className="text-[11px] text-[var(--fn-accent)] font-medium cursor-pointer"
+                      >
+                        {showUnsupported ? 'Hide' : 'Show'} {uploadStats.unsupported.count} unsupported file(s)
+                      </button>
+                      {showUnsupported && (
+                        <p className="text-[11px] text-[var(--fn-muted)] mt-1 break-all">
+                          {uploadStats.unsupported.files.map((f) => f.name).join(', ')}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -401,8 +829,8 @@ export function SortView({
                   className="mt-0.5 accent-[var(--fn-accent)]"
                 />
                 <span>
-                  <span className="font-medium block">Fast model (buffalo_s)</span>
-                  <span className="text-xs text-[var(--fn-muted)]">320px SCRFD for quicker CPU scans</span>
+                  <span className="font-medium block">Fast scan (320px detector)</span>
+                  <span className="text-xs text-[var(--fn-muted)]">Quicker on phones &amp; large folders</span>
                 </span>
               </label>
               <label className="flex items-start gap-2.5 text-sm cursor-pointer">
@@ -414,27 +842,35 @@ export function SortView({
                 />
                 <span>
                   <span className="font-medium block">Retry close-up padding</span>
-                  <span className="text-xs text-[var(--fn-muted)]">Border-pad images when no face is found</span>
+                  <span className="text-xs text-[var(--fn-muted)]">Border-pad tight portraits if missed</span>
                 </span>
               </label>
+              {acceleratorReady && (
+                <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={useAccelerator}
+                    onChange={(e) => setUseAccelerator(e.target.checked)}
+                    className="mt-0.5 accent-[var(--fn-accent)]"
+                  />
+                  <span>
+                    <span className="font-medium block">Use optional local speed boost ({health?.active_provider})</span>
+                    <span className="text-xs text-[var(--fn-muted)]">Offloads processing to your PC accelerator</span>
+                  </span>
+                </label>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
                 type="button"
                 onClick={handleStartSort}
-                disabled={
-                  !engineReady ||
-                  checkedPhotos.length === 0 ||
-                  uploading ||
-                  job?.status === 'running' ||
-                  job?.status === 'paused'
-                }
+                disabled={checkedItems.length === 0 || isWorking}
                 className="px-5 py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium fn-transition cursor-pointer disabled:cursor-not-allowed"
               >
-                {uploading ? 'Uploading to backend...' : 'Sort photos'}
+                {isWorking ? 'Sorting...' : 'Sort faces'}
               </button>
-              {checkedPhotos.length > 0 && (
+              {checkedItems.length > 0 && (
                 <button
                   type="button"
                   onClick={handleDownloadSelectedZip}
@@ -443,20 +879,25 @@ export function SortView({
                   <Download className="w-3.5 h-3.5" /> Download selected (.zip)
                 </button>
               )}
+              {checkedItems.length === 0 && (
+                <span className="text-xs text-[var(--fn-muted)]">
+                  Pick at least one photo or PDF to enable sorting.
+                </span>
+              )}
             </div>
           </div>
 
-          {/* Multi-select Thumbnail Grid with Select All */}
-          {pickedPhotos.length > 0 && (
+          {/* Multi-select Thumbnail Grid */}
+          {pickedItems.length > 0 && (
             <div className="fn-card p-5 space-y-4">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-medium tabular-nums">
-                  {checkedPhotos.length} / {pickedPhotos.length} selected
+                  {checkedItems.length} / {pickedItems.length} selected
                 </span>
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => setCheckedIds(new Set(pickedPhotos.map((p) => p.id)))}
+                    onClick={() => setCheckedIds(new Set(pickedItems.map((p) => p.id)))}
                     className="font-medium text-[var(--fn-accent)] cursor-pointer"
                   >
                     Select All
@@ -471,17 +912,17 @@ export function SortView({
                 </div>
               </div>
               <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 max-h-64 overflow-y-auto">
-                {pickedPhotos.slice(0, 120).map((p) => {
+                {pickedItems.slice(0, 120).map((p) => {
                   const isChecked = checkedIds.has(p.id);
                   return (
                     <button
                       key={p.id}
                       type="button"
-                      onClick={() => togglePhoto(p.id)}
+                      onClick={() => toggleItem(p.id)}
                       className={`relative border p-0.5 cursor-pointer fn-transition ${
                         isChecked
                           ? 'border-[var(--fn-accent)]'
-                          : 'border-[var(--fn-border)] opacity-60'
+                          : 'border-[var(--fn-border)] opacity-55'
                       }`}
                     >
                       <img
@@ -490,6 +931,16 @@ export function SortView({
                         loading="lazy"
                         className="aspect-square w-full object-cover"
                       />
+                      {p.sourceKind === 'pdf-page' && (
+                        <span className="absolute bottom-1 left-1 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[9px] px-1 uppercase tracking-wider">
+                          PDF
+                        </span>
+                      )}
+                      {isChecked && (
+                        <span className="absolute top-1 right-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] p-0.5">
+                          <Check className="w-2.5 h-2.5" />
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -497,43 +948,43 @@ export function SortView({
             </div>
           )}
 
-          {/* Live Job Progress */}
-          {job && (
+          {/* Live Browser Worker Progress */}
+          {progress && (
             <div className="fn-card p-5 space-y-3">
               <div className="flex items-center justify-between gap-4">
                 <div>
                   <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
-                    Job {job.status}
+                    {progress.status.replace('-', ' ')} · {progress.provider}
                   </p>
-                  <p className="text-sm font-medium mt-0.5">{job.message || 'Working...'}</p>
+                  <p className="text-sm font-medium mt-0.5 break-all">{progress.message}</p>
                 </div>
-                <span className="fn-serif text-2xl tabular-nums">{job.percent.toFixed(0)}%</span>
+                <span className="fn-serif text-2xl tabular-nums">{progress.percent.toFixed(0)}%</span>
               </div>
 
               <div className="h-[3px] w-full bg-[var(--fn-border)] overflow-hidden">
                 <div
                   className="h-full bg-[var(--fn-accent)] fn-transition"
-                  style={{ width: `${Math.min(100, job.percent)}%` }}
+                  style={{ width: `${Math.min(100, progress.percent)}%` }}
                 />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--fn-muted)] tabular-nums">
                 <span>
-                  {job.done}/{job.total} · {job.images_per_sec.toFixed(1)} img/s · Cache hits: {job.cache_hits}
+                  {progress.done}/{progress.total} · {progress.imagesPerSec.toFixed(1)} img/s · Cache hits: {progress.cacheHits}
                 </span>
                 <span>
-                  {job.eta_seconds !== null
-                    ? `ETA ${job.eta_seconds.toFixed(0)}s`
-                    : `Elapsed ${job.elapsed_seconds.toFixed(1)}s`}
+                  {progress.etaSeconds !== null
+                    ? `ETA ${formatDuration(progress.etaSeconds)}`
+                    : `Elapsed ${progress.elapsedSeconds.toFixed(1)}s`}
                 </span>
               </div>
 
-              {(job.status === 'running' || job.status === 'paused') && (
+              {(progress.status === 'running' || progress.status === 'paused') && (
                 <div className="flex items-center gap-2 pt-1">
-                  {job.status === 'running' ? (
+                  {progress.status === 'running' ? (
                     <button
                       type="button"
-                      onClick={async () => setJob(await backendApi.pauseJob(job.job_id))}
+                      onClick={() => controllerRef.current?.pause()}
                       className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Pause className="w-3.5 h-3.5" /> Pause
@@ -541,7 +992,7 @@ export function SortView({
                   ) : (
                     <button
                       type="button"
-                      onClick={async () => setJob(await backendApi.resumeJob(job.job_id))}
+                      onClick={() => controllerRef.current?.resume()}
                       className="px-3 py-1.5 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <Play className="w-3.5 h-3.5" /> Resume
@@ -549,10 +1000,7 @@ export function SortView({
                   )}
                   <button
                     type="button"
-                    onClick={async () => {
-                      setJob(await backendApi.cancelJob(job.job_id));
-                      stopPolling();
-                    }}
+                    onClick={() => controllerRef.current?.cancel()}
                     className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Square className="w-3 h-3" /> Cancel
@@ -574,7 +1022,7 @@ export function SortView({
           )}
         </div>
 
-        {/* Right Column: Match Slider & Cache */}
+        {/* Right Column: Threshold Slider & Storage */}
         <aside className="lg:col-span-5 space-y-5">
           <div className="fn-card p-6 space-y-4">
             <div className="flex items-center justify-between">
@@ -605,26 +1053,17 @@ export function SortView({
             </div>
 
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Regroup cached embeddings instantly without rescanning. Raise if different people mix; lower if one person splits.
+              Regroup cached face embeddings instantly without rescanning. Raise if different people mix; lower if one person splits.
             </p>
 
-            {activeRunId && backendOnline && (
+            {activeResult && (
               <div className="flex flex-wrap gap-2 pt-2 border-t border-[var(--fn-border)]">
                 <button
                   type="button"
-                  disabled={busyRegroup}
-                  onClick={() => handleRegroup(matchThreshold, false)}
-                  className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer disabled:opacity-50"
+                  onClick={() => handleRegroup(matchThreshold)}
+                  className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
                 >
-                  {busyRegroup ? 'Regrouping...' : 'Regroup now'}
-                </button>
-                <button
-                  type="button"
-                  disabled={busyRegroup}
-                  onClick={() => handleRegroup(matchThreshold, true)}
-                  className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium cursor-pointer disabled:opacity-50"
-                >
-                  Apply to folders
+                  Regroup now
                 </button>
                 {undoDepth > 0 && (
                   <button
@@ -640,39 +1079,84 @@ export function SortView({
           </div>
 
           <div className="fn-card p-6 space-y-3">
-            <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
-              Copy-only &amp; SQLite cache
-            </p>
+            <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>Copy-only &amp; browser storage</span>
+            </div>
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Browser uploads are copied into a local session folder; your originals are never moved or deleted. Download sorted results as a ZIP file right from the browser.
+              Sorted runs and face embeddings are saved locally in IndexedDB so you can reopen any run after restarting your browser. Originals are never moved or deleted.
             </p>
-            {backendOnline && (
-              <div className="flex items-center justify-between pt-2 border-t border-[var(--fn-border)] text-xs">
-                <span>Cached files: {health?.cache.cached_files ?? 0}</span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await backendApi.clearCache();
-                    onRefreshHealth();
-                    setNotice('Embedding cache cleared.');
-                  }}
-                  className="text-[var(--fn-muted)] hover:text-[var(--fn-accent)] inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> Clear cache
-                </button>
+            {storageInfo && (
+              <div className="space-y-2 pt-2 border-t border-[var(--fn-border)] text-xs tabular-nums">
+                <div className="flex justify-between">
+                  <span className="text-[var(--fn-muted)]">Storage used</span>
+                  <span className="font-medium">
+                    {formatBytes(storageInfo.usedBytes)}
+                    {storageInfo.quotaBytes > 0 ? ` / ${formatBytes(storageInfo.quotaBytes)}` : ''}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[var(--fn-muted)]">Saved runs / cached faces</span>
+                  <span>{storageInfo.runsCount} / {storageInfo.cacheCount}</span>
+                </div>
+                <div className="flex flex-wrap gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await clearFaceCache();
+                      await refreshStorage();
+                      setNotice('Cleared cached face embeddings.');
+                    }}
+                    className="text-[var(--fn-muted)] hover:text-[var(--fn-ink)] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" /> Clear cache
+                  </button>
+                  {!confirmClearAll ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearAll(true)}
+                      className="text-[var(--fn-accent)] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      Clear all data
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await clearAllBrowserData();
+                          onClearActiveRun();
+                          setConfirmClearAll(false);
+                          await refreshStorage();
+                          setNotice('All saved runs, cache, and video frames cleared.');
+                        }}
+                        className="text-[var(--fn-accent)] font-medium underline cursor-pointer"
+                      >
+                        Confirm delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearAll(false)}
+                        className="text-[var(--fn-muted)] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </span>
+                  )}
+                </div>
               </div>
             )}
           </div>
         </aside>
       </section>
 
-      {/* Active Run Results */}
+      {/* Active Run Results: Tap to Name, Merge, Split, ZIP per Person */}
       {activeResult && (
         <section className="pt-8 border-t border-[var(--fn-border)] space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
             <div>
               <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-accent)] font-medium">
-                Active Run
+                Active Run · {activeResult.provider || 'Browser'}
               </p>
               <h2 className="fn-serif text-3xl font-medium mt-1">
                 {activeResult.clusters.length} people across {activeResult.total_images_scanned} items
@@ -685,26 +1169,30 @@ export function SortView({
                   : ''}
               </p>
             </div>
-            {backendOnline && activeRunId && (
-              <button
-                type="button"
-                onClick={() => triggerUrlDownload(runZipUrl(activeRunId), `facenest_${activeRunId}.zip`)}
-                className="px-4 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
-              >
-                <Download className="w-3.5 h-3.5" /> Download sorted ZIP
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={handleDownloadAllSortedZip}
+              className="px-4 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
+            >
+              <Download className="w-3.5 h-3.5" /> Download all sorted (.zip)
+            </button>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-4">
             {activeResult.clusters.map((cluster) => {
               const firstPath = cluster.photo_paths?.[0];
+              const thumbSrc = firstPath
+                ? itemById.get(firstPath)?.previewUrl || (health?.ok ? mediaUrl(firstPath) : '')
+                : '';
               const isSelected = activeCluster?.cluster_id === cluster.cluster_id;
               return (
                 <button
                   key={cluster.cluster_id}
                   type="button"
-                  onClick={() => setSelectedClusterId(cluster.cluster_id)}
+                  onClick={() => {
+                    setSelectedClusterId(cluster.cluster_id);
+                    setShowMergePicker(false);
+                  }}
                   className={`text-left border p-2 fn-transition cursor-pointer ${
                     isSelected
                       ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
@@ -712,9 +1200,9 @@ export function SortView({
                   }`}
                 >
                   <div className="aspect-[4/5] bg-[var(--fn-surface)] overflow-hidden mb-2 flex items-center justify-center">
-                    {backendOnline && firstPath ? (
+                    {thumbSrc ? (
                       <img
-                        src={mediaUrl(firstPath)}
+                        src={thumbSrc}
                         alt={cluster.name}
                         loading="lazy"
                         className="w-full h-full object-cover"
@@ -727,26 +1215,128 @@ export function SortView({
                   </div>
                   <p className="text-xs font-medium truncate">{cluster.name}</p>
                   <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
-                    {cluster.photo_count ?? cluster.photo_paths?.length ?? cluster.face_ids.length} photos
+                    {cluster.photo_count ?? cluster.photo_paths?.length ?? cluster.face_ids.length} item(s)
                   </p>
                 </button>
               );
             })}
           </div>
 
-          {activeCluster && activeCluster.photo_paths && activeCluster.photo_paths.length > 0 && backendOnline && (
-            <div className="space-y-3 pt-4">
-              <h3 className="fn-serif text-xl font-medium">
-                {activeCluster.name}{' '}
-                <span className="italic text-[var(--fn-muted)]">({activeCluster.photo_paths.length})</span>
-              </h3>
-              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
-                {activeCluster.photo_paths.slice(0, 24).map((p) => (
-                  <div key={p} className="aspect-square bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden">
-                    <img src={mediaUrl(p)} alt={p} loading="lazy" className="w-full h-full object-cover" />
-                  </div>
-                ))}
+          {/* Selected Person Detail: Inline Rename, Tap Merge, Split, ZIP per Person */}
+          {activeCluster && (
+            <div className="fn-card p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[var(--fn-border)]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleRenameSelected()}
+                    aria-label="Person name"
+                    className="bg-[var(--fn-bg)] border border-[var(--fn-border)] px-3 py-1.5 text-sm font-medium min-w-[160px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleRenameSelected}
+                    className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" /> Rename
+                  </button>
+                  {activeResult.clusters.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowMergePicker((s) => !s)}
+                      className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <GitMerge className="w-3.5 h-3.5" /> Merge with...
+                    </button>
+                  )}
+                </div>
+
+                {activeBrowserRun && (
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadPersonZip(activeCluster.cluster_id)}
+                    className="px-3.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
+                  >
+                    <Download className="w-3.5 h-3.5" /> ZIP for {activeCluster.name}
+                  </button>
+                )}
               </div>
+
+              {showMergePicker && (
+                <div className="bg-[var(--fn-surface)] border border-[var(--fn-border)] p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium">Tap a person to merge into {activeCluster.name}:</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowMergePicker(false)}
+                      className="text-[var(--fn-muted)] cursor-pointer"
+                      aria-label="Close merge picker"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {activeResult.clusters
+                      .filter((c) => c.cluster_id !== activeCluster.cluster_id)
+                      .map((c) => (
+                        <button
+                          key={c.cluster_id}
+                          type="button"
+                          onClick={() => handleMergeIntoSelected(c.cluster_id)}
+                          className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-xs font-medium cursor-pointer"
+                        >
+                          {c.name} ({c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length})
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              {(activeCluster.photo_paths?.length ?? 0) > 0 && (
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
+                  {(activeCluster.photo_paths ?? []).slice(0, 48).map((pid) => {
+                    const src = itemById.get(pid)?.previewUrl || (health?.ok ? mediaUrl(pid) : '');
+                    const label = itemById.get(pid)?.name || pid;
+                    return (
+                      <div key={pid} className="group relative border border-[var(--fn-border)] bg-[var(--fn-surface)]">
+                        <div className="aspect-square overflow-hidden">
+                          {src ? (
+                            <img src={src} alt={label} loading="lazy" className="w-full h-full object-cover" />
+                          ) : (
+                            <span className="text-[10px] p-2 block truncate text-[var(--fn-muted)]">{label}</span>
+                          )}
+                        </div>
+                        {activeBrowserRun && (activeCluster.photo_paths?.length ?? 0) > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleSplitPhoto(activeCluster.cluster_id, pid)}
+                            title="Split this photo into a new person"
+                            className="w-full py-1 text-[10px] border-t border-[var(--fn-border)] bg-[var(--fn-card)] hover:text-[var(--fn-accent)] inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <Scissors className="w-2.5 h-2.5" /> Split
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Unreadable files list */}
+          {activeResult.unreadable_files.length > 0 && (
+            <div className="fn-card p-4 text-xs space-y-1">
+              <p className="font-medium text-[var(--fn-accent)]">
+                Unreadable files ({activeResult.unreadable_files.length})
+              </p>
+              {activeResult.unreadable_files.map((u, idx) => (
+                <p key={`${u.path}-${idx}`} className="text-[var(--fn-muted)] break-all">
+                  {u.path}: {u.reason}
+                </p>
+              ))}
             </div>
           )}
         </section>

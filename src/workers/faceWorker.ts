@@ -1,0 +1,288 @@
+/// <reference lib="webworker" />
+import * as ort from 'onnxruntime-web';
+import { computeLaplacianVariance } from '../engine/facenestEngine';
+import {
+  decodeScrfdStrides,
+  l2NormalizeFloat32,
+  warpAlignedFace112,
+  type ScrfdStrideOutput,
+} from '../utils/scrfdMath';
+
+const DET_MODEL_URL = '/models/det_500m.onnx';
+const REC_MODEL_URL = '/models/w600k_mbf.onnx';
+
+ort.env.wasm.wasmPaths = '/ort/';
+ort.env.wasm.numThreads = 1; // safe without COOP/COEP headers across all PC & phone browsers
+ort.env.wasm.proxy = false;
+
+let detSession: ort.InferenceSession | null = null;
+let recSession: ort.InferenceSession | null = null;
+let activeProvider: 'WebGPU' | 'WASM' = 'WASM';
+let initPromise: Promise<'WebGPU' | 'WASM'> | null = null;
+
+async function fetchModelBytes(url: string): Promise<ArrayBuffer> {
+  // Prefer browser Cache API when available so models load instantaneously offline on repeat visits.
+  if (typeof caches !== 'undefined') {
+    try {
+      const cache = await caches.open('facenest-onnx-models-v1');
+      const hit = await cache.match(url);
+      if (hit) return await hit.arrayBuffer();
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`Model fetch failed (${resp.status}): ${url}`);
+      await cache.put(url, resp.clone());
+      return await resp.arrayBuffer();
+    } catch {
+      // Fallback to direct fetch if Cache API is blocked in private browsing.
+    }
+  }
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`Could not load bundled model (${resp.status}): ${url}`);
+  return await resp.arrayBuffer();
+}
+
+async function hasWebGpuAdapter(): Promise<boolean> {
+  try {
+    const nav = self.navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown | null> } };
+    if (!nav?.gpu) return false;
+    const adapter = await nav.gpu.requestAdapter();
+    return Boolean(adapter);
+  } catch {
+    return false;
+  }
+}
+
+async function ensureInitialized(preferWebGpu = true): Promise<'WebGPU' | 'WASM'> {
+  if (detSession && recSession) return activeProvider;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    const [detBytes, recBytes] = await Promise.all([
+      fetchModelBytes(DET_MODEL_URL),
+      fetchModelBytes(REC_MODEL_URL),
+    ]);
+
+    const tryProviders: Array<{ name: 'WebGPU' | 'WASM'; eps: string[] }> = [];
+    if (preferWebGpu && (await hasWebGpuAdapter())) {
+      tryProviders.push({ name: 'WebGPU', eps: ['webgpu', 'wasm'] });
+    }
+    tryProviders.push({ name: 'WASM', eps: ['wasm'] });
+
+    let lastErr: unknown = null;
+    for (const candidate of tryProviders) {
+      try {
+        const det = await ort.InferenceSession.create(detBytes, {
+          executionProviders: candidate.eps,
+          graphOptimizationLevel: 'all',
+        });
+        const rec = await ort.InferenceSession.create(recBytes, {
+          executionProviders: candidate.eps,
+          graphOptimizationLevel: 'all',
+        });
+        detSession = det;
+        recSession = rec;
+        activeProvider = candidate.name;
+        return activeProvider;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('Failed to initialize ONNX Runtime Web.');
+  })();
+
+  try {
+    return await initPromise;
+  } catch (err) {
+    initPromise = null;
+    throw err;
+  }
+}
+
+/**
+ * Letterboxes an RGBA image into a square [1, 3, inputSize, inputSize] float32 CHW tensor
+ * with SCRFD normalization: (pixel - 127.5) / 128.0 (RGB order matching InsightFace buffalo_sc).
+ */
+function buildDetTensor(
+  rgba: Uint8ClampedArray<ArrayBufferLike>,
+  srcW: number,
+  srcH: number,
+  inputSize: number
+): { tensor: ort.Tensor; scale: number; padX: number; padY: number } {
+  const scale = Math.min(inputSize / Math.max(1, srcW), inputSize / Math.max(1, srcH));
+  const newW = Math.max(1, Math.round(srcW * scale));
+  const newH = Math.max(1, Math.round(srcH * scale));
+  const padX = Math.floor((inputSize - newW) / 2);
+  const padY = Math.floor((inputSize - newH) / 2);
+
+  const plane = inputSize * inputSize;
+  const chw = new Float32Array(3 * plane);
+  chw.fill((0 - 127.5) / 128.0);
+
+  for (let dy = 0; dy < newH; dy++) {
+    const sy = Math.min(srcH - 1, Math.floor((dy + 0.5) / scale));
+    const outRow = dy + padY;
+    for (let dx = 0; dx < newW; dx++) {
+      const sx = Math.min(srcW - 1, Math.floor((dx + 0.5) / scale));
+      const sIdx = (sy * srcW + sx) * 4;
+      const outCol = dx + padX;
+      const pIdx = outRow * inputSize + outCol;
+      chw[pIdx] = (rgba[sIdx] - 127.5) / 128.0;
+      chw[plane + pIdx] = (rgba[sIdx + 1] - 127.5) / 128.0;
+      chw[2 * plane + pIdx] = (rgba[sIdx + 2] - 127.5) / 128.0;
+    }
+  }
+
+  return {
+    tensor: new ort.Tensor('float32', chw, [1, 3, inputSize, inputSize]),
+    scale,
+    padX,
+    padY,
+  };
+}
+
+function buildRecTensor(alignedRgba112: Uint8ClampedArray): ort.Tensor {
+  const plane = 112 * 112;
+  const chw = new Float32Array(3 * plane);
+  for (let i = 0; i < plane; i++) {
+    const s = i * 4;
+    chw[i] = (alignedRgba112[s] - 127.5) / 127.5;
+    chw[plane + i] = (alignedRgba112[s + 1] - 127.5) / 127.5;
+    chw[2 * plane + i] = (alignedRgba112[s + 2] - 127.5) / 127.5;
+  }
+  return new ort.Tensor('float32', chw, [1, 3, 112, 112]);
+}
+
+function padRgbaImage(
+  rgba: Uint8ClampedArray<ArrayBufferLike>,
+  srcW: number,
+  srcH: number,
+  padRatio = 0.25
+): { padded: Uint8ClampedArray<ArrayBufferLike>; width: number; height: number; offX: number; offY: number } {
+  const offX = Math.round(srcW * padRatio);
+  const offY = Math.round(srcH * padRatio);
+  const width = srcW + offX * 2;
+  const height = srcH + offY * 2;
+  const padded = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < padded.length; i += 4) {
+    padded[i] = 127;
+    padded[i + 1] = 127;
+    padded[i + 2] = 127;
+    padded[i + 3] = 255;
+  }
+  for (let y = 0; y < srcH; y++) {
+    const srcStart = y * srcW * 4;
+    const dstStart = ((y + offY) * width + offX) * 4;
+    padded.set(rgba.subarray(srcStart, srcStart + srcW * 4), dstStart);
+  }
+  return { padded, width, height, offX, offY };
+}
+
+async function detectOnRgba(
+  rgba: Uint8ClampedArray<ArrayBufferLike>,
+  srcW: number,
+  srcH: number,
+  inputSize: number,
+  detScoreThreshold: number
+) {
+  if (!detSession) throw new Error('Detection session not initialized.');
+  const { tensor, scale, padX, padY } = buildDetTensor(rgba, srcW, srcH, inputSize);
+  const inputName = detSession.inputNames[0];
+  const outputs = await detSession.run({ [inputName]: tensor });
+  const names = detSession.outputNames;
+
+  // det_500m outputs are ordered [score8, score16, score32, bbox8, bbox16, bbox32, kps8, kps16, kps32]
+  const strides = [8, 16, 32];
+  const strideOutputs: ScrfdStrideOutput[] = strides.map((stride, i) => ({
+    stride,
+    scores: outputs[names[i]].data as Float32Array,
+    bboxes: outputs[names[i + 3]].data as Float32Array,
+    kps: outputs[names[i + 6]].data as Float32Array,
+  }));
+
+  return decodeScrfdStrides(strideOutputs, inputSize, scale, detScoreThreshold, 0.4, padX, padY, 2);
+}
+
+self.onmessage = async (event: MessageEvent) => {
+  const msg = event.data as
+    | { type: 'init'; preferWebGpu?: boolean }
+    | {
+        type: 'analyze';
+        id: string;
+        rgba: ArrayBuffer;
+        width: number;
+        height: number;
+        inputSize: number;
+        retryCloseup?: boolean;
+        detScoreThreshold?: number;
+      };
+
+  try {
+    if (msg.type === 'init') {
+      const provider = await ensureInitialized(msg.preferWebGpu !== false);
+      self.postMessage({ type: 'ready', provider });
+      return;
+    }
+
+    if (msg.type === 'analyze') {
+      const t0 = performance.now();
+      const provider = await ensureInitialized(true);
+      const rgba = new Uint8ClampedArray(msg.rgba);
+      const inputSize = msg.inputSize || 640;
+      const scoreThresh = msg.detScoreThreshold ?? 0.45;
+
+      let workRgba: Uint8ClampedArray<ArrayBufferLike> = rgba;
+      let workW = msg.width;
+      let workH = msg.height;
+      let dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+
+      if (dets.length === 0 && msg.retryCloseup) {
+        const p = padRgbaImage(rgba, msg.width, msg.height, 0.25);
+        const retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
+        if (retryDets.length > 0) {
+          workRgba = p.padded;
+          workW = p.width;
+          workH = p.height;
+          dets = retryDets;
+        }
+      }
+
+      if (!recSession) throw new Error('Recognition session not initialized.');
+      const recInputName = recSession.inputNames[0];
+      const recOutputName = recSession.outputNames[0];
+
+      const faces = [];
+      for (const det of dets) {
+        const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
+        const blurScore = computeLaplacianVariance(aligned, 112, 112);
+        const recTensor = buildRecTensor(aligned);
+        const recOut = await recSession.run({ [recInputName]: recTensor });
+        const embRaw = recOut[recOutputName].data as Float32Array;
+        const embedding = l2NormalizeFloat32(embRaw);
+
+        const faceW = Math.max(0, det.bbox[2] - det.bbox[0]);
+        const faceH = Math.max(0, det.bbox[3] - det.bbox[1]);
+        faces.push({
+          bbox: det.bbox.map((v) => Number(v.toFixed(1))),
+          landmarks_5: det.landmarks5.map(([x, y]) => [Number(x.toFixed(1)), Number(y.toFixed(1))]),
+          det_score: Number(det.score.toFixed(4)),
+          blur_score: Number(blurScore.toFixed(1)),
+          face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),
+          embedding,
+        });
+      }
+
+      self.postMessage({
+        type: 'result',
+        id: msg.id,
+        provider,
+        faces,
+        elapsedMs: Math.round(performance.now() - t0),
+      });
+    }
+  } catch (err) {
+    self.postMessage({
+      type: 'error',
+      id: 'id' in msg ? msg.id : undefined,
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+};
