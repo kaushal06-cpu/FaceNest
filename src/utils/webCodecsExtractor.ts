@@ -21,23 +21,57 @@ export function isWebmFile(file: File): boolean {
   return file.type === 'video/webm' || /\.webm$/i.test(file.name);
 }
 
-export function explainUnsupportedVideoFormat(file: File, rawError?: string): string {
+export function formatCodecLabel(codec: string): string {
+  const c = codec.trim().toLowerCase();
+  if (!c) return 'Unknown codec';
+  if (c.startsWith('avc1') || c.startsWith('avc3')) return `H.264 / AVC (${codec})`;
+  if (c.startsWith('hvc1') || c.startsWith('hev1')) return `H.265 / HEVC (${codec})`;
+  if (c.startsWith('dvh1') || c.startsWith('dvhe')) return `Dolby Vision / HEVC (${codec})`;
+  if (c.startsWith('av01')) return `AV1 (${codec})`;
+  if (c.startsWith('vp09') || c === 'vp9') return `VP9 (${codec})`;
+  if (c.startsWith('vp08') || c === 'vp8') return `VP8 (${codec})`;
+  if (c.startsWith('mp4v')) return `MPEG-4 Part 2 (${codec})`;
+  if (c.startsWith('theo')) return `Theora (${codec})`;
+  return codec;
+}
+
+export function explainUnsupportedVideoFormat(
+  file: File,
+  rawError?: string,
+  detectedCodec?: string
+): string {
   const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const safeName = file.name.replace(/"/g, '\\"');
+  const ffmpegCmd = `ffmpeg -i "${safeName}" -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart converted.mp4`;
+  const hint = `Convert to standard MP4 (H.264) using HandBrake (Fast 1080p30 preset) or: ${ffmpegCmd}`;
+
+  const codecStr = `${detectedCodec ?? ''} ${rawError ?? ''}`.toLowerCase();
+  const label = detectedCodec ? formatCodecLabel(detectedCodec) : null;
+
   if (ext === 'avi' || ext === 'wmv' || ext === 'flv') {
-    return `"${file.name}" uses an older format (.${ext}) that web browsers cannot play or read directly. Convert it to MP4 (H.264) or WebM first.`;
+    return `"${file.name}" uses an older format (.${ext})${label ? ` with codec ${label}` : ''} that web browsers cannot decode directly. ${hint}`;
   }
   if (ext === 'mkv') {
-    return `"${file.name}" is an MKV container. Most phone and desktop browsers only read MP4 (H.264) or WebM. Convert or remux it to MP4 first.`;
+    return `"${file.name}" is an MKV container${label ? ` using ${label}` : ''}. Most phone and desktop browsers only read MP4 (H.264) or WebM. ${hint}`;
   }
-  if (/hevc|hvc1|hev1|h\.265/i.test(rawError ?? '')) {
-    return `"${file.name}" uses H.265/HEVC video, which this browser cannot decode directly. Try Safari on Apple devices, or convert the video to standard MP4 (H.264).`;
+  if (/dvhe|dvh1|dolby/i.test(codecStr)) {
+    return `"${file.name}" uses ${label ?? 'Dolby Vision (HDR)'}, which this browser cannot decode directly. Turn off HDR/Dolby Vision when recording, or convert it to standard 8-bit MP4 (H.264). ${hint}`;
   }
-  if (/av01|av1/i.test(rawError ?? '')) {
-    return `"${file.name}" uses AV1 video, which this device does not support yet. Convert it to MP4 (H.264) or WebM (VP9).`;
+  if (/hevc|hvc1|hev1|h\.265/i.test(codecStr)) {
+    return `"${file.name}" uses ${label ?? 'H.265/HEVC video'}, which this browser cannot decode directly. Try Safari on Apple devices, switch your phone camera to "Most compatible" (H.264), or convert it. ${hint}`;
+  }
+  if (/av01|\bav1\b/i.test(codecStr)) {
+    return `"${file.name}" uses ${label ?? 'AV1 video'}, which this device cannot decode yet. ${hint}`;
+  }
+  if (/mp4v/i.test(codecStr)) {
+    return `"${file.name}" uses ${label ?? 'MPEG-4 Part 2'}, which modern browsers no longer decode. ${hint}`;
+  }
+  if (label) {
+    return `This browser cannot decode "${file.name}" (detected codec: ${label}). ${hint}`;
   }
   return rawError
-    ? `This browser could not open "${file.name}". ${rawError} For best compatibility across phones and PCs, use MP4 (H.264) or WebM (VP8/VP9).`
-    : `This browser could not read "${file.name}". For best compatibility across phones and PCs, use MP4 (H.264) or WebM (VP8/VP9).`;
+    ? `This browser could not open "${file.name}". ${rawError} ${hint}`
+    : `This browser could not read "${file.name}". ${hint}`;
 }
 
 function getCodecDescription(mp4file: ReturnType<typeof createFile>, track: Track): Uint8Array | undefined {
@@ -76,6 +110,195 @@ export interface AccurateMp4Meta {
   exactFrameCount: number;
   fps: number;
   codec: string;
+  description?: Uint8Array;
+}
+
+export interface VideoFileSignatureInfo {
+  sizeBytes: number;
+  container: string;
+  brand?: string;
+  hasMoov?: boolean;
+  hasMoof?: boolean;
+  codecFourCC?: string;
+  headerHex?: string;
+}
+
+const KNOWN_VIDEO_FOURCCS = [
+  'hvc1',
+  'hev1',
+  'dvh1',
+  'dvhe',
+  'avc1',
+  'avc3',
+  'av01',
+  'vp09',
+  'vp08',
+  'mp4v',
+  'apch',
+  'apcn',
+  'apcs',
+  'apco',
+  'ap4h',
+  's263',
+  'h263',
+  'MJPG',
+  'XVID',
+  'DIVX',
+];
+
+function scanForCodecFourCC(bytes: Uint8Array): string | undefined {
+  // Search inside every `stsd` box in `moov` (audio/metadata tracks can precede video).
+  const text = new TextDecoder('latin1').decode(bytes);
+  const checkSlice = (start: number, end: number): string | undefined => {
+    const region = text.slice(start, end);
+    for (const tag of KNOWN_VIDEO_FOURCCS) {
+      let idx = region.indexOf(tag);
+      while (idx >= 0) {
+        const off = start + idx;
+        if (off >= 4 && off + 4 <= bytes.length) {
+          const size =
+            ((bytes[off - 4] << 24) >>> 0) +
+            (bytes[off - 3] << 16) +
+            (bytes[off - 2] << 8) +
+            bytes[off - 1];
+          if (size >= 16 && size <= 65536) return tag;
+        }
+        idx = region.indexOf(tag, idx + 4);
+      }
+    }
+    return undefined;
+  };
+
+  let stsdPos = text.indexOf('stsd');
+  let foundStsd = false;
+  while (stsdPos >= 0) {
+    foundStsd = true;
+    const hit = checkSlice(stsdPos, Math.min(text.length, stsdPos + 4096));
+    if (hit) return hit;
+    stsdPos = text.indexOf('stsd', stsdPos + 4);
+  }
+  return foundStsd ? undefined : checkSlice(0, text.length);
+}
+
+export async function inspectVideoFileSignature(file: File): Promise<VideoFileSignatureInfo> {
+  if (!file.size) return { sizeBytes: 0, container: 'empty file (0 bytes)' };
+  const headBuf = await file.slice(0, Math.min(file.size, 64)).arrayBuffer();
+  const h = new Uint8Array(headBuf);
+  const headerHex = Array.from(h.slice(0, 12))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join(' ');
+  const ascii4 = (off: number) =>
+    off + 4 <= h.length ? String.fromCharCode(h[off], h[off + 1], h[off + 2], h[off + 3]) : '';
+
+  if (h[0] === 0x1a && h[1] === 0x45 && h[2] === 0xdf && h[3] === 0xa3) {
+    return { sizeBytes: file.size, container: 'Matroska/WebM (EBML)', headerHex };
+  }
+  if (ascii4(0) === 'RIFF' && ascii4(8) === 'AVI ') {
+    return { sizeBytes: file.size, container: 'AVI (RIFF)', headerHex };
+  }
+  if (ascii4(0) === 'OggS') {
+    return { sizeBytes: file.size, container: 'Ogg', headerHex };
+  }
+  if (ascii4(0).startsWith('FLV')) {
+    return { sizeBytes: file.size, container: 'FLV', headerHex };
+  }
+  const headText = new TextDecoder('latin1').decode(h).trimStart().toLowerCase();
+  if (headText.startsWith('<!doctype') || headText.startsWith('<html') || headText.startsWith('{')) {
+    return { sizeBytes: file.size, container: 'text/HTML (not a video file)', headerHex };
+  }
+
+  const box4 = ascii4(4);
+  if (box4 === 'ftyp' || box4 === 'moov' || box4 === 'mdat' || box4 === 'wide' || box4 === 'free') {
+    const brand = box4 === 'ftyp' ? ascii4(8).trim() : undefined;
+    // Walk top-level boxes to find moov / moof
+    let pos = 0;
+    let hops = 0;
+    let moovOffset = -1;
+    let moovSize = 0;
+    let hasMoof = false;
+    while (pos + 8 <= file.size && hops < 512) {
+      hops += 1;
+      const bHdr = await file.slice(pos, Math.min(file.size, pos + 16)).arrayBuffer();
+      if (bHdr.byteLength < 8) break;
+      const dv = new DataView(bHdr);
+      let bSize = dv.getUint32(0, false);
+      const bType = String.fromCharCode(
+        dv.getUint8(4),
+        dv.getUint8(5),
+        dv.getUint8(6),
+        dv.getUint8(7)
+      );
+      if (bSize === 1) {
+        if (bHdr.byteLength < 16) break;
+        bSize = dv.getUint32(8, false) * 0x100000000 + dv.getUint32(12, false);
+      } else if (bSize === 0) {
+        bSize = file.size - pos;
+      }
+      if (bSize < 8) break;
+      if (bType === 'moov' && moovOffset < 0) {
+        moovOffset = pos;
+        moovSize = bSize;
+      } else if (bType === 'moof') {
+        hasMoof = true;
+      }
+      pos += bSize;
+    }
+
+    let codecFourCC: string | undefined;
+    if (moovOffset >= 0 && moovSize > 0) {
+      const scanLen = Math.min(moovSize, 4 * 1024 * 1024, file.size - moovOffset);
+      const moovBytes = new Uint8Array(
+        await file.slice(moovOffset, moovOffset + scanLen).arrayBuffer()
+      );
+      codecFourCC = scanForCodecFourCC(moovBytes);
+    }
+
+    return {
+      sizeBytes: file.size,
+      container: hasMoof ? 'Fragmented MP4' : 'MP4/MOV (ISOBMFF)',
+      brand,
+      hasMoov: moovOffset >= 0,
+      hasMoof,
+      codecFourCC,
+      headerHex,
+    };
+  }
+
+  return { sizeBytes: file.size, container: 'unrecognized header', headerHex };
+}
+
+/**
+ * Finds the file byte offset and size of the top-level MP4 `moov` box without reading
+ * the entire `mdat` payload — handles large non-faststart phone recordings in milliseconds.
+ */
+async function findTopLevelMoovRange(file: File): Promise<{ offset: number; size: number } | null> {
+  let pos = 0;
+  let hops = 0;
+  while (pos + 8 <= file.size && hops < 512) {
+    hops += 1;
+    const hdr = await file.slice(pos, Math.min(file.size, pos + 16)).arrayBuffer();
+    if (hdr.byteLength < 8) return null;
+    const dv = new DataView(hdr);
+    let size = dv.getUint32(0, false);
+    const type = String.fromCharCode(
+      dv.getUint8(4),
+      dv.getUint8(5),
+      dv.getUint8(6),
+      dv.getUint8(7)
+    );
+    if (size === 1) {
+      if (hdr.byteLength < 16) return null;
+      const hi = dv.getUint32(8, false);
+      const lo = dv.getUint32(12, false);
+      size = hi * 0x100000000 + lo;
+    } else if (size === 0) {
+      size = file.size - pos;
+    }
+    if (size < 8) return null;
+    if (type === 'moov') return { offset: pos, size };
+    pos += size;
+  }
+  return null;
 }
 
 export async function probeMp4AccurateMeta(file: File): Promise<AccurateMp4Meta | null> {
@@ -96,6 +319,7 @@ export async function probeMp4AccurateMeta(file: File): Promise<AccurateMp4Meta 
         const dur = vt.duration && vt.timescale ? vt.duration / vt.timescale : info.duration / info.timescale;
         const nb = vt.nb_samples || 0;
         const fps = dur > 0 && nb > 0 ? nb / dur : 30;
+        const description = getCodecDescription(mp4file, vt);
         done({
           width: vt.video?.width || vt.track_width || 0,
           height: vt.video?.height || vt.track_height || 0,
@@ -103,13 +327,39 @@ export async function probeMp4AccurateMeta(file: File): Promise<AccurateMp4Meta 
           exactFrameCount: nb,
           fps: Number(fps.toFixed(3)),
           codec: vt.codec || '',
+          description,
         });
       };
       mp4file.onError = () => done(null);
 
-      // Read first up to 16MB (faststart MP4s), and tail if needed for non-faststart moov
-      const CHUNK = 2 * 1024 * 1024;
       (async () => {
+        // Fast path: jump straight to top-level `moov` box (handles large non-faststart Android MP4s)
+        const moovRange = await findTopLevelMoovRange(file);
+        if (moovRange && moovRange.size <= 32 * 1024 * 1024) {
+          const headEnd = Math.min(file.size, 64 * 1024);
+          if (moovRange.offset > headEnd) {
+            const ftypBuf = await file.slice(0, headEnd).arrayBuffer();
+            mp4file.appendBuffer(Object.assign(ftypBuf, { fileStart: 0 }) as Parameters<typeof mp4file.appendBuffer>[0]);
+            const moovBuf = await file
+              .slice(moovRange.offset, Math.min(file.size, moovRange.offset + moovRange.size))
+              .arrayBuffer();
+            mp4file.appendBuffer(
+              Object.assign(moovBuf, { fileStart: moovRange.offset }) as Parameters<typeof mp4file.appendBuffer>[0]
+            );
+          } else {
+            const combinedBuf = await file
+              .slice(0, Math.min(file.size, moovRange.offset + moovRange.size))
+              .arrayBuffer();
+            mp4file.appendBuffer(
+              Object.assign(combinedBuf, { fileStart: 0 }) as Parameters<typeof mp4file.appendBuffer>[0]
+            );
+          }
+          if (!settled) mp4file.flush();
+          if (settled) return;
+        }
+
+        // Fallback: read first up to 16MB (faststart MP4s), and tail up to 16MB
+        const CHUNK = 2 * 1024 * 1024;
         let offset = 0;
         const maxHead = Math.min(file.size, 16 * 1024 * 1024);
         while (!settled && offset < maxHead) {
@@ -120,17 +370,33 @@ export async function probeMp4AccurateMeta(file: File): Promise<AccurateMp4Meta 
           offset = end;
         }
         if (!settled && file.size > maxHead) {
-          const tailStart = Math.max(maxHead, file.size - 8 * 1024 * 1024);
+          const tailStart = Math.max(maxHead, file.size - 16 * 1024 * 1024);
           const tailBuf = await file.slice(tailStart, file.size).arrayBuffer();
           const ab = Object.assign(tailBuf, { fileStart: tailStart });
           mp4file.appendBuffer(ab as Parameters<typeof mp4file.appendBuffer>[0]);
         }
+        if (!settled) mp4file.flush();
         if (!settled) done(null);
       })().catch(() => done(null));
     });
     return meta;
   } catch {
     return null;
+  }
+}
+
+export async function isMp4WebCodecsConfigSupported(meta: AccurateMp4Meta): Promise<boolean> {
+  if (!isWebCodecsSupported() || !meta.codec) return false;
+  try {
+    const res = await VideoDecoder.isConfigSupported({
+      codec: meta.codec,
+      codedWidth: meta.width || undefined,
+      codedHeight: meta.height || undefined,
+      ...(meta.description ? { description: meta.description } : {}),
+    });
+    return Boolean(res.supported);
+  } catch {
+    return false;
   }
 }
 

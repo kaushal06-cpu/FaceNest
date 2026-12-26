@@ -45,7 +45,10 @@ import {
 import {
   explainUnsupportedVideoFormat,
   extractMp4FramesWithWebCodecs,
+  formatCodecLabel,
+  inspectVideoFileSignature,
   isMp4File,
+  isMp4WebCodecsConfigSupported,
   isWebCodecsSupported,
   probeMp4AccurateMeta,
 } from '../utils/webCodecsExtractor';
@@ -370,44 +373,104 @@ export function VideoExtractView({
     }
 
     if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-    const nextUrl = URL.createObjectURL(file);
+    const previewBlob =
+      (!file.type || file.type === 'application/octet-stream') && isMp4File(file)
+        ? file.slice(0, file.size, 'video/mp4')
+        : file;
+    const nextUrl = URL.createObjectURL(previewBlob);
     previewUrlRef.current = nextUrl;
     setVideoFile(file);
     setVideoMetaLabel(`${file.name} (${formatBytes(file.size)})`);
     setVideoPreviewUrl(nextUrl);
 
-    try {
-      const [basicMeta, accurateMeta] = await Promise.all([
-        probeBrowserVideo(file),
-        isMp4File(file) ? probeMp4AccurateMeta(file) : Promise.resolve(null),
-      ]);
-      if (accurateMeta && accurateMeta.durationSeconds > 0) {
+    const [basicRes, accurateRes] = await Promise.allSettled([
+      probeBrowserVideo(file),
+      isMp4File(file) ? probeMp4AccurateMeta(file) : Promise.resolve(null),
+    ]);
+    const basicMeta = basicRes.status === 'fulfilled' ? basicRes.value : null;
+    const accurateMeta = accurateRes.status === 'fulfilled' ? accurateRes.value : null;
+    const basicErr =
+      basicRes.status === 'rejected'
+        ? basicRes.reason instanceof Error
+          ? basicRes.reason.message
+          : 'Browser could not decode this video format.'
+        : undefined;
+
+    if (accurateMeta && accurateMeta.durationSeconds > 0) {
+      const wcSupported = await isMp4WebCodecsConfigSupported(accurateMeta);
+      if (basicMeta || wcSupported) {
         setBrowserMeta({
-          width: accurateMeta.width || basicMeta.width,
-          height: accurateMeta.height || basicMeta.height,
+          width: accurateMeta.width || basicMeta?.width || 0,
+          height: accurateMeta.height || basicMeta?.height || 0,
           durationSeconds: accurateMeta.durationSeconds,
-          estimatedSourceFps: accurateMeta.fps || basicMeta.estimatedSourceFps,
+          estimatedSourceFps: accurateMeta.fps || basicMeta?.estimatedSourceFps || 30,
           exactFrameCount: accurateMeta.exactFrameCount || undefined,
           codec: accurateMeta.codec || undefined,
           accurateMethod: true,
         });
-      } else {
-        setBrowserMeta({ ...basicMeta, accurateMethod: false });
+        if (!basicMeta && wcSupported) {
+          setNotice(
+            `Preview is unavailable in this browser for ${formatCodecLabel(accurateMeta.codec)}, but frame-accurate WebCodecs extraction is ready.`
+          );
+        } else if (isSameDraftFile) {
+          setNotice(
+            `Matched saved progress for "${file.name}" (${savedDraft.completedCount.toLocaleString()} frames saved). Tap Resume extraction to continue.`
+          );
+        }
+        return;
       }
+
+      // Neither <video> nor WebCodecs can decode this codec — report exact codec & conversion steps
+      const sig = await inspectVideoFileSignature(file).catch(() => null);
+      const diagParts = [
+        `size ${formatBytes(file.size)}`,
+        `type ${file.type || 'empty'}`,
+        sig ? `container ${sig.container}` : '',
+        sig?.brand ? `brand ${sig.brand}` : '',
+        sig?.hasMoov !== undefined ? `moov ${sig.hasMoov ? 'yes' : 'missing'}` : '',
+        sig?.hasMoof ? 'moof yes' : '',
+        accurateMeta.codec ? `codec ${accurateMeta.codec}` : sig?.codecFourCC ? `codec ${sig.codecFourCC}` : '',
+        basicErr && /MEDIA_ERR_/.test(basicErr) ? basicErr.match(/MEDIA_ERR_[A-Z_]+(?::[^)]*)?/)?.[0] ?? '' : '',
+      ].filter(Boolean);
+      setBrowserMeta(null);
+      setError(
+        `${explainUnsupportedVideoFormat(file, basicErr, accurateMeta.codec || sig?.codecFourCC)}${
+          diagParts.length ? ` [Details: ${diagParts.join(', ')}]` : ''
+        }`
+      );
+      return;
+    }
+
+    if (basicMeta) {
+      setBrowserMeta({ ...basicMeta, accurateMethod: false });
       if (isSameDraftFile) {
         setNotice(
           `Matched saved progress for "${file.name}" (${savedDraft.completedCount.toLocaleString()} frames saved). Tap Resume extraction to continue.`
         );
       }
-    } catch (err) {
-      setBrowserMeta(null);
-      setError(
-        explainUnsupportedVideoFormat(
-          file,
-          err instanceof Error ? err.message : undefined
-        )
-      );
+      return;
     }
+
+    const sig = await inspectVideoFileSignature(file).catch(() => null);
+    const detectedCodec = accurateMeta?.codec || sig?.codecFourCC;
+    const diagParts = [
+      `size ${formatBytes(file.size)}`,
+      `type ${file.type || 'empty'}`,
+      sig ? `container ${sig.container}` : '',
+      sig?.brand ? `brand ${sig.brand}` : '',
+      sig?.hasMoov !== undefined ? `moov ${sig.hasMoov ? 'yes' : 'missing'}` : '',
+      sig?.hasMoof ? 'moof yes' : '',
+      detectedCodec ? `codec ${detectedCodec}` : '',
+      sig?.container === 'unrecognized header' && sig.headerHex ? `header ${sig.headerHex}` : '',
+      basicErr && /MEDIA_ERR_/.test(basicErr) ? basicErr.match(/MEDIA_ERR_[A-Z_]+(?::[^)]*)?/)?.[0] ?? '' : '',
+    ].filter(Boolean);
+
+    setBrowserMeta(null);
+    setError(
+      `${explainUnsupportedVideoFormat(file, basicErr, detectedCodec)}${
+        diagParts.length ? ` [Details: ${diagParts.join(', ')}]` : ''
+      }`
+    );
   };
 
   const handleVideoPicked = (e: ChangeEvent<HTMLInputElement>) => {
@@ -662,7 +725,8 @@ export function VideoExtractView({
       setError(
         explainUnsupportedVideoFormat(
           videoFile,
-          err instanceof Error ? err.message : undefined
+          err instanceof Error ? err.message : undefined,
+          browserMeta.codec
         )
       );
     } finally {

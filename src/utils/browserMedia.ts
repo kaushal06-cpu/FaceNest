@@ -226,7 +226,28 @@ export async function probeBrowserVideo(file: File): Promise<{
   try {
     await new Promise<void>((resolve, reject) => {
       video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error('Browser could not decode this video format.'));
+      video.onerror = () => {
+        const code = video.error?.code;
+        const msg = video.error?.message;
+        const codeLabel =
+          code === 1
+            ? 'MEDIA_ERR_ABORTED'
+            : code === 2
+              ? 'MEDIA_ERR_NETWORK'
+              : code === 3
+                ? 'MEDIA_ERR_DECODE'
+                : code === 4
+                  ? 'MEDIA_ERR_SRC_NOT_SUPPORTED'
+                  : '';
+        const detail = [codeLabel, msg].filter(Boolean).join(': ');
+        reject(
+          new Error(
+            detail
+              ? `Browser could not decode this video format (${detail}).`
+              : 'Browser could not decode this video format.'
+          )
+        );
+      };
       video.src = url;
     });
     const durationSeconds = Number.isFinite(video.duration) ? video.duration : 0;
