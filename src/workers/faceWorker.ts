@@ -223,7 +223,7 @@ async function ensureInitialized(
     }
 
     const tryProviders: Array<{ name: 'WebGPU' | 'WASM'; eps: string[] }> = [];
-    if (preferWebGpu && (await hasWebGpuAdapter())) {
+        if (false && preferWebGpu && (await hasWebGpuAdapter())) {
       tryProviders.push({ name: 'WebGPU', eps: ['webgpu', 'wasm'] });
     }
     tryProviders.push({ name: 'WASM', eps: ['wasm'] });
