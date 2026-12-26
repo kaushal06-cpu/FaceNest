@@ -806,9 +806,13 @@ export function ExtrasView({
               {searchingSelfie ? 'Matching...' : 'Search'}
             </button>
           </div>
-          {(!selfieFile || !canSearchSelfie) && (
+          {(!selfieFile || !canSearchSelfie || searchingSelfie) && (
             <p className="text-[11px] text-[var(--fn-muted)]">
-              {!canSearchSelfie ? noRunReason : 'Choose a selfie image above to search.'}
+              {searchingSelfie
+                ? 'Search disabled: matching selfie against indexed faces...'
+                : !canSearchSelfie
+                  ? `Search disabled: ${noRunReason}`
+                  : 'Search disabled: choose a selfie image above first.'}
             </p>
           )}
           {selfieMatchedPeople.length > 0 && (
@@ -1142,9 +1146,11 @@ export function ExtrasView({
           </div>
           {timelines.length === 0 ? (
             <p className="text-xs text-[var(--fn-muted)]">
-              {!hasActiveFaces || !isVideoRun
-                ? 'Extract & sort a video in the Video tab (or reopen a video run from History) to compute timelines.'
-                : 'Shows timestamp ranges when each person appears in the sorted video run.'}
+              {!hasActiveFaces
+                ? `Compute disabled: ${noRunReason}`
+                : !isVideoRun
+                  ? 'Compute disabled: the active run is a photo sort. Extract & sort a video in the Video tab (or reopen a video run from History).'
+                  : 'Shows timestamp ranges when each person appears in the sorted video run.'}
             </p>
           ) : (
             <div className="space-y-3 max-h-56 overflow-y-auto text-xs">

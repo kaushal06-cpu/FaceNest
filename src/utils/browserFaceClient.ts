@@ -214,7 +214,7 @@ async function initSlot(
 }
 
 export async function ensureBrowserFaceEngine(
-  preferWebGpu = true,
+  preferWebGpu = false,
   recModel: RecModelKind = 'mbf'
 ): Promise<'WebGPU' | 'WASM'> {
   if (sharedSlots.length > 0 && sharedProvider && sharedRecModel === recModel) {
@@ -234,7 +234,7 @@ export async function ensureBrowserFaceEngine(
 
 async function ensureWorkerPool(
   recModel: RecModelKind,
-  preferWebGpu = true
+  preferWebGpu = false
 ): Promise<{
   slots: WorkerSlot[];
   provider: 'WebGPU' | 'WASM';
@@ -348,22 +348,35 @@ async function decodeBlobToRgba(
     }
   }
 
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Canvas 2D unavailable.');
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const rgbaBuffer = imageData.data.buffer.slice(0);
-
-  // Save a moderately sized JPEG copy in IndexedDB for instant reopening, ZIPs, Studio & Extras
+  const canvasW = canvas.width;
+  const canvasH = canvas.height;
+  let rgbaBuffer: ArrayBuffer;
   let previewBlob: Blob = blob;
-  if (blob.size > 380 * 1024 || canvas.width < srcW) {
-    const jpeg = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
-    if (jpeg) previewBlob = jpeg;
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas 2D unavailable.');
+    const imageData = ctx.getImageData(0, 0, canvasW, canvasH);
+    // Transfer the backing buffer directly when it fills the entire ArrayBuffer (halves peak RAM on phones).
+    rgbaBuffer =
+      imageData.data.byteOffset === 0 && imageData.data.byteLength === imageData.data.buffer.byteLength
+        ? imageData.data.buffer
+        : imageData.data.buffer.slice(imageData.data.byteOffset, imageData.data.byteOffset + imageData.data.byteLength);
+
+    // Save a moderately sized JPEG copy in IndexedDB for instant reopening, ZIPs, Studio & Extras
+    if (blob.size > 380 * 1024 || canvasW < srcW) {
+      const jpeg = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
+      if (jpeg) previewBlob = jpeg;
+    }
+  } finally {
+    // Release iOS Safari / Android Chrome canvas backing-store memory immediately.
+    canvas.width = 0;
+    canvas.height = 0;
   }
 
   return {
     rgba: rgbaBuffer,
-    width: canvas.width,
-    height: canvas.height,
+    width: canvasW,
+    height: canvasH,
     previewBlob,
   };
 }
@@ -376,7 +389,7 @@ export async function analyzeSingleImageInBrowser(
   provider: 'WebGPU' | 'WASM';
   faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
 }> {
-  const provider = await ensureBrowserFaceEngine(true, recModel);
+  const provider = await ensureBrowserFaceEngine(false, recModel);
   const slot = sharedSlots[0];
   const decoded = await decodeBlobToRgba(blob, Math.max(640, inputSize));
   const id = `single_${++reqSeq}`;
@@ -608,7 +621,7 @@ export async function runBrowserFaceSort(
     message: 'Preparing on-device face sorting...',
   });
 
-  const { slots, provider, recModelUsed: recModel, fallbackReason } = await ensureWorkerPool(requestedModel, true);
+  const { slots, provider, recModelUsed: recModel, fallbackReason } = await ensureWorkerPool(requestedModel, false);
   if (fallbackReason) {
     options.onFallbackNotice?.(fallbackReason);
   }

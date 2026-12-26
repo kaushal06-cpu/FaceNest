@@ -200,6 +200,16 @@ export function VideoExtractView({
   }, [videoFile, browserMeta, savedDraft?.expectedTotal]);
 
   useEffect(() => {
+    if (!extracting) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [extracting]);
+
+  useEffect(() => {
     return () => {
       cancelExtractRef.current = true;
       pausedRef.current = false;

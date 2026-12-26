@@ -992,4 +992,35 @@ export function isValidFaceCacheEntry(
   return true;
 }
 
+export interface UnreadableGroup {
+  reason: string;
+  count: number;
+  paths: string[];
+}
+
+/**
+ * Groups failed/unreadable file records by normalized error reason so many
+ * identical failures display as one summary line with a Retry action instead
+ * of hundreds of repeated rows.
+ */
+export function groupUnreadableFiles(
+  files: Array<{ path: string; reason: string }>
+): UnreadableGroup[] {
+  const byReason = new Map<string, { reason: string; paths: string[] }>();
+  for (const f of files) {
+    const cleanReason = (f.reason || 'Unreadable file.').replace(/\s+/g, ' ').trim();
+    const key = cleanReason.toLowerCase();
+    const existing = byReason.get(key);
+    if (existing) {
+      existing.paths.push(f.path);
+    } else {
+      byReason.set(key, { reason: cleanReason, paths: [f.path] });
+    }
+  }
+  return Array.from(byReason.values())
+    .map((g) => ({ reason: g.reason, count: g.paths.length, paths: g.paths }))
+    .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.reason.localeCompare(b.reason)));
+}
+
+
 

@@ -189,6 +189,16 @@ export function StudioView({
     };
   }, []);
 
+  useEffect(() => {
+    if (!busy) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [busy]);
+
   // Restore saved Studio draft after page refresh (no data loss)
   useEffect(() => {
     let active = true;

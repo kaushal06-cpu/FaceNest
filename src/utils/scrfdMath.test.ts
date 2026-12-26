@@ -16,6 +16,7 @@ import {
   findBlurryPhotosInResult,
   formatDuration,
   generateCrowdTiles,
+  groupUnreadableFiles,
   invertAffine2x3,
   isPlausibleHumanFaceDetection,
   isValidFaceCacheEntry,
@@ -489,6 +490,62 @@ test('bundled ONNX models (det_500m.onnx and w600k_mbf.onnx) exist as real binar
     assert.equal(head.startsWith('<!doctype') || head.startsWith('<html'), false, `Model is HTML fallback: ${label}`);
   }
 });
+
+test('clusterByAverageLink never puts two faces from the same photo into one person cluster', () => {
+  const faces = [
+    {
+      face_id: 'f1',
+      photo_path: 'group_01.jpg',
+      det_score: 0.95,
+      blur_score: 140,
+      face_size_px: 120,
+      embedding: [1, 0, 0],
+    },
+    {
+      face_id: 'f2',
+      photo_path: 'group_01.jpg',
+      det_score: 0.94,
+      blur_score: 135,
+      face_size_px: 118,
+      embedding: [0.999, 0.02, 0], // nearly identical embedding, same photo
+    },
+    {
+      face_id: 'f3',
+      photo_path: 'group_01.jpg',
+      det_score: 0.85,
+      blur_score: 30, // blurry review face from the same photo
+      face_size_px: 100,
+      embedding: [0.998, 0.01, 0],
+    },
+  ];
+  const { clusters, review } = clusterByAverageLink(faces, 0.35, 0.6, 75, 56, {
+    mustLink: [['group_01.jpg::f1', 'group_01.jpg::f2']],
+    cannotLink: [],
+  });
+  assert.equal(clusters.length, 2, 'Two good faces in the same photo must stay separate');
+  for (const c of clusters) {
+    assert.equal(c.face_ids.length, 1, `Cluster ${c.cluster_id} contains multiple faces from the same photo`);
+  }
+  assert.equal(review.length, 1, 'Blurry face from the same photo must stay in review rather than doubling');
+});
+
+test('groupUnreadableFiles collapses many identical errors into one summary entry sorted by count', () => {
+  const many = [
+    ...Array.from({ length: 200 }, (_, i) => ({
+      path: `IMG_${i}.heic`,
+      reason: 'Image format could not be decoded by this browser.',
+    })),
+    { path: 'bad_a.jpg', reason: 'File is empty.' },
+    { path: 'bad_b.jpg', reason: '  file is empty.  ' },
+  ];
+  const grouped = groupUnreadableFiles(many);
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].count, 200);
+  assert.equal(grouped[1].count, 2);
+  assert.equal(grouped[0].paths.length, 200);
+  assert.deepEqual(grouped[1].paths, ['bad_a.jpg', 'bad_b.jpg']);
+});
+
 
 
 

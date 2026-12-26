@@ -71,6 +71,7 @@ import {
 import { renderPdfToPages } from '../utils/pdfRender';
 import {
   classifyUploadedFiles,
+  groupUnreadableFiles,
   hydrateClusterPhotoPaths,
   type UploadCategoryStats,
 } from '../utils/scrfdMath';
@@ -1090,6 +1091,100 @@ export function SortView({
     progress?.status === 'loading-model' ||
     progress?.status === 'running' ||
     progress?.status === 'paused';
+
+  useEffect(() => {
+    if (!isWorking) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isWorking]);
+
+  const unreadableGroups = useMemo(
+    () => groupUnreadableFiles(activeResult?.unreadable_files ?? []),
+    [activeResult?.unreadable_files]
+  );
+
+  const handleRetryUnreadable = async (pathsToRetry: string[]) => {
+    if (isWorking) return;
+    if (!activeBrowserRun) {
+      setError('Re-select the failed files and tap Sort faces to retry.');
+      return;
+    }
+    const targetNames = new Set(pathsToRetry);
+    const sourcePool = checkedItems.length > 0 ? checkedItems : activeBrowserRun.items;
+    const retryItems: BrowserSortInputItem[] = sourcePool
+      .filter((it) => targetNames.has(it.name) || targetNames.has(it.id))
+      .map((it) => ({
+        id: it.id,
+        name: it.name,
+        relPath: it.relPath,
+        sourceKind: it.sourceKind,
+        timestampSeconds: 'timestampSeconds' in it ? it.timestampSeconds : undefined,
+        blob: it.blob,
+      }));
+    if (retryItems.length === 0) {
+      setError('Those failed files are not loaded on this page anymore. Re-select them above to retry.');
+      return;
+    }
+
+    setError(null);
+    setNotice(`Retrying ${retryItems.length} failed file(s)...`);
+    wasRunningRef.current = true;
+    const retryIds = new Set(retryItems.map((i) => i.id));
+    const existingItems = activeBrowserRun.items.filter((i) => !retryIds.has(i.id));
+    const existingIds = existingItems.map((i) => i.id);
+    const remainingUnreadable = activeBrowserRun.result.unreadable_files.filter(
+      (u) => !targetNames.has(u.path)
+    );
+    const combinedInput: BrowserSortInputItem[] = [
+      ...existingItems.map((it) => ({
+        id: it.id,
+        name: it.name,
+        relPath: it.relPath,
+        sourceKind: it.sourceKind,
+        timestampSeconds: it.timestampSeconds,
+        blob: it.blob,
+      })),
+      ...retryItems,
+    ];
+    const retryCheckpoint: SortCheckpointState = {
+      runId: activeBrowserRun.id,
+      total: combinedInput.length,
+      completedIds: existingIds,
+      allFaces: activeBrowserRun.result.all_faces ?? [],
+      noFacePaths: activeBrowserRun.result.no_face_paths.filter((p) => !retryIds.has(p)),
+      unreadableFiles: remainingUnreadable,
+      storedItems: existingItems,
+      thumbnails: activeBrowserRun.thumbnails,
+      elapsedBeforeMs: Math.max(0, activeBrowserRun.elapsedSeconds * 1000),
+      cacheHits: activeBrowserRun.cacheHits,
+      faceSeq: (activeBrowserRun.result.all_faces ?? []).length,
+    };
+    try {
+      const updatedRun = await runBrowserFaceSort(combinedInput, {
+        runType: activeBrowserRun.runType,
+        sourceLabel: activeBrowserRun.sourceLabel,
+        matchThreshold,
+        fastMode,
+        crowdMode,
+        retryCloseup,
+        resumeCheckpoint: retryCheckpoint,
+        onFallbackNotice: (reason) => setError(reason),
+        onProgress: setProgress,
+        controllerRef,
+      });
+      wasRunningRef.current = false;
+      onBrowserRunReady(updatedRun);
+      setNotice(`Retried ${retryItems.length} file(s). Remaining unreadable: ${updatedRun.result.unreadable_files.length}.`);
+    } catch (err) {
+      wasRunningRef.current = false;
+      const msg = err instanceof Error ? err.message : 'Retry failed.';
+      if (msg !== 'Sorting cancelled.') setError(msg);
+    }
+  };
 
   const pendingJob = savedDraft?.pendingJob ?? null;
 
@@ -2381,16 +2476,57 @@ export function SortView({
             </div>
           )}
 
-          {activeResult.unreadable_files.length > 0 && (
-            <div className="fn-card p-4 text-xs space-y-1">
-              <p className="font-medium text-[var(--fn-accent)]">
-                Unreadable files ({activeResult.unreadable_files.length})
-              </p>
-              {activeResult.unreadable_files.map((u, idx) => (
-                <p key={`${u.path}-${idx}`} className="text-[var(--fn-muted)] break-all">
-                  {u.path}: {u.reason}
+          {unreadableGroups.length > 0 && (
+            <div className="fn-card p-4 text-xs space-y-3 border-l-2 border-[var(--fn-accent)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-medium text-[var(--fn-accent)]">
+                  Unreadable files ({activeResult.unreadable_files.length} across {unreadableGroups.length}{' '}
+                  {unreadableGroups.length === 1 ? 'reason' : 'reasons'})
                 </p>
-              ))}
+                {unreadableGroups.length > 1 && (
+                  <button
+                    type="button"
+                    disabled={isWorking}
+                    onClick={() =>
+                      void handleRetryUnreadable(activeResult.unreadable_files.map((u) => u.path))
+                    }
+                    className="px-3 py-1.5 min-h-[36px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Retry all failed
+                  </button>
+                )}
+              </div>
+              <div className="divide-y divide-[var(--fn-border)]">
+                {unreadableGroups.map((group) => (
+                  <div key={group.reason} className="py-2.5 first:pt-0 last:pb-0 space-y-1.5">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <p className="text-[var(--fn-ink)] flex-1 min-w-0">
+                        <span className="font-medium tabular-nums">
+                          {group.count} {group.count === 1 ? 'file' : 'files'}:
+                        </span>{' '}
+                        <span className="text-[var(--fn-muted)]">{group.reason}</span>
+                      </p>
+                      <button
+                        type="button"
+                        disabled={isWorking}
+                        onClick={() => void handleRetryUnreadable(group.paths)}
+                        className="px-3 py-1.5 min-h-[36px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-[11px] font-medium inline-flex items-center gap-1 shrink-0 disabled:opacity-40 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Retry
+                      </button>
+                    </div>
+                    <details className="text-[11px] text-[var(--fn-muted)]">
+                      <summary className="cursor-pointer select-none hover:text-[var(--fn-ink)]">
+                        Show affected filenames ({group.count})
+                      </summary>
+                      <p className="mt-1 break-words leading-relaxed">
+                        {group.paths.slice(0, 40).join(', ')}
+                        {group.paths.length > 40 ? `, and ${group.paths.length - 40} more` : ''}
+                      </p>
+                    </details>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </section>

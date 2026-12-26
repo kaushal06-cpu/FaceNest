@@ -256,8 +256,9 @@ export function clusterByAverageLink(
       avgSim[i][j] = s;
       avgSim[j][i] = s;
 
+      const samePhoto = Boolean(good[i].photo_path) && good[i].photo_path === good[j].photo_path;
       const pk = pairKey(keys[i], keys[j]);
-      if (cannotSet.has(pk)) {
+      if (samePhoto || cannotSet.has(pk)) {
         forbidden[i][j] = 1;
         forbidden[j][i] = 1;
       } else if (mustSet.has(pk)) {
@@ -412,7 +413,9 @@ export function clusterByAverageLink(
       let blocked = false;
       for (const memberId of c.face_ids) {
         const mf = faceById.get(memberId);
-        if (mf && cannotSet.has(pairKey(fKey, faceConstraintKey(mf)))) {
+        if (!mf) continue;
+        const samePhoto = Boolean(f.photo_path) && mf.photo_path === f.photo_path;
+        if (samePhoto || cannotSet.has(pairKey(fKey, faceConstraintKey(mf)))) {
           blocked = true;
           break;
         }
