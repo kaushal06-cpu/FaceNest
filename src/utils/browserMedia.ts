@@ -708,6 +708,8 @@ export async function renderBrowserSlideshowWebM(
   if (options.musicFile && musicVol > 0) {
     try {
       audioCtx = new AudioContext();
+            // Phones start audio suspended, which records a silent track.
+      await audioCtx.resume().catch(() => {});
       audioEl = new Audio(URL.createObjectURL(options.musicFile));
       audioEl.currentTime = musicStart;
       audioEl.loop = false;
