@@ -74,6 +74,7 @@ export default defineConfig(() => {
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 35 * 1024 * 1024,
+          navigateFallbackDenylist: [/^\/models\//, /^\/ort\//, /^\/pdfjs\//, /^\/audio\//, /^\/api\//],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs,mp3}'],
           globIgnores: ['**/ort/*.wasm', '**/models/*.onnx'],
           runtimeCaching: [
@@ -81,31 +82,47 @@ export default defineConfig(() => {
               urlPattern: /\/models\/.*\.onnx$/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'facenest-offline-models-v1',
+                cacheName: 'facenest-offline-models-v2',
                 expiration: {
                   maxEntries: 6,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
                 },
                 cacheableResponse: {statuses: [0, 200]},
+                plugins: [
+                  {
+                    cacheWillUpdate: async ({response}) => {
+                      const ct = (response.headers.get('content-type') || '').toLowerCase();
+                      return ct.includes('text/html') ? null : response;
+                    },
+                  },
+                ],
               },
             },
             {
               urlPattern: /\/ort\/.*\.(wasm|mjs)$/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'facenest-offline-runtime-v1',
+                cacheName: 'facenest-offline-runtime-v2',
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
                 },
                 cacheableResponse: {statuses: [0, 200]},
+                plugins: [
+                  {
+                    cacheWillUpdate: async ({response}) => {
+                      const ct = (response.headers.get('content-type') || '').toLowerCase();
+                      return ct.includes('text/html') ? null : response;
+                    },
+                  },
+                ],
               },
             },
             {
               urlPattern: /\/pdfjs\/.*\.mjs$/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'facenest-offline-pdf-v1',
+                cacheName: 'facenest-offline-pdf-v2',
                 expiration: {
                   maxEntries: 4,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
@@ -117,7 +134,7 @@ export default defineConfig(() => {
               urlPattern: /\/audio\/.*\.mp3$/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'facenest-offline-audio-v1',
+                cacheName: 'facenest-offline-audio-v2',
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
@@ -132,8 +149,8 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
-      // Serve local onnxruntime-web worker scripts (.mjs/.wasm) directly in dev
-      // because Vite forbids dynamic ES import() of files inside /public.
+      // Serve local onnxruntime-web worker scripts (.mjs/.wasm) and ONNX models directly in dev
+      // with explicit binary MIME types and real 404s (never SPA index.html fallback).
       {
         name: 'facenest-serve-ort-assets',
         apply: 'serve',
@@ -142,11 +159,32 @@ export default defineConfig(() => {
             const clean = (req.url ?? '').split('?')[0];
             if (!/^\/[a-zA-Z0-9._-]+\.(mjs|wasm)$/.test(clean)) return next();
             const filePath = path.resolve(__dirname, 'public', 'ort', clean.slice(1));
-            if (!fs.existsSync(filePath)) return next();
+            if (!fs.existsSync(filePath)) {
+              res.statusCode = 404;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end(`Missing ORT asset: /ort${clean}`);
+              return;
+            }
             res.setHeader(
               'Content-Type',
               clean.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
             );
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            fs.createReadStream(filePath).pipe(res);
+          });
+          server.middlewares.use('/models', (req, res, next) => {
+            const clean = (req.url ?? '').split('?')[0];
+            if (!/^\/[a-zA-Z0-9._-]+\.onnx$/.test(clean)) return next();
+            const filePath = path.resolve(__dirname, 'public', 'models', clean.slice(1));
+            if (!fs.existsSync(filePath)) {
+              res.statusCode = 404;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end(`Missing ONNX model: /models${clean}`);
+              return;
+            }
+            const stat = fs.statSync(filePath);
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('Content-Length', String(stat.size));
             res.setHeader('Cache-Control', 'public, max-age=3600');
             fs.createReadStream(filePath).pipe(res);
           });

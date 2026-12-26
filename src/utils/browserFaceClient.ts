@@ -129,6 +129,11 @@ export async function ensureBrowserFaceEngine(preferWebGpu = true): Promise<'Web
       } else if (msg.type === 'error') {
         worker.removeEventListener('message', onMsg);
         initPromise = null;
+        sharedProvider = null;
+        if (sharedWorker === worker) {
+          worker.terminate();
+          sharedWorker = null;
+        }
         reject(new Error(msg.message || 'Could not start face detection engine.'));
       }
     };

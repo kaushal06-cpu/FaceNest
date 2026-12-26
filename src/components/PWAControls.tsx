@@ -7,7 +7,7 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const OFFLINE_CACHE_NAME = 'facenest-offline-assets-v1';
+const OFFLINE_CACHE_NAME = 'facenest-offline-assets-v2';
 
 export const OFFLINE_ASSET_PATHS = [
   'models/det_500m.onnx',

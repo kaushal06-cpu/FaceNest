@@ -13,7 +13,7 @@ import { publicAssetUrl } from '../utils/assetUrl';
 const DET_MODEL_URL = publicAssetUrl('models/det_500m.onnx');
 const REC_MODEL_URL = publicAssetUrl('models/w600k_mbf.onnx');
 
-ort.env.wasm.wasmPaths = publicAssetUrl('ort/');
+ort.env.wasm.wasmPaths = new URL(publicAssetUrl('ort/'), self.location.origin).href;
 ort.env.wasm.numThreads = 1; // safe without COOP/COEP headers across all PC & phone browsers
 ort.env.wasm.proxy = false;
 
@@ -22,24 +22,78 @@ let recSession: ort.InferenceSession | null = null;
 let activeProvider: 'WebGPU' | 'WASM' = 'WASM';
 let initPromise: Promise<'WebGPU' | 'WASM'> | null = null;
 
+let cachesCleaned = false;
+
+async function purgeStaleV1Caches(): Promise<void> {
+  if (cachesCleaned || typeof caches === 'undefined') return;
+  cachesCleaned = true;
+  for (const name of [
+    'facenest-onnx-models-v1',
+    'facenest-offline-models-v1',
+    'facenest-offline-runtime-v1',
+    'facenest-offline-assets-v1',
+  ]) {
+    try {
+      await caches.delete(name);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function looksLikeHtmlBytes(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 16) return true;
+  const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(64, buf.byteLength))).trimStart().toLowerCase();
+  return head.startsWith('<!doctype') || head.startsWith('<html');
+}
+
+async function fetchValidModelBytes(url: string, bypassCache = false): Promise<ArrayBuffer> {
+  const fetchUrl = bypassCache ? `${url}${url.includes('?') ? '&' : '?'}v=2` : url;
+  const resp = await fetch(fetchUrl, bypassCache ? { cache: 'reload' } : undefined);
+  if (!resp.ok) throw new Error(`Could not load bundled model (${resp.status}): ${url}`);
+  const buf = await resp.arrayBuffer();
+  if (looksLikeHtmlBytes(buf)) {
+    throw new Error(`Bundled model file missing on server (${url}).`);
+  }
+  return buf;
+}
+
 async function fetchModelBytes(url: string): Promise<ArrayBuffer> {
+  await purgeStaleV1Caches();
   // Prefer browser Cache API when available so models load instantaneously offline on repeat visits.
   if (typeof caches !== 'undefined') {
     try {
-      const cache = await caches.open('facenest-onnx-models-v1');
+      const cache = await caches.open('facenest-onnx-models-v2');
       const hit = await cache.match(url);
-      if (hit) return await hit.arrayBuffer();
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`Model fetch failed (${resp.status}): ${url}`);
-      await cache.put(url, resp.clone());
-      return await resp.arrayBuffer();
+      if (hit) {
+        const hitBuf = await hit.arrayBuffer();
+        if (!looksLikeHtmlBytes(hitBuf)) return hitBuf;
+        await cache.delete(url);
+      }
+      let buf: ArrayBuffer;
+      try {
+        buf = await fetchValidModelBytes(url, false);
+      } catch {
+        // Retry once bypassing any stale service-worker/HTTP cache entry
+        buf = await fetchValidModelBytes(url, true);
+      }
+      await cache.put(
+        url,
+        new Response(buf, {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+      return buf;
     } catch {
       // Fallback to direct fetch if Cache API is blocked in private browsing.
     }
   }
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`Could not load bundled model (${resp.status}): ${url}`);
-  return await resp.arrayBuffer();
+  try {
+    return await fetchValidModelBytes(url, false);
+  } catch {
+    return await fetchValidModelBytes(url, true);
+  }
 }
 
 async function hasWebGpuAdapter(): Promise<boolean> {
