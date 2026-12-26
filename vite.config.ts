@@ -7,6 +7,16 @@ import {defineConfig} from 'vite';
 
 const BACKEND_HOST = '127.0.0.1';
 const BACKEND_PORT = 8765;
+const DEFAULT_PROXY_TIMEOUT_MS = 1500;
+
+function isInteractivePickerRoute(pathname: string): boolean {
+  return (
+    pathname.startsWith('/pick-') ||
+    pathname === '/save-file' ||
+    pathname.startsWith('/system/pick-') ||
+    pathname === '/system/save-file'
+  );
+}
 
 export default defineConfig(() => {
   return {
@@ -15,13 +25,18 @@ export default defineConfig(() => {
       tailwindcss(),
       // Quietly proxies /api/* to the local FastAPI backend when running on 127.0.0.1:8765,
       // and returns a clean offline JSON response when the backend is not started (no ECONNREFUSED noise).
+      // Native OS picker / save-file routes intentionally have NO short timeout because users browse dialogs.
       {
         name: 'facenest-local-api-proxy',
         apply: 'serve',
         configureServer(server) {
           server.middlewares.use('/api', (req, res) => {
-            const urlPath = `/api${req.url ?? ''}`;
-            const isHealth = (req.url ?? '').split('?')[0] === '/health';
+            const rawReqUrl = req.url ?? '';
+            const pathname = rawReqUrl.split('?')[0];
+            const urlPath = `/api${rawReqUrl}`;
+            const isHealth = pathname === '/health';
+            const isPicker = isInteractivePickerRoute(pathname);
+            let timedOut = false;
 
             const proxyReq = http.request(
               {
@@ -33,7 +48,7 @@ export default defineConfig(() => {
                   ...req.headers,
                   host: `${BACKEND_HOST}:${BACKEND_PORT}`,
                 },
-                timeout: 1500,
+                ...(isPicker ? {} : {timeout: DEFAULT_PROXY_TIMEOUT_MS}),
               },
               (proxyRes) => {
                 res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
@@ -41,17 +56,27 @@ export default defineConfig(() => {
               }
             );
 
-            proxyReq.on('timeout', () => {
-              proxyReq.destroy(new Error('timeout'));
-            });
+            if (isPicker) {
+              // Ensure Node HTTP socket has no implicit idle timeout while user interacts with native dialog.
+              proxyReq.setTimeout(0);
+              req.setTimeout?.(0);
+              res.setTimeout?.(0);
+            } else {
+              proxyReq.on('timeout', () => {
+                timedOut = true;
+                proxyReq.destroy(new Error(`Backend request timed out after ${DEFAULT_PROXY_TIMEOUT_MS} ms.`));
+              });
+            }
 
-            proxyReq.on('error', () => {
+            proxyReq.on('error', (err: NodeJS.ErrnoException) => {
               if (res.headersSent) {
                 res.end();
                 return;
               }
               res.setHeader('Content-Type', 'application/json');
-              if (isHealth) {
+              const isConnRefused = err?.code === 'ECONNREFUSED';
+
+              if (isHealth && (isConnRefused || timedOut)) {
                 res.writeHead(200);
                 res.end(
                   JSON.stringify({
@@ -74,12 +99,26 @@ export default defineConfig(() => {
                     resolutions: ['720p', '1080p', '1440p', '4k', 'vertical'],
                   })
                 );
-              } else {
+              } else if (isConnRefused) {
                 res.writeHead(503);
                 res.end(
                   JSON.stringify({
                     detail:
                       'Local Python backend is not running. Start it with: python3 start_facenest.py',
+                  })
+                );
+              } else if (timedOut) {
+                res.writeHead(504);
+                res.end(
+                  JSON.stringify({
+                    detail: `Local backend did not respond within ${DEFAULT_PROXY_TIMEOUT_MS} ms on /api${pathname}.`,
+                  })
+                );
+              } else {
+                res.writeHead(502);
+                res.end(
+                  JSON.stringify({
+                    detail: `Proxy error calling /api${pathname}: ${err?.message || 'unknown error'}`,
                   })
                 );
               }
