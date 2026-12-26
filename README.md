@@ -6,8 +6,8 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
 
 - **On-device Face Sorting (Browser AI)**
   - Bundled locally in `public/models/` (`det_500m.onnx` SCRFD detector + `w600k_mbf.onnx` MobileFaceNet ArcFace recognizer) and `public/ort/` (`onnxruntime-web` WASM + WebGPU).
-  - Runs inside a dedicated Web Worker using **WebGPU** when supported by the browser, with automatic **WASM** fallback.
-  - Per-file SHA-256 face embedding cache stored in **IndexedDB** so rescans are instant.
+  - Runs inside a dedicated Web Worker using **WebGPU only after a deterministic parity self-test matches CPU WASM results** (no `NaN`/drift/zero-collapse); otherwise falls back safely to verified CPU **WASM** with a clear notice.
+  - Per-file SHA-256 face embedding cache stored in **IndexedDB** with strict validation (`isValidFaceCacheEntry`) so failed or corrupted scans are never cached or reused.
   - Live progress bar, active provider (`WebGPU`/`WASM`), `img/s` speed, cache hits, **ETA**, pause, resume, and cancel.
   - Adjustable cosine **match threshold slider** (regroups instantly without rescanning).
   - **Automatic split-group merge suggestions + Merge all**, **tap to rename**, **tap to merge**, **split** individual photos to a new person, **undo**, **ZIP per person**, and **Download all sorted (.zip)** (`PersonName/`, `Group photos/`, `Review/`, `No Face/`).
@@ -26,19 +26,19 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
   - Renders every page of uploaded PDFs locally using bundled `pdfjs-dist` (`public/pdfjs/pdf.worker.min.mjs`) and sorts faces inside PDF pages right alongside photos.
 - **Video Frame Extractor (WebCodecs + `ffmpeg.wasm` + Optional Local Copy)**
   - Uses **WebCodecs + `mp4box`** first for frame-accurate MP4/MOV/M4V extraction (seeking directly near the saved timestamp on resume), with hardened `<video>` fallback (`playsinline`, MIME normalization for `.mp4`/`.m4v`/`.mov`/`.webm`/`.3gp`, explicit `load()` and timeouts) and self-hosted single-thread **`ffmpeg.wasm`** (`public/ffmpeg/`, copied via `prebuild`).
-  - **Optional private local copy (off by default)**: check *"Keep a private local copy (optional)"* to store a chunked copy in OPFS (4 MB chunks). Without a saved copy, refreshing or reopening from History asks you to **reselect the original video file** and continues from the last extracted timestamp.
-  - Checkpoints progress on the very first extracted frame and every 8 frames thereafter.
+  - **Optional private local copy (always visible on Android & iPhone)**: right below **Choose video** (and also in **Sort**), toggle *"Keep a private local copy (optional)"* with live free-space readout. Without a saved copy, refreshing or reopening from History asks you to **reselect the original file** and continues from the last extracted timestamp.
+  - Checkpoints progress on the very first extracted frame, every 8 frames, and on `pagehide` so refresh never loses captured work.
   - Defaults to **1 frame per second**. Before **Every frame (0s → end)**, shows estimated frames, storage, time, and ZIP parts.
   - Streams frames **one by one** directly into IndexedDB so memory stays flat on long videos.
   - **Pause, resume, cancel**, and **reload resume**, plus paged gallery, **batched ZIP export** (400 frames per part), full-screen viewer, and **History save & reopen**.
   - Separate **Sort extracted frames by person** action that saves results to History with video FPS for timeline analysis.
-- **Studio (Slideshow Maker + Fast Seekable MP4 + 21 CC0 Tracks)**
-  - **Fast, seekable H.264/AAC MP4 export** via self-hosted `ffmpeg.wasm` (`-movflags +faststart`, `yuv420p`, letterboxed aspect preservation, trimmed looping audio with volume control). Automatically falls back to real-time browser `MediaRecorder` recording if `ffmpeg.wasm` fails.
+- **Studio (Slideshow Maker + Fast Seekable MP4 + 30 CC0 Tracks)**
+  - **Fast, seekable H.264/AAC MP4 export** via self-hosted `ffmpeg.wasm` (`-movflags +faststart`, `-r 15` on static slides / `25` with fade, `-g 30` keyframe every 2 seconds, `yuv420p`, letterboxed aspect preservation, trimmed looping audio with volume control). Automatically falls back to real-time browser `MediaRecorder` recording if `ffmpeg.wasm` fails.
   - **Resume after refresh**: saves `studio_draft` (title, timing, resolution, track/trim/volume/audio file up to 20 MB, selected order, and photos up to 40 MB) in IndexedDB.
   - **Reopened exports pinned at the top**: reopening a saved video from History switches directly to Studio and shows the playable video player and download button right at the top.
   - Live **Preview Player** (play/pause, timeline scrubber, live audio preview) right above export.
   - **Three audio sources**:
-    - **21 built-in royalty-free CC0 1.0 stereo MP3 loops** in `public/audio/` with **category filters** (`All`, `Calm`, `Warm`, `Upbeat`, `Cinematic`, `Retro`, `Celebration`), **search**, **per-track Play/Stop preview** (comfortable mobile tap targets), and **licence links**.
+    - **30 built-in royalty-free CC0 1.0 stereo MP3 loops** in `public/audio/` with **category filters** (`All`, `Calm`, `Warm`, `Upbeat`, `Cinematic`, `Retro`, `Celebration`), **search**, **per-track Play/Stop preview** (comfortable mobile tap targets), and **licence links**.
     - **My audio file** (MP3, WAV, M4A, AAC, FLAC, OGG).
     - **Extract audio from my video** (decodes supported MP4/AAC or WebM/Opus video soundtracks directly into WAV via Web Audio API).
   - **Trim start / trim end**, **volume slider (0–100%)**, and **trimmed loop preview** applied to both preview playback and exported video.
@@ -54,9 +54,9 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
   - **Exact duplicate finder (SHA-256)** with **Scan saved run** plus folder/photo pickers and JSON report download.
   - **Blur finder** using Laplacian variance scores with reversible **Exclude / Restore** in active run.
   - **Best shots ranking** & **Contact Sheet PDF** generator.
-  - **Who appears together** shared pair albums, **Video person timeline**, **Merge / Rename / Undo**, and **one-person highlight reel** download.
+  - **Who appears together** shared pair albums, **Video person timeline**, **Merge / Rename / Undo** with an **always-visible scrollable People list** beside the controls, and **seekable MP4 one-person highlight reel** download (with WebM fallback).
 - **PWA & Offline Support**
-  - Installable Progressive Web App via `vite-plugin-pwa` with generated icons and offline caching (`facenest-offline-assets-v3`) dynamically covering all 21 `ROYALTY_FREE_TRACKS` audio files, ONNX runtime WASM/MJS, and PDF.js worker.
+  - Installable Progressive Web App via `vite-plugin-pwa` with generated icons and offline caching (`facenest-offline-assets-v3`) dynamically covering all 30 `ROYALTY_FREE_TRACKS` audio files, ONNX runtime WASM/MJS, and PDF.js worker.
 
 ## Setup & Offline Use
 
@@ -84,20 +84,20 @@ When detected automatically, a subtle toggle appears on Sort and an MP4 export b
 
 The offline Flutter Android app in `flutter_app/` remains separate and builds via `.github/workflows/build-apk.yml` (no `INTERNET` permission added).
 
-## Built-In Audio Licences (21 Tracks)
+## Built-In Audio Licences (30 Tracks)
 
-All 21 bundled stereo MP3 loops under `public/audio/` are released under **[CC0 1.0 Universal (Public Domain Dedication)](https://creativecommons.org/publicdomain/zero/1.0/)**, with no attribution required:
+All 30 bundled stereo MP3 loops under `public/audio/` are released under **[CC0 1.0 Universal (Public Domain Dedication)](https://creativecommons.org/publicdomain/zero/1.0/)**, with no attribution required:
 
-- Calm: `quiet_courtyard.mp3`, `warm_paper_morning.mp3`, `soft_horizon.mp3`, `candlelight_piano.mp3`, `morning_tea_strings.mp3`
-- Warm: `coastal_breeze.mp3`, `garden_vows.mp3`, `family_table.mp3`, `autumn_letters.mp3`
-- Upbeat: `sunlit_reel.mp3`, `weekend_postcard.mp3`, `golden_hour_drive.mp3`
-- Cinematic: `cinematic_atlas.mp3`, `paper_lanterns.mp3`, `wide_open_valley.mp3`
-- Retro: `rainy_notebook_lofi.mp3`, `retro_polaroid.mp3`, `midnight_train.mp3`, `tape_deck_memories.mp3`
-- Celebration: `rooftop_confetti.mp3`, `birthday_sparkler.mp3`
+- Calm: `quiet_courtyard.mp3`, `warm_paper_morning.mp3`, `soft_horizon.mp3`, `candlelight_piano.mp3`, `morning_tea_strings.mp3`, `morning_breeze.mp3`, `meadow_lullaby.mp3`
+- Warm: `coastal_breeze.mp3`, `garden_vows.mp3`, `family_table.mp3`, `autumn_letters.mp3`, `ember_acoustic.mp3`, `quiet_epilogue.mp3`
+- Upbeat: `sunlit_reel.mp3`, `weekend_postcard.mp3`, `golden_hour_drive.mp3`, `traveler_guitar.mp3`
+- Cinematic: `cinematic_atlas.mp3`, `paper_lanterns.mp3`, `wide_open_valley.mp3`, `lantern_harbor.mp3`
+- Retro: `rainy_notebook_lofi.mp3`, `retro_polaroid.mp3`, `midnight_train.mp3`, `tape_deck_memories.mp3`, `vinyl_sunday.mp3`, `city_lights_synth.mp3`
+- Celebration: `rooftop_confetti.mp3`, `birthday_sparkler.mp3`, `festival_drums.mp3`
 
 ## Known Limits
 
-- **Missing recognition model (`w600k_mbf.onnx`)**: `public/models/` in this repository only includes `det_500m.onnx` (SCRFD detector). `w600k_mbf.onnx` (MobileFaceNet ArcFace recognizer) must be placed in `public/models/w600k_mbf.onnx` (see `flutter_app/scripts/fetch_models.sh`) before real end-to-end face recognition runs in the browser.
+- **Bundled models**: Both `public/models/det_500m.onnx` (SCRFD detector, ~2.5 MB) and `public/models/w600k_mbf.onnx` (InsightFace ArcFace MobileFaceNet recognizer, ~13 MB, from `buffalo_sc.zip` v0.7) are bundled locally for offline face sorting.
 - **Firebase config (`firebase-applet-config.json`)**: Not included in the repository. `src/firebase.ts` and `src/services/cloudBackup.ts` ship as zero-network stubs (`isFirebaseConfigured = false`) so builds succeed cleanly and zero cloud requests happen until you configure Firebase.
 - **GitHub Pages lockfile**: `.github/workflows/deploy-pages.yml` uses `npm ci`, which requires a committed `package-lock.json`.
 - **Flutter SDK**: Building `flutter_app/` (`.github/workflows/build-apk.yml`) requires Flutter/Android SDK tooling (not bundled with the web build environment).
@@ -109,16 +109,23 @@ All 21 bundled stereo MP3 loops under `public/audio/` are released under **[CC0 
 
 Please verify the following directly on a real Android phone (Chrome) and iPhone (Safari):
 
-1. End-to-end face sorting on real portraits, group photos, animals, and idols (after adding `public/models/w600k_mbf.onnx`).
+1. End-to-end face sorting on real portraits, group photos, animals, and idols.
 2. Thumbnail rendering, scrolling, Rename, Merge, and All People sidebar layout on small viewports.
 3. Video frame extraction with real MP4/MOV camera clips — both with *Keep a private local copy* **off** (refresh → reselect → resume) and **on** (OPFS resume).
 4. Refresh/resume behavior on Sort, Video, Extras, and Studio with real multi-megabyte media.
 5. Studio seekable MP4 playback with sound, scrubbing/seeking, and download on iOS Safari and Android Chrome.
 6. Extras selfie search against a real sorted run on a phone, plus duplicate finder, blur exclusion, contact sheet PDF, and highlight clip download.
-7. Offline PWA install and offline playback of all 21 CC0 audio tracks.
+7. Offline PWA install and offline playback of all 30 CC0 audio tracks.
 
 ## Changelog
 
+- **v3.5 — GPU Parity Self-Test, Cache Guard, Visible Local Copy on Phones, Extras People List & 30 CC0 Tracks**
+  - Enabled WebGPU in `faceWorker.ts` **only after a deterministic parity self-test matches CPU WASM** (`compareProviderOutputs`); otherwise falls back cleanly to verified CPU WASM with notice.
+  - Added strict face-cache validation (`isValidFaceCacheEntry`) on both read and write so failed, `NaN`, or zero-norm scans are never cached.
+  - Tuned crowd tiling adaptively (`maxGrid: 3` on smaller/phone images, `1600 px` decode cap on low-RAM devices) and moved Sort progress panel directly beneath the **Sort faces** button.
+  - Made the optional **Keep a private local copy** toggle always visible on Android & iPhone in both **Video** (outside preview) and **Sort**, with live storage readout and `pagehide` draft flushing.
+  - Added a scrollable **All people** list directly beside **Rename**, **Merge**, and **Highlight video** in `ExtrasView.tsx`, with thumbnail fallbacks and quick **Keep / Fold** buttons, and upgraded highlight reel export to seekable MP4 (`ffmpeg.wasm`) with WebM fallback.
+  - Optimized Studio MP4 encoding (`-r 15` on static slides, `-g` 2s keyframe interval for crisp seeking) and expanded CC0 1.0 audio library from **21 to 30 stereo MP3 loops**.
 - **v3.4 — Build Fix, Animal/Idol Filter, Optional Video Copy, Full Draft Resume, Fast Seekable MP4 & 21 CC0 Tracks**
   - Fixed build with safe zero-network Firebase stubs (`src/firebase.ts`, `src/services/cloudBackup.ts`) and strict opt-in gating in `HistoryView.tsx`.
   - Extended `scripts/copy-ffmpeg-core.mjs` (`prebuild`) to copy both `ffmpeg-core.{js,wasm}` and `onnxruntime-web` `.wasm` files into `public/`.

@@ -45,6 +45,7 @@ import {
   triggerUrlDownload,
   type BrowserDuplicateGroup,
 } from '../utils/browserMedia';
+import { renderBrowserSlideshowMp4Ffmpeg } from '../utils/ffmpegWasmExtractor';
 import {
   computeBestShots,
   computeTogetherAlbums,
@@ -116,6 +117,7 @@ export function ExtrasView({
 
   const [savedRuns, setSavedRuns] = useState<StoredBrowserRunSummary[]>([]);
   const [loadingRun, setLoadingRun] = useState(false);
+  const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set());
 
   const selfieInputRef = useRef<HTMLInputElement | null>(null);
   const dupFolderRef = useRef<HTMLInputElement | null>(null);
@@ -558,15 +560,30 @@ export function ExtrasView({
       }
       setExportingReel(true);
       try {
-        const out = await renderBrowserSlideshowWebM(blobs.slice(0, 60), {
-          secondsPerImage: 1.6,
-          fadeSeconds: 0.35,
-          resolution: '720p',
-        });
+        let out: { blob: Blob; durationSeconds: number; mimeType: string; cancelled?: boolean };
+        let usedFallback = false;
+        try {
+          out = await renderBrowserSlideshowMp4Ffmpeg(blobs.slice(0, 60), {
+            secondsPerImage: 1.6,
+            fadeSeconds: 0.35,
+            resolution: '720p',
+          });
+        } catch {
+          usedFallback = true;
+          out = await renderBrowserSlideshowWebM(blobs.slice(0, 60), {
+            secondsPerImage: 1.6,
+            fadeSeconds: 0.35,
+            resolution: '720p',
+          });
+        }
         const ext = out.mimeType.includes('mp4') ? 'mp4' : 'webm';
         const fname = `${sanitizeFilename(cluster.name)}_highlight.${ext}`;
         triggerBlobDownload(out.blob, fname);
-        setNotice(`Exported & downloaded highlight reel: ${fname} (${out.durationSeconds}s).`);
+        setNotice(
+          usedFallback
+            ? `Exported highlight reel: ${fname} (${out.durationSeconds}s, browser fallback).`
+            : `Exported seekable highlight MP4: ${fname} (${out.durationSeconds}s).`
+        );
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Highlight reel export failed.');
       } finally {
@@ -995,19 +1012,36 @@ export function ExtrasView({
           )}
           {bestShots.length > 0 && (
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
-              {bestShots.map((b) => (
-                <div key={b.cluster_id} className="border border-[var(--fn-border)] p-1">
-                  <img decoding="async"
-                    src={resolveThumbUrl(b.photo_path)}
-                    alt={b.name}
-                    className="aspect-[4/5] object-cover w-full"
-                  />
-                  <p className="text-[11px] font-medium truncate mt-1">{b.name}</p>
-                  <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
-                    Score {b.quality_score.toFixed(2)}
-                  </p>
-                </div>
-              ))}
+              {bestShots.map((b) => {
+                const url = resolveThumbUrl(b.photo_path);
+                return (
+                  <div key={b.cluster_id} className="border border-[var(--fn-border)] p-1">
+                    {!url || brokenThumbs.has(url) ? (
+                      <div className="aspect-[4/5] w-full bg-[var(--fn-surface)] flex items-center justify-center text-xs text-[var(--fn-muted)] font-medium">
+                        {b.name.slice(0, 2).toUpperCase()}
+                      </div>
+                    ) : (
+                      <img
+                        decoding="async"
+                        src={url}
+                        alt={b.name}
+                        onError={() =>
+                          setBrokenThumbs((prev) => {
+                            const next = new Set(prev);
+                            next.add(url);
+                            return next;
+                          })
+                        }
+                        className="aspect-[4/5] object-cover w-full"
+                      />
+                    )}
+                    <p className="text-[11px] font-medium truncate mt-1">{b.name}</p>
+                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                      Score {b.quality_score.toFixed(2)}
+                    </p>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -1041,19 +1075,34 @@ export function ExtrasView({
             </p>
           ) : (
             <div className="grid grid-cols-2 gap-3 max-h-60 overflow-y-auto">
-              {togetherAlbums.map((alb) => (
-                <div key={alb.album_id} className="border border-[var(--fn-border)] p-2">
-                  {alb.photo_paths[0] && (
-                    <img decoding="async"
-                      src={resolveThumbUrl(alb.photo_paths[0])}
-                      alt={alb.title}
-                      className="aspect-video object-cover w-full mb-1.5"
-                    />
-                  )}
-                  <p className="text-xs font-medium truncate">{alb.title}</p>
-                  <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">{alb.photo_count} shared</p>
-                </div>
-              ))}
+              {togetherAlbums.map((alb) => {
+                const url = alb.photo_paths[0] ? resolveThumbUrl(alb.photo_paths[0]) : '';
+                return (
+                  <div key={alb.album_id} className="border border-[var(--fn-border)] p-2">
+                    {url && !brokenThumbs.has(url) ? (
+                      <img
+                        decoding="async"
+                        src={url}
+                        alt={alb.title}
+                        onError={() =>
+                          setBrokenThumbs((prev) => {
+                            const next = new Set(prev);
+                            next.add(url);
+                            return next;
+                          })
+                        }
+                        className="aspect-video object-cover w-full mb-1.5"
+                      />
+                    ) : (
+                      <div className="aspect-video w-full bg-[var(--fn-surface)] flex items-center justify-center text-[11px] text-[var(--fn-muted)] mb-1.5">
+                        {alb.photo_count} shared
+                      </div>
+                    )}
+                    <p className="text-xs font-medium truncate">{alb.title}</p>
+                    <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">{alb.photo_count} shared</p>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
@@ -1116,156 +1165,256 @@ export function ExtrasView({
           )}
         </section>
 
-        {/* Merge, Rename & Highlight Video */}
-        <section className="fn-card p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <GitMerge className="w-4 h-4 text-[var(--fn-accent)]" />
-            <h2 className="fn-serif text-2xl font-medium">Merge, rename &amp; highlight video</h2>
+        {/* Merge, Rename & Highlight Video with always-visible People List */}
+        <section className="fn-card p-6 space-y-5 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <GitMerge className="w-4 h-4 text-[var(--fn-accent)]" />
+              <h2 className="fn-serif text-2xl font-medium">Merge, rename &amp; highlight video</h2>
+            </div>
+            <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+              {clusters.length} {clusters.length === 1 ? 'person' : 'people'} in active run
+            </span>
           </div>
 
-          <div className="flex flex-wrap gap-2 text-xs">
-            <select
-              value={selectedPersonId}
-              onChange={(e) => setSelectedPersonId(e.target.value)}
-              className="flex-1 min-w-[120px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2"
-            >
-              <option value="">Choose person...</option>
-              {clusters.map((c) => (
-                <option key={c.cluster_id} value={c.cluster_id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              value={renameText}
-              onChange={(e) => setRenameText(e.target.value)}
-              placeholder="New name"
-              className="flex-1 min-w-[120px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2"
-            />
-            <button
-              type="button"
-              disabled={!activeResult || !selectedPersonId || !renameText.trim()}
-              onClick={async () => {
-                if (!selectedPersonId || !activeResult) return;
-                const cleanName = renameText.trim();
-                const targetCluster = activeResult.clusters.find((c) => c.cluster_id === selectedPersonId);
-                if (activeBrowserRun) {
-                  if (targetCluster?.centroid?.length) {
-                    rememberKnownPerson(cleanName, targetCluster.centroid, targetCluster.face_ids.length);
-                  }
-                  persistBrowserMutation(
-                    `Rename to ${cleanName}`,
-                    renameEngineCluster(activeBrowserRun.result, selectedPersonId, cleanName)
-                  );
-                  setRenameText('');
-                  setNotice(`Renamed to "${cleanName}" — remembered across future sorts.`);
-                } else if (backendOnline && activeRunId) {
-                  const res = await backendApi.renameCluster(activeRunId, selectedPersonId, cleanName);
-                  onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
-                  setRenameText('');
-                }
-              }}
-              className="px-3 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-            >
-              Rename
-            </button>
-          </div>
-          {(!activeResult || !selectedPersonId || !renameText.trim()) && (
-            <p className="text-[11px] text-[var(--fn-muted)]">
-              {!activeResult
-                ? `Rename disabled: ${noRunReason}`
-                : !selectedPersonId
-                  ? 'Rename disabled: pick a person from the dropdown.'
-                  : 'Rename disabled: enter a new name.'}
-            </p>
-          )}
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
+            {/* Scrollable All People list directly beside Rename & Merge */}
+            <div className="md:col-span-5 border border-[var(--fn-border)] bg-[var(--fn-surface)] flex flex-col max-h-[340px]">
+              <div className="px-3 py-2 border-b border-[var(--fn-border)] flex items-center justify-between text-[11px] uppercase tracking-[0.12em] text-[var(--fn-muted)] font-medium">
+                <span>All people ({clusters.length})</span>
+                <span>Tap to select</span>
+              </div>
+              {clusters.length === 0 ? (
+                <p className="p-4 text-xs text-[var(--fn-muted)]">
+                  {noRunReason}
+                </p>
+              ) : (
+                <div className="divide-y divide-[var(--fn-border)] overflow-y-auto flex-1">
+                  {clusters.map((c) => {
+                    const thumbPath = c.photo_paths?.[0] ?? '';
+                    const thumbUrl = thumbPath ? resolveThumbUrl(thumbPath) : '';
+                    const isSelected = selectedPersonId === c.cluster_id;
+                    const isKeep = mergeTarget === c.cluster_id;
+                    const isFold = mergeSource === c.cluster_id;
+                    return (
+                      <div
+                        key={c.cluster_id}
+                        className={`flex items-center gap-2.5 p-2.5 text-xs ${
+                          isSelected ? 'bg-[var(--fn-card)] border-l-2 border-[var(--fn-accent)]' : ''
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedPersonId(c.cluster_id);
+                            setRenameText(c.name);
+                          }}
+                          className="flex items-center gap-2.5 flex-1 min-w-0 text-left cursor-pointer min-h-[40px]"
+                        >
+                          {thumbUrl && !brokenThumbs.has(thumbUrl) ? (
+                            <img
+                              decoding="async"
+                              src={thumbUrl}
+                              alt={c.name}
+                              onError={() =>
+                                setBrokenThumbs((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(thumbUrl);
+                                  return next;
+                                })
+                              }
+                              className="w-10 h-10 object-cover border border-[var(--fn-border)] shrink-0"
+                            />
+                          ) : (
+                            <span className="w-10 h-10 bg-[var(--fn-bg)] border border-[var(--fn-border)] flex items-center justify-center text-[11px] font-medium text-[var(--fn-muted)] shrink-0">
+                              {c.name.slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                          <span className="min-w-0 flex-1">
+                            <span className="font-medium block truncate">{c.name}</span>
+                            <span className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                              {c.photo_count ?? c.photo_paths?.length ?? c.face_ids.length} photo(s)
+                            </span>
+                          </span>
+                        </button>
+                        <div className="flex flex-col gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setMergeTarget(c.cluster_id)}
+                            className={`px-2 py-0.5 border text-[10px] font-medium cursor-pointer ${
+                              isKeep
+                                ? 'border-[var(--fn-ink)] bg-[var(--fn-ink)] text-[var(--fn-bg)]'
+                                : 'border-[var(--fn-border)] text-[var(--fn-muted)] hover:border-[var(--fn-ink)]'
+                            }`}
+                          >
+                            Keep
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setMergeSource(c.cluster_id)}
+                            className={`px-2 py-0.5 border text-[10px] font-medium cursor-pointer ${
+                              isFold
+                                ? 'border-[var(--fn-accent)] bg-[var(--fn-accent)] text-[var(--fn-accent-ink)]'
+                                : 'border-[var(--fn-border)] text-[var(--fn-muted)] hover:border-[var(--fn-accent)]'
+                            }`}
+                          >
+                            Fold
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
-          <div className="flex flex-wrap gap-2 text-xs pt-2 border-t border-[var(--fn-border)]">
-            <select
-              value={mergeTarget}
-              onChange={(e) => setMergeTarget(e.target.value)}
-              className="flex-1 min-w-[120px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2"
-            >
-              <option value="">Keep...</option>
-              {clusters.map((c) => (
-                <option key={c.cluster_id} value={c.cluster_id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-            <select
-              value={mergeSource}
-              onChange={(e) => setMergeSource(e.target.value)}
-              className="flex-1 min-w-[120px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2"
-            >
-              <option value="">Fold in...</option>
-              {clusters.map((c) => (
-                <option key={c.cluster_id} value={c.cluster_id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={!activeResult || !mergeTarget || !mergeSource || mergeTarget === mergeSource}
-              onClick={async () => {
-                if (!activeResult) return;
-                if (activeBrowserRun) {
-                  const allFaces = activeBrowserRun.result.all_faces ?? [];
-                  const tCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === mergeTarget);
-                  const sCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === mergeSource);
-                  if (tCluster && sCluster) {
-                    const tKeys = tCluster.face_ids
-                      .map((id) => allFaces.find((f) => f.face_id === id))
-                      .filter((f): f is NonNullable<typeof f> => Boolean(f))
-                      .map(faceConstraintKey);
-                    const sKeys = sCluster.face_ids
-                      .map((id) => allFaces.find((f) => f.face_id === id))
-                      .filter((f): f is NonNullable<typeof f> => Boolean(f))
-                      .map(faceConstraintKey);
-                    recordMergeConstraint(tKeys, sKeys);
-                  }
-                  persistBrowserMutation(
-                    'Merge people',
-                    mergeEngineClusters(activeBrowserRun.result, mergeTarget, mergeSource)
-                  );
-                  setMergeSource('');
-                  setNotice('Merged people, remembered this correction, and saved to History.');
-                } else if (backendOnline && activeRunId) {
-                  const res = await backendApi.mergeClusters(activeRunId, mergeTarget, mergeSource);
-                  onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
-                }
-              }}
-              className="px-3 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-            >
-              Merge
-            </button>
-          </div>
-          {(!activeResult || !mergeTarget || !mergeSource || mergeTarget === mergeSource) && (
-            <p className="text-[11px] text-[var(--fn-muted)]">
-              {!activeResult
-                ? `Merge disabled: ${noRunReason}`
-                : !mergeTarget || !mergeSource
-                  ? 'Merge disabled: choose both a person to keep and a person to fold in.'
-                  : 'Merge disabled: pick two different people.'}
-            </p>
-          )}
+            {/* Right Column: Rename, Merge & Highlight Video actions */}
+            <div className="md:col-span-7 space-y-4">
+              <div className="flex flex-wrap gap-2 text-xs">
+                <select
+                  value={selectedPersonId}
+                  onChange={(e) => setSelectedPersonId(e.target.value)}
+                  className="flex-1 min-w-[130px] min-h-[42px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2"
+                >
+                  <option value="">Choose person...</option>
+                  {clusters.map((c) => (
+                    <option key={c.cluster_id} value={c.cluster_id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={renameText}
+                  onChange={(e) => setRenameText(e.target.value)}
+                  placeholder="New name"
+                  className="flex-1 min-w-[130px] min-h-[42px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2"
+                />
+                <button
+                  type="button"
+                  disabled={!activeResult || !selectedPersonId || !renameText.trim()}
+                  onClick={async () => {
+                    if (!selectedPersonId || !activeResult) return;
+                    const cleanName = renameText.trim();
+                    const targetCluster = activeResult.clusters.find((c) => c.cluster_id === selectedPersonId);
+                    if (activeBrowserRun) {
+                      if (targetCluster?.centroid?.length) {
+                        rememberKnownPerson(cleanName, targetCluster.centroid, targetCluster.face_ids.length);
+                      }
+                      persistBrowserMutation(
+                        `Rename to ${cleanName}`,
+                        renameEngineCluster(activeBrowserRun.result, selectedPersonId, cleanName)
+                      );
+                      setRenameText('');
+                      setNotice(`Renamed to "${cleanName}" — remembered across future sorts.`);
+                    } else if (backendOnline && activeRunId) {
+                      const res = await backendApi.renameCluster(activeRunId, selectedPersonId, cleanName);
+                      onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
+                      setRenameText('');
+                    }
+                  }}
+                  className="px-4 py-2 min-h-[42px] bg-[var(--fn-ink)] text-[var(--fn-bg)] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  Rename
+                </button>
+              </div>
+              {(!activeResult || !selectedPersonId || !renameText.trim()) && (
+                <p className="text-[11px] text-[var(--fn-muted)]">
+                  {!activeResult
+                    ? `Rename disabled: ${noRunReason}`
+                    : !selectedPersonId
+                      ? 'Rename disabled: pick a person from the list or dropdown.'
+                      : 'Rename disabled: enter a new name.'}
+                </p>
+              )}
 
-          <button
-            type="button"
-            disabled={!activeResult || clusters.length === 0 || exportingReel}
-            onClick={handleHighlightVideo}
-            className="w-full py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
-          >
-            <Film className="w-3.5 h-3.5" />
-            {exportingReel ? 'Rendering highlight reel...' : 'Download one-person highlight video'}
-          </button>
-          {(clusters.length === 0 || exportingReel) && (
-            <p className="text-[11px] text-[var(--fn-muted)]">
-              {exportingReel ? 'Rendering slideshow video in your browser...' : noRunReason}
-            </p>
-          )}
+              <div className="flex flex-wrap gap-2 text-xs pt-3 border-t border-[var(--fn-border)]">
+                <select
+                  value={mergeTarget}
+                  onChange={(e) => setMergeTarget(e.target.value)}
+                  className="flex-1 min-w-[130px] min-h-[42px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2"
+                >
+                  <option value="">Keep...</option>
+                  {clusters.map((c) => (
+                    <option key={c.cluster_id} value={c.cluster_id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={mergeSource}
+                  onChange={(e) => setMergeSource(e.target.value)}
+                  className="flex-1 min-w-[130px] min-h-[42px] bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2.5 py-2"
+                >
+                  <option value="">Fold in...</option>
+                  {clusters.map((c) => (
+                    <option key={c.cluster_id} value={c.cluster_id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!activeResult || !mergeTarget || !mergeSource || mergeTarget === mergeSource}
+                  onClick={async () => {
+                    if (!activeResult) return;
+                    if (activeBrowserRun) {
+                      const allFaces = activeBrowserRun.result.all_faces ?? [];
+                      const tCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === mergeTarget);
+                      const sCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === mergeSource);
+                      if (tCluster && sCluster) {
+                        const tKeys = tCluster.face_ids
+                          .map((id) => allFaces.find((f) => f.face_id === id))
+                          .filter((f): f is NonNullable<typeof f> => Boolean(f))
+                          .map(faceConstraintKey);
+                        const sKeys = sCluster.face_ids
+                          .map((id) => allFaces.find((f) => f.face_id === id))
+                          .filter((f): f is NonNullable<typeof f> => Boolean(f))
+                          .map(faceConstraintKey);
+                        recordMergeConstraint(tKeys, sKeys);
+                      }
+                      persistBrowserMutation(
+                        'Merge people',
+                        mergeEngineClusters(activeBrowserRun.result, mergeTarget, mergeSource)
+                      );
+                      setMergeSource('');
+                      setNotice('Merged people, remembered this correction, and saved to History.');
+                    } else if (backendOnline && activeRunId) {
+                      const res = await backendApi.mergeClusters(activeRunId, mergeTarget, mergeSource);
+                      onResultUpdated(res.payload as unknown as EngineImportResult, activeRunId, res.undo_depth);
+                    }
+                  }}
+                  className="px-4 py-2 min-h-[42px] bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  Merge
+                </button>
+              </div>
+              {(!activeResult || !mergeTarget || !mergeSource || mergeTarget === mergeSource) && (
+                <p className="text-[11px] text-[var(--fn-muted)]">
+                  {!activeResult
+                    ? `Merge disabled: ${noRunReason}`
+                    : !mergeTarget || !mergeSource
+                      ? 'Merge disabled: tap Keep & Fold in the list or pick from the dropdowns.'
+                      : 'Merge disabled: pick two different people.'}
+                </p>
+              )}
+
+              <button
+                type="button"
+                disabled={!activeResult || clusters.length === 0 || exportingReel}
+                onClick={handleHighlightVideo}
+                className="w-full min-h-[44px] py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 text-xs font-medium inline-flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Film className="w-3.5 h-3.5" />
+                {exportingReel ? 'Rendering seekable highlight MP4...' : 'Download one-person highlight video (MP4)'}
+              </button>
+              {(clusters.length === 0 || exportingReel) && (
+                <p className="text-[11px] text-[var(--fn-muted)]">
+                  {exportingReel ? 'Rendering slideshow video in your browser...' : noRunReason}
+                </p>
+              )}
+            </div>
+          </div>
         </section>
       </div>
     </div>

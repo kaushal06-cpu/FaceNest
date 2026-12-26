@@ -651,9 +651,11 @@ export async function renderBrowserSlideshowMp4Ffmpeg(
       vfParts.push(`fade=t=out:st=${(totalDuration - fade).toFixed(2)}:d=${fade.toFixed(2)}`);
     }
 
+    const fps = fade >= 0.1 ? 25 : 15;
     args.push(
       '-vf', vfParts.join(','),
-      '-r', '25',
+      '-r', String(fps),
+      '-g', String(fps * 2),
       '-c:v', 'libx264',
       '-preset', 'ultrafast',
       '-tune', 'stillimage',

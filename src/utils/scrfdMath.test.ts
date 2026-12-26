@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ARCFACE_TEMPLATE_112,
   classifyUploadedFiles,
+  compareProviderOutputs,
   computeBestShots,
   computeTogetherAlbums,
   computeVideoTimelines,
@@ -17,6 +18,7 @@ import {
   generateCrowdTiles,
   invertAffine2x3,
   isPlausibleHumanFaceDetection,
+  isValidFaceCacheEntry,
   matchSelfieEmbedding,
   mergeTiledDetections,
   remapDetectionToImage,
@@ -255,9 +257,9 @@ test('crowd tiled detection remaps and deduplicates 100, 500, and 1200 synthetic
   }
 });
 
-test('royaltyFreeTracks provides 21 CC0 tracks backed by real MP3 files on disk', async () => {
+test('royaltyFreeTracks provides 30 CC0 tracks backed by real MP3 files on disk', async () => {
   const { ROYALTY_FREE_TRACKS, filterRoyaltyFreeTracks } = await import('../data/royaltyFreeTracks');
-  assert.equal(ROYALTY_FREE_TRACKS.length, 21);
+  assert.equal(ROYALTY_FREE_TRACKS.length, 30);
   const ids = new Set<string>();
   for (const t of ROYALTY_FREE_TRACKS) {
     assert.ok(!ids.has(t.id), `duplicate track id ${t.id}`);
@@ -270,7 +272,7 @@ test('royaltyFreeTracks provides 21 CC0 tracks backed by real MP3 files on disk'
     assert.ok(existsSync(diskPath), `missing audio file on disk: ${diskPath}`);
     assert.ok(statSync(diskPath).size > 10_000, `audio file too small: ${diskPath}`);
   }
-  assert.equal(filterRoyaltyFreeTracks('', 'All').length, 21);
+  assert.equal(filterRoyaltyFreeTracks('', 'All').length, 30);
   assert.ok(filterRoyaltyFreeTracks('piano', 'All').some((t) => t.id === 'candlelight_piano'));
   assert.ok(filterRoyaltyFreeTracks('', 'Calm').every((t) => t.category === 'Calm'));
   assert.equal(filterRoyaltyFreeTracks('nonexistent-xyz-query', 'All').length, 0);
@@ -447,5 +449,46 @@ test('rename, merge, split and clusterByAverageLink behave accurately and keep o
   assert.equal(clustersFwd.review.length, 0);
   assert.equal(clustersRev.review.length, 0);
 });
+
+test('compareProviderOutputs verifies GPU parity against CPU and catches NaN/mismatch', () => {
+  const cpu = new Float32Array([0.5, -0.4, 0.3, 0.7]);
+  const gpuExact = new Float32Array([0.5, -0.4, 0.3, 0.7]);
+  const gpuDriftOk = new Float32Array([0.505, -0.398, 0.304, 0.695]);
+  const gpuNaN = new Float32Array([0.5, Number.NaN, 0.3, 0.7]);
+  const gpuWrong = new Float32Array([-0.5, 0.4, -0.3, -0.7]);
+  const gpuShort = new Float32Array([0.5, -0.4]);
+
+  assert.equal(compareProviderOutputs(gpuExact, cpu).ok, true);
+  assert.equal(compareProviderOutputs(gpuDriftOk, cpu).ok, true);
+  assert.equal(compareProviderOutputs(gpuNaN, cpu).ok, false);
+  assert.equal(compareProviderOutputs(gpuWrong, cpu).ok, false);
+  assert.equal(compareProviderOutputs(gpuShort, cpu).ok, false);
+});
+
+test('isValidFaceCacheEntry rejects failed/corrupt/zero-norm scans and accepts valid embeddings', () => {
+  assert.equal(isValidFaceCacheEntry([]), true);
+  assert.equal(isValidFaceCacheEntry([{ det_score: 0.91, embedding: [0.6, 0.8] }]), true);
+  assert.equal(isValidFaceCacheEntry([{ det_score: 0.91, embedding: [0, 0, 0] }]), false);
+  assert.equal(isValidFaceCacheEntry([{ det_score: 0.91, embedding: [0.5, Number.NaN] }]), false);
+  assert.equal(isValidFaceCacheEntry([{ det_score: 0.91, embedding: [] }]), false);
+  assert.equal(isValidFaceCacheEntry([{ det_score: -0.2, embedding: [1, 0] }]), false);
+});
+
+test('bundled ONNX models (det_500m.onnx and w600k_mbf.onnx) exist as real binaries on disk', () => {
+  const models = [
+    { rel: ['public', 'models', 'det_500m.onnx'], minBytes: 1_000_000 },
+    { rel: ['public', 'models', 'w600k_mbf.onnx'], minBytes: 10_000_000 },
+  ];
+  for (const m of models) {
+    const abs = join(process.cwd(), ...m.rel);
+    const label = m.rel.join('/');
+    assert.equal(existsSync(abs), true, `Missing bundled model: ${label}`);
+    const stat = statSync(abs);
+    assert.ok(stat.size >= m.minBytes, `Model too small (${stat.size} bytes): ${label}`);
+    const head = readFileSync(abs).subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+    assert.equal(head.startsWith('<!doctype') || head.startsWith('<html'), false, `Model is HTML fallback: ${label}`);
+  }
+});
+
 
 

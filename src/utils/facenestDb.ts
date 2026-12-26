@@ -101,6 +101,7 @@ export interface SortDraftRecord {
   crowdMode?: boolean;
   retryCloseup: boolean;
   includeGroupInPersonZip: boolean;
+  keepLocalCopy?: boolean;
   checkedIds: string[];
   items: DraftSortItem[];
   pendingJob?: SortJobCheckpointPayload | null;

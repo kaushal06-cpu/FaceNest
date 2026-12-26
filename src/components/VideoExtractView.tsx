@@ -181,6 +181,25 @@ export function VideoExtractView({
   };
 
   useEffect(() => {
+    const onPageHide = () => {
+      if (activeRunIdRef.current && videoFile && browserMeta && metasRef.current.length > 0) {
+        void persistVideoDraft(
+          activeRunIdRef.current,
+          videoFile,
+          browserMeta,
+          Math.max(metasRef.current.length, savedDraft?.expectedTotal ?? metasRef.current.length),
+          metasRef.current[metasRef.current.length - 1]?.timestampSeconds ?? 0
+        );
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [videoFile, browserMeta, savedDraft?.expectedTotal]);
+
+  useEffect(() => {
     return () => {
       cancelExtractRef.current = true;
       pausedRef.current = false;
@@ -1148,18 +1167,50 @@ export function VideoExtractView({
             <button
               type="button"
               onClick={() => videoInputRef.current?.click()}
-              className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+              className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
             >
               <Film className="w-4 h-4" /> Choose video
             </button>
             {videoMetaLabel && (
-              <span className="text-xs text-[var(--fn-muted)]">{videoMetaLabel}</span>
+              <span className="text-xs text-[var(--fn-muted)] break-all">{videoMetaLabel}</span>
             )}
           </div>
           <span className="text-[11px] text-[var(--fn-muted)] hidden sm:inline-flex items-center gap-1">
             <Upload className="w-3 h-3" /> Drag &amp; drop enabled
           </span>
         </div>
+
+        {/* Always visible on Android & iPhone (even before picking a video or when preview fails) */}
+        <label className="flex items-start gap-3 text-xs border border-[var(--fn-border)] bg-[var(--fn-surface)] px-3.5 py-3 min-h-[44px] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={keepLocalCopy}
+            onChange={(e) => {
+              const next = e.target.checked;
+              setKeepLocalCopy(next);
+              try {
+                localStorage.setItem('facenest_video_keep_copy', next ? '1' : '0');
+              } catch {
+                // ignore
+              }
+            }}
+            className="mt-0.5 w-4 h-4 accent-[var(--fn-accent)] shrink-0"
+          />
+          <span className="leading-relaxed flex-1 min-w-0">
+            <span className="font-medium text-[var(--fn-ink)] flex flex-wrap items-center justify-between gap-2">
+              <span>Keep a private local copy (optional)</span>
+              <span className="text-[10px] uppercase tracking-[0.1em] text-[var(--fn-accent)] tabular-nums">
+                {keepLocalCopy ? 'ON · Instant resume' : 'OFF · Saves storage'}
+                {freeStorageBytes !== null ? ` · ~${formatBytes(freeStorageBytes)} free` : ''}
+              </span>
+            </span>
+            <span className="text-[11px] text-[var(--fn-muted)] block mt-0.5">
+              {keepLocalCopy
+                ? `Stores a private copy on this device (${isOpfsSupported() ? 'OPFS chunked storage' : 'browser storage'}) so refresh resumes without re-picking.`
+                : 'Extracted frames are always saved. Leave off to save phone storage — after refresh, just reselect the video to continue from the last second.'}
+            </span>
+          </span>
+        </label>
 
         {videoPreviewUrl && (
           <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-start pt-2">
@@ -1318,31 +1369,6 @@ export function VideoExtractView({
                     <option value={960}>960 px (high detail)</option>
                     <option value={0}>Original resolution</option>
                   </select>
-                </label>
-
-                <label className="flex items-start gap-2.5 text-xs border border-[var(--fn-border)] bg-[var(--fn-surface)] px-3 py-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={keepLocalCopy}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setKeepLocalCopy(next);
-                      try {
-                        localStorage.setItem('facenest_video_keep_copy', next ? '1' : '0');
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    className="mt-0.5 accent-[var(--fn-accent)]"
-                  />
-                  <span className="leading-relaxed">
-                    <span className="font-medium text-[var(--fn-ink)] block">
-                      Keep a private local copy (optional)
-                    </span>
-                    <span className="text-[11px] text-[var(--fn-muted)]">
-                      Saves extra browser storage for instant resume after refresh. Leave off to save space — you can simply reselect the file to continue.
-                    </span>
-                  </span>
                 </label>
 
                 <div className="flex flex-wrap gap-2 pt-1">

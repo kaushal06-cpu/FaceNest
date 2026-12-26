@@ -183,6 +183,14 @@ export function SortView({
   const [showSuggestedMerges, setShowSuggestedMerges] = useState(false);
   const [showReviewScreen, setShowReviewScreen] = useState(false);
   const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(true);
+  const [keepLocalCopy, setKeepLocalCopy] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('facenest_sort_keep_copy');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
   const [brokenPreviewUrls, setBrokenPreviewUrls] = useState<Set<string>>(() => new Set());
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -281,6 +289,9 @@ export function SortView({
         setIncludeGroupInPersonZip(
           typeof draft.includeGroupInPersonZip === 'boolean' ? draft.includeGroupInPersonZip : true
         );
+        if (typeof draft.keepLocalCopy === 'boolean') {
+          setKeepLocalCopy(draft.keepLocalCopy);
+        }
       }
     }).catch(() => {});
 
@@ -303,7 +314,7 @@ export function SortView({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Persist settings updates to draft whenever items exist
+  // Persist settings updates (and optional local photo copies) to draft whenever items exist
   useEffect(() => {
     if (pickedItems.length === 0) return;
     const t = window.setTimeout(() => {
@@ -316,20 +327,23 @@ export function SortView({
         crowdMode,
         retryCloseup,
         includeGroupInPersonZip,
+        keepLocalCopy,
         checkedIds: Array.from(checkedIds),
-        items: pickedItems.map((p) => ({
-          id: p.id,
-          name: p.name,
-          relPath: p.relPath,
-          sourceKind: p.sourceKind,
-          sourcePdfName: p.sourcePdfName,
-          blob: p.blob,
-        })),
-        pendingJob: null,
+        items: keepLocalCopy
+          ? pickedItems.map((p) => ({
+              id: p.id,
+              name: p.name,
+              relPath: p.relPath,
+              sourceKind: p.sourceKind,
+              sourcePdfName: p.sourcePdfName,
+              blob: p.blob,
+            }))
+          : [],
+        pendingJob: savedDraft?.pendingJob ?? null,
       }).catch(() => {});
     }, 500);
     return () => window.clearTimeout(t);
-  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, crowdMode, retryCloseup, includeGroupInPersonZip]);
+  }, [pickedItems, checkedIds, sourceLabel, matchThreshold, fastMode, crowdMode, retryCloseup, includeGroupInPersonZip, keepLocalCopy, savedDraft?.pendingJob]);
 
   useEffect(() => {
     try {
@@ -1351,6 +1365,35 @@ export function SortView({
                   </span>
                 </span>
               </label>
+              <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2 border border-[var(--fn-border)] bg-[var(--fn-surface)] px-3 py-2.5 min-h-[44px]">
+                <input
+                  type="checkbox"
+                  checked={keepLocalCopy}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setKeepLocalCopy(next);
+                    try {
+                      localStorage.setItem('facenest_sort_keep_copy', next ? '1' : '0');
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="mt-0.5 w-4 h-4 accent-[var(--fn-accent)] shrink-0"
+                />
+                <span className="flex-1 min-w-0">
+                  <span className="font-medium flex flex-wrap items-center justify-between gap-2">
+                    <span>Keep a private local copy for refresh resume (optional)</span>
+                    <span className="text-[10px] uppercase tracking-[0.1em] text-[var(--fn-accent)]">
+                      {keepLocalCopy ? 'ON · Instant resume' : 'OFF · Saves phone storage'}
+                    </span>
+                  </span>
+                  <span className="text-xs text-[var(--fn-muted)] block mt-0.5">
+                    {keepLocalCopy
+                      ? 'Saves selected photos privately in browser storage so refreshing resumes immediately.'
+                      : 'Saves only your progress & settings; turn off on low-storage phones and reselect photos after refresh.'}
+                  </span>
+                </span>
+              </label>
               {acceleratorReady && (
                 <label className="flex items-start gap-2.5 text-sm cursor-pointer sm:col-span-2">
                   <input
@@ -1372,7 +1415,7 @@ export function SortView({
                 type="button"
                 onClick={() => void runSortWithOptionalResume(null)}
                 disabled={checkedItems.length === 0 || isWorking}
-                className="px-5 py-2.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium fn-transition cursor-pointer disabled:cursor-not-allowed"
+                className="px-5 py-2.5 min-h-[44px] bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-sm font-medium fn-transition cursor-pointer disabled:cursor-not-allowed"
               >
                 {isWorking ? 'Sorting...' : 'Sort faces'}
               </button>
@@ -1380,7 +1423,7 @@ export function SortView({
                 <button
                   type="button"
                   onClick={handleDownloadSelectedZip}
-                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" /> {activeResult ? 'Download selected, sorted (.zip)' : 'Download originals, unsorted (.zip)'}
                 </button>
@@ -1392,6 +1435,47 @@ export function SortView({
               )}
             </div>
           </div>
+
+          {/* Progress stays immediately visible under Sort faces on phones and PCs */}
+          {loadProgress && (
+            <ProgressPanel
+              label={loadProgress.label}
+              message={loadProgress.message}
+              done={loadProgress.done}
+              total={loadProgress.total}
+              etaSeconds={loadProgress.etaSeconds}
+              onCancel={() => {
+                cancelLoadRef.current = true;
+              }}
+            />
+          )}
+
+          {progress && (
+            <ProgressPanel
+              label={
+                progress.status === 'loading-model'
+                  ? 'Starting up'
+                  : progress.status === 'completed'
+                  ? 'Completed'
+                  : progress.status === 'cancelled'
+                  ? 'Stopped'
+                  : 'Sorting photos'
+              }
+              message={progress.message}
+              done={progress.done}
+              total={progress.total}
+              percent={progress.percent}
+              elapsedSeconds={progress.elapsedSeconds}
+              etaSeconds={progress.etaSeconds}
+              paused={progress.status === 'paused'}
+              speedLabel={`${progress.imagesPerSec.toFixed(1)}/s`}
+              extraText={progress.cacheHits > 0 ? `${progress.cacheHits} cached` : undefined}
+              showControls={progress.status === 'running' || progress.status === 'paused'}
+              onPause={() => controllerRef.current?.pause()}
+              onResume={() => controllerRef.current?.resume()}
+              onCancel={() => controllerRef.current?.cancel()}
+            />
+          )}
 
           {/* Multi-select Thumbnail Grid */}
           {pickedItems.length > 0 && (
@@ -1429,12 +1513,25 @@ export function SortView({
                         isChecked ? 'border-[var(--fn-accent)]' : 'border-[var(--fn-border)] opacity-55'
                       }`}
                     >
-                      <img
-                        src={p.previewUrl}
-                        alt={p.name}
-                        decoding="async"
-                        className="aspect-square w-full object-cover"
-                      />
+                      {brokenPreviewUrls.has(p.previewUrl) ? (
+                        <div className="aspect-square w-full bg-[var(--fn-surface)] flex items-center justify-center p-1 text-[9px] text-[var(--fn-muted)] text-center break-all">
+                          {p.name}
+                        </div>
+                      ) : (
+                        <img
+                          src={p.previewUrl}
+                          alt={p.name}
+                          decoding="async"
+                          onError={() =>
+                            setBrokenPreviewUrls((prev) => {
+                              const next = new Set(prev);
+                              next.add(p.previewUrl);
+                              return next;
+                            })
+                          }
+                          className="aspect-square w-full object-cover"
+                        />
+                      )}
                       {p.sourceKind === 'pdf-page' && (
                         <span className="absolute bottom-1 left-1 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[9px] px-1 uppercase tracking-wider">
                           PDF
@@ -1450,48 +1547,6 @@ export function SortView({
                 })}
               </div>
             </div>
-          )}
-
-          {/* Loading / PDF Progress */}
-          {loadProgress && (
-            <ProgressPanel
-              label={loadProgress.label}
-              message={loadProgress.message}
-              done={loadProgress.done}
-              total={loadProgress.total}
-              etaSeconds={loadProgress.etaSeconds}
-              onCancel={() => {
-                cancelLoadRef.current = true;
-              }}
-            />
-          )}
-
-          {/* Unified Sort Progress */}
-          {progress && (
-            <ProgressPanel
-              label={
-                progress.status === 'loading-model'
-                  ? 'Starting up'
-                  : progress.status === 'completed'
-                  ? 'Completed'
-                  : progress.status === 'cancelled'
-                  ? 'Stopped'
-                  : 'Sorting photos'
-              }
-              message={progress.message}
-              done={progress.done}
-              total={progress.total}
-              percent={progress.percent}
-              elapsedSeconds={progress.elapsedSeconds}
-              etaSeconds={progress.etaSeconds}
-              paused={progress.status === 'paused'}
-              speedLabel={`${progress.imagesPerSec.toFixed(1)}/s`}
-              extraText={progress.cacheHits > 0 ? `${progress.cacheHits} cached` : undefined}
-              showControls={progress.status === 'running' || progress.status === 'paused'}
-              onPause={() => controllerRef.current?.pause()}
-              onResume={() => controllerRef.current?.resume()}
-              onCancel={() => controllerRef.current?.cancel()}
-            />
           )}
 
           {error && (

@@ -2,9 +2,11 @@
 import * as ort from 'onnxruntime-web';
 import { computeLaplacianVariance } from '../engine/facenestEngine';
 import {
+  compareProviderOutputs,
   decodeScrfdStrides,
   generateCrowdTiles,
   isPlausibleHumanFaceDetection,
+  isValidFaceCacheEntry,
   l2NormalizeFloat32,
   mergeTiledDetections,
   remapDetectionToImage,
@@ -181,6 +183,62 @@ async function hasWebGpuAdapter(): Promise<boolean> {
   }
 }
 
+function makeProbeTensor(side: number): ort.Tensor {
+  const plane = side * side;
+  const chw = new Float32Array(3 * plane);
+  for (let y = 0; y < side; y++) {
+    for (let x = 0; x < side; x++) {
+      const idx = y * side + x;
+      const v = ((x * 3 + y * 5) % 255 - 127.5) / 128.0;
+      chw[idx] = v;
+      chw[plane + idx] = ((x * 2 + y * 7) % 255 - 127.5) / 128.0;
+      chw[2 * plane + idx] = ((x * 5 + y * 3) % 255 - 127.5) / 128.0;
+    }
+  }
+  return new ort.Tensor('float32', chw, [1, 3, side, side]);
+}
+
+async function releaseSessionSafe(sess: ort.InferenceSession | null): Promise<void> {
+  if (!sess) return;
+  try {
+    const releasable = sess as ort.InferenceSession & { release?: () => Promise<void> };
+    if (typeof releasable.release === 'function') await releasable.release();
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+async function runGpuVsCpuSelfTest(
+  detGpu: ort.InferenceSession,
+  recGpu: ort.InferenceSession,
+  detCpu: ort.InferenceSession,
+  recCpu: ort.InferenceSession
+): Promise<{ ok: boolean; reason: string | null }> {
+  const detProbe = makeProbeTensor(320);
+  const recProbe = makeProbeTensor(112);
+
+  const detGpuOut = await detGpu.run({ [detGpu.inputNames[0]]: detProbe });
+  const detCpuOut = await detCpu.run({ [detCpu.inputNames[0]]: detProbe });
+  for (const name of detCpu.outputNames) {
+    const g = detGpuOut[name]?.data as Float32Array | undefined;
+    const c = detCpuOut[name]?.data as Float32Array | undefined;
+    if (!g || !c) return { ok: false, reason: `detector output "${name}" missing on WebGPU` };
+    const cmp = compareProviderOutputs(g, c, 0.08, 0.99);
+    if (!cmp.ok) return { ok: false, reason: `detector "${name}": ${cmp.reason}` };
+  }
+
+  const recGpuOut = await recGpu.run({ [recGpu.inputNames[0]]: recProbe });
+  const recCpuOut = await recCpu.run({ [recCpu.inputNames[0]]: recProbe });
+  const recName = recCpu.outputNames[0];
+  const gRec = recGpuOut[recName]?.data as Float32Array | undefined;
+  const cRec = recCpuOut[recName]?.data as Float32Array | undefined;
+  if (!gRec || !cRec) return { ok: false, reason: 'recognizer output missing on WebGPU' };
+  const recCmp = compareProviderOutputs(l2NormalizeFloat32(gRec), l2NormalizeFloat32(cRec), 0.05, 0.995);
+  if (!recCmp.ok) return { ok: false, reason: `recognizer: ${recCmp.reason}` };
+
+  return { ok: true, reason: null };
+}
+
 async function ensureInitialized(
   preferWebGpu = true,
   recModel: RecModelKind = 'mbf'
@@ -202,11 +260,12 @@ async function ensureInitialized(
   }
 
   initPromise = (async () => {
-    const needDet = !detSession;
-    const detBytes = needDet ? await fetchModelBytes(DET_MODEL_URL) : null;
+    const needDetCpu = !(detSession && activeProvider === 'WASM');
+    const needDetGpu = Boolean(preferWebGpu);
+    const detBytes = needDetCpu || needDetGpu ? await fetchModelBytes(DET_MODEL_URL) : null;
 
     let actualModel: RecModelKind = recModel;
-    let fallbackReason: string | null = null;
+    let modelFallbackReason: string | null = null;
     let recBytes: ArrayBuffer;
 
     if (recModel === 'r50') {
@@ -214,7 +273,7 @@ async function ensureInitialized(
         recBytes = await fetchSplitR50ModelBytes();
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
-        fallbackReason = `High-accuracy model (w600k_r50) could not be loaded (${reason}). Switched to the standard model.`;
+        modelFallbackReason = `High-accuracy model (w600k_r50) could not be loaded (${reason}). Switched to the standard model.`;
         actualModel = 'mbf';
         recBytes = await fetchModelBytes(REC_MBF_MODEL_URL);
       }
@@ -222,52 +281,81 @@ async function ensureInitialized(
       recBytes = await fetchModelBytes(REC_MBF_MODEL_URL);
     }
 
-    const tryProviders: Array<{ name: 'WebGPU' | 'WASM'; eps: string[] }> = [];
-    if (false && preferWebGpu && (await hasWebGpuAdapter())) {
-      tryProviders.push({ name: 'WebGPU', eps: ['webgpu', 'wasm'] });
-    }
-    tryProviders.push({ name: 'WASM', eps: ['wasm'] });
+    let fallbackReason: string | null = modelFallbackReason;
+    let detCpu: ort.InferenceSession | null = null;
+    let recCpu: ort.InferenceSession | null = null;
 
-    let lastErr: unknown = null;
-    for (const candidate of tryProviders) {
-      try {
-        const det =
-          detSession ??
-          (await ort.InferenceSession.create(detBytes!, {
-            executionProviders: candidate.eps,
-            graphOptimizationLevel: 'all',
-          }));
-        let rec: ort.InferenceSession;
-        try {
-          rec = await ort.InferenceSession.create(recBytes, {
-            executionProviders: candidate.eps,
+    // Always create the reference CPU WASM sessions first so we can verify WebGPU parity.
+    detCpu =
+      detSession && activeProvider === 'WASM'
+        ? detSession
+        : await ort.InferenceSession.create(detBytes!, {
+            executionProviders: ['wasm'],
             graphOptimizationLevel: 'all',
           });
-        } catch (recErr) {
-          if (actualModel === 'r50') {
-            const reason = recErr instanceof Error ? recErr.message : String(recErr);
-            fallbackReason = `High-accuracy model (w600k_r50) failed to start (${reason}). Switched to the standard model.`;
-            actualModel = 'mbf';
-            recBytes = await fetchModelBytes(REC_MBF_MODEL_URL);
-            rec = await ort.InferenceSession.create(recBytes, {
-              executionProviders: candidate.eps,
-              graphOptimizationLevel: 'all',
-            });
-          } else {
-            throw recErr;
-          }
-        }
-        detSession = det;
-        recSession = rec;
-        activeRecModel = actualModel;
-        activeProvider = candidate.name;
-        lastFallbackReason = actualModel === 'mbf' && recModel === 'r50' ? fallbackReason : null;
-        return { provider: activeProvider, recModelUsed: actualModel, fallbackReason };
-      } catch (err) {
-        lastErr = err;
+    try {
+      recCpu = await ort.InferenceSession.create(recBytes, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+    } catch (recErr) {
+      if (actualModel === 'r50') {
+        const reason = recErr instanceof Error ? recErr.message : String(recErr);
+        fallbackReason = `High-accuracy model (w600k_r50) failed to start (${reason}). Switched to the standard model.`;
+        actualModel = 'mbf';
+        recBytes = await fetchModelBytes(REC_MBF_MODEL_URL);
+        recCpu = await ort.InferenceSession.create(recBytes, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all',
+        });
+      } else {
+        throw recErr;
       }
     }
-    throw lastErr instanceof Error ? lastErr : new Error('Could not start on-device photo sorting.');
+
+    // Attempt WebGPU only if requested, supported, and verified against CPU outputs.
+    if (preferWebGpu && detBytes && (await hasWebGpuAdapter())) {
+      let detGpu: ort.InferenceSession | null = null;
+      let recGpu: ort.InferenceSession | null = null;
+      try {
+        detGpu = await ort.InferenceSession.create(detBytes, {
+          executionProviders: ['webgpu', 'wasm'],
+          graphOptimizationLevel: 'all',
+        });
+        recGpu = await ort.InferenceSession.create(recBytes, {
+          executionProviders: ['webgpu', 'wasm'],
+          graphOptimizationLevel: 'all',
+        });
+        const parity = await runGpuVsCpuSelfTest(detGpu, recGpu, detCpu, recCpu);
+        if (parity.ok) {
+          await releaseSessionSafe(detCpu);
+          await releaseSessionSafe(recCpu);
+          detSession = detGpu;
+          recSession = recGpu;
+          activeRecModel = actualModel;
+          activeProvider = 'WebGPU';
+          lastFallbackReason = fallbackReason;
+          return { provider: activeProvider, recModelUsed: actualModel, fallbackReason };
+        }
+        await releaseSessionSafe(detGpu);
+        await releaseSessionSafe(recGpu);
+        const gpuNote = `Fast graphics (WebGPU) self-test did not match CPU (${parity.reason}). Using verified CPU mode.`;
+        fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
+      } catch (gpuErr) {
+        await releaseSessionSafe(detGpu);
+        await releaseSessionSafe(recGpu);
+        const msg = gpuErr instanceof Error ? gpuErr.message : String(gpuErr);
+        const gpuNote = `Fast graphics (WebGPU) unavailable (${msg}). Using verified CPU mode.`;
+        fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
+      }
+    }
+
+    detSession = detCpu;
+    recSession = recCpu;
+    activeRecModel = actualModel;
+    activeProvider = 'WASM';
+    lastFallbackReason = fallbackReason;
+    return { provider: activeProvider, recModelUsed: actualModel, fallbackReason };
   })();
 
   try {
@@ -409,8 +497,9 @@ async function detectCrowdTiled(
   scoreThresh: number,
   initialFullDets?: ScrfdDetection[]
 ): Promise<ScrfdDetection[]> {
+  const maxGrid = Math.max(srcW, srcH) >= 1900 ? 4 : 3;
   const tiles = generateCrowdTiles(srcW, srcH, {
-    maxGrid: 4,
+    maxGrid,
     overlapRatio: 0.22,
     includeFullFrame: !initialFullDets,
   });
@@ -515,6 +604,10 @@ self.onmessage = async (event: MessageEvent) => {
           face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),
           embedding,
         });
+      }
+
+      if (!isValidFaceCacheEntry(faces)) {
+        throw new Error('Face recognition produced invalid embedding values.');
       }
 
       self.postMessage({

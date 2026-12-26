@@ -900,3 +900,96 @@ export function matchSelfieEmbedding(
   };
 }
 
+export interface ProviderParityResult {
+  ok: boolean;
+  maxAbsDiff: number;
+  cosine: number;
+  reason: string | null;
+}
+
+/**
+ * Verifies that a GPU (WebGPU) output vector matches the reference CPU (WASM)
+ * output closely with no NaN/Infinity/zero-collapse artifacts.
+ */
+export function compareProviderOutputs(
+  gpuVec: ArrayLike<number>,
+  cpuVec: ArrayLike<number>,
+  maxAbsTol = 0.05,
+  minCosine = 0.995
+): ProviderParityResult {
+  if (!gpuVec || !cpuVec || gpuVec.length === 0 || gpuVec.length !== cpuVec.length) {
+    return {
+      ok: false,
+      maxAbsDiff: Infinity,
+      cosine: 0,
+      reason: `output length mismatch (${gpuVec?.length ?? 0} vs ${cpuVec?.length ?? 0})`,
+    };
+  }
+  let maxAbsDiff = 0;
+  let dot = 0;
+  let ng = 0;
+  let nc = 0;
+  for (let i = 0; i < gpuVec.length; i++) {
+    const g = gpuVec[i];
+    const c = cpuVec[i];
+    if (!Number.isFinite(g) || !Number.isFinite(c)) {
+      return {
+        ok: false,
+        maxAbsDiff: Infinity,
+        cosine: 0,
+        reason: 'non-finite value (NaN/Infinity) detected',
+      };
+    }
+    const diff = Math.abs(g - c);
+    if (diff > maxAbsDiff) maxAbsDiff = diff;
+    dot += g * c;
+    ng += g * g;
+    nc += c * c;
+  }
+  const denom = Math.sqrt(ng) * Math.sqrt(nc);
+  // If both reference and candidate are identically near-zero, treat as matching.
+  const cosine = denom === 0 ? (maxAbsDiff <= maxAbsTol ? 1 : 0) : dot / denom;
+  if (maxAbsDiff > maxAbsTol) {
+    return {
+      ok: false,
+      maxAbsDiff,
+      cosine,
+      reason: `max difference ${maxAbsDiff.toFixed(4)} exceeded ${maxAbsTol}`,
+    };
+  }
+  if (denom > 0 && cosine < minCosine) {
+    return {
+      ok: false,
+      maxAbsDiff,
+      cosine,
+      reason: `cosine similarity ${cosine.toFixed(4)} below ${minCosine}`,
+    };
+  }
+  return { ok: true, maxAbsDiff, cosine, reason: null };
+}
+
+/**
+ * Ensures failed, corrupted, or NaN/zero-collapsed face scan outputs are never
+ * written into or trusted from the persistent face embedding cache.
+ */
+export function isValidFaceCacheEntry(
+  faces: Array<{ det_score: number; embedding?: number[] }>
+): boolean {
+  if (!Array.isArray(faces)) return false;
+  for (const f of faces) {
+    if (!f || !Number.isFinite(f.det_score) || f.det_score < 0 || f.det_score > 1.01) {
+      return false;
+    }
+    if (!Array.isArray(f.embedding) || f.embedding.length === 0) return false;
+    let normSq = 0;
+    for (let i = 0; i < f.embedding.length; i++) {
+      const v = f.embedding[i];
+      if (!Number.isFinite(v)) return false;
+      normSq += v * v;
+    }
+    if (normSq < 1e-6) return false;
+  }
+  return true;
+}
+
+

@@ -21,7 +21,7 @@ import {
   type StoredBrowserRun,
   type StoredRunItem,
 } from './facenestDb';
-import { hydrateClusterPhotoPaths } from './scrfdMath';
+import { hydrateClusterPhotoPaths, isValidFaceCacheEntry } from './scrfdMath';
 
 export type RecModelKind = 'mbf' | 'r50';
 
@@ -574,8 +574,14 @@ export async function runBrowserFaceSort(
   const completedSet = new Set<string>(cp?.completedIds ?? []);
   const requestedModel: RecModelKind = 'mbf';
   const inputSize = options.fastMode ? 320 : 640;
-  // Shrink oversized phone photos before worker transfer, except keep higher detail for crowd shots
-  const decodeMaxSide = options.crowdMode ? 2400 : options.fastMode ? 640 : 960;
+  const navMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4;
+  const isLowRamDevice = navMem <= 4 || (navigator.hardwareConcurrency ?? 2) <= 4;
+  // Shrink oversized phone photos before worker transfer while preserving detail for crowd shots
+  const decodeMaxSide = options.crowdMode
+    ? (isLowRamDevice ? 1600 : 2200)
+    : options.fastMode
+      ? 640
+      : 960;
   const startMs = performance.now();
   const baseElapsedMs = cp?.elapsedBeforeMs ?? 0;
   let doneCount = completedSet.size;
@@ -653,14 +659,15 @@ export async function runBrowserFaceSort(
   const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
       const hash = await sha256Blob(item.blob);
-      const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:cpu`;
+      const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:verified`;
       const cached = await getCachedFaces(cacheKey);
+      const validCached = cached && isValidFaceCacheEntry(cached.faces) ? cached : null;
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
 
-      if (cached) {
+      if (validCached) {
         cacheHits += 1;
-        rawFaces = cached.faces;
+        rawFaces = validCached.faces;
         if (previewBlob.size > 480 * 1024) {
           const dec = await decodeBlobToRgba(item.blob, Math.min(960, decodeMaxSide));
           previewBlob = dec.previewBlob;
@@ -691,6 +698,9 @@ export async function runBrowserFaceSort(
             [decoded.rgba]
           );
         });
+        if (!isValidFaceCacheEntry(workerRes.faces)) {
+          throw new Error('Scan returned invalid face data; result was not cached.');
+        }
         rawFaces = workerRes.faces;
         await setCachedFaces({ key: cacheKey, faces: rawFaces, cachedAt: Date.now() });
       }
