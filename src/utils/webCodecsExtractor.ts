@@ -40,38 +40,14 @@ export function explainUnsupportedVideoFormat(
   rawError?: string,
   detectedCodec?: string
 ): string {
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
-  const safeName = file.name.replace(/"/g, '\\"');
-  const ffmpegCmd = `ffmpeg -i "${safeName}" -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart converted.mp4`;
-  const hint = `Convert to standard MP4 (H.264) using HandBrake (Fast 1080p30 preset) or: ${ffmpegCmd}`;
-
-  const codecStr = `${detectedCodec ?? ''} ${rawError ?? ''}`.toLowerCase();
   const label = detectedCodec ? formatCodecLabel(detectedCodec) : null;
-
-  if (ext === 'avi' || ext === 'wmv' || ext === 'flv') {
-    return `"${file.name}" uses an older format (.${ext})${label ? ` with codec ${label}` : ''} that web browsers cannot decode directly. ${hint}`;
-  }
-  if (ext === 'mkv') {
-    return `"${file.name}" is an MKV container${label ? ` using ${label}` : ''}. Most phone and desktop browsers only read MP4 (H.264) or WebM. ${hint}`;
-  }
-  if (/dvhe|dvh1|dolby/i.test(codecStr)) {
-    return `"${file.name}" uses ${label ?? 'Dolby Vision (HDR)'}, which this browser cannot decode directly. Turn off HDR/Dolby Vision when recording, or convert it to standard 8-bit MP4 (H.264). ${hint}`;
-  }
-  if (/hevc|hvc1|hev1|h\.265/i.test(codecStr)) {
-    return `"${file.name}" uses ${label ?? 'H.265/HEVC video'}, which this browser cannot decode directly. Try Safari on Apple devices, switch your phone camera to "Most compatible" (H.264), or convert it. ${hint}`;
-  }
-  if (/av01|\bav1\b/i.test(codecStr)) {
-    return `"${file.name}" uses ${label ?? 'AV1 video'}, which this device cannot decode yet. ${hint}`;
-  }
-  if (/mp4v/i.test(codecStr)) {
-    return `"${file.name}" uses ${label ?? 'MPEG-4 Part 2'}, which modern browsers no longer decode. ${hint}`;
+  if (rawError && /cloud|incomplete|damaged|could not read/i.test(rawError)) {
+    return rawError;
   }
   if (label) {
-    return `This browser cannot decode "${file.name}" (detected codec: ${label}). ${hint}`;
+    return `Your browser could not read "${file.name}" (${label}). The file may be stored only in the cloud, incomplete, or damaged.`;
   }
-  return rawError
-    ? `This browser could not open "${file.name}". ${rawError} ${hint}`
-    : `This browser could not read "${file.name}". ${hint}`;
+  return `Your browser could not read "${file.name}". The file may be stored only in the cloud, incomplete, or damaged.`;
 }
 
 function getCodecDescription(mp4file: ReturnType<typeof createFile>, track: Track): Uint8Array | undefined {

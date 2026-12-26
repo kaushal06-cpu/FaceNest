@@ -13,6 +13,8 @@
     "start:local": "python3 start_facenest.py"
   },
   "dependencies": {
+    "@ffmpeg/core": "^0.13.0",
+    "@ffmpeg/ffmpeg": "^0.13.0",
     "@fontsource/inter": "^6.0.0",
     "@fontsource/newsreader": "^6.0.0",
     "@google/genai": "^2.4.0",

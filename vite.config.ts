@@ -73,10 +73,10 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
-          maximumFileSizeToCacheInBytes: 35 * 1024 * 1024,
-          navigateFallbackDenylist: [/^\/models\//, /^\/ort\//, /^\/pdfjs\//, /^\/audio\//, /^\/api\//],
+          maximumFileSizeToCacheInBytes: 40 * 1024 * 1024,
+          navigateFallbackDenylist: [/^\/models\//, /^\/ort\//, /^\/ffmpeg\//, /^\/pdfjs\//, /^\/audio\//, /^\/api\//],
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs,mp3}'],
-          globIgnores: ['**/ort/*.wasm', '**/models/*.onnx'],
+          globIgnores: ['**/ort/*.wasm', '**/models/*.onnx', '**/ffmpeg/*.wasm', '**/ffmpeg/*.js'],
           runtimeCaching: [
             {
               urlPattern: /\/models\/.*\.onnx$/i,
@@ -105,6 +105,26 @@ export default defineConfig(() => {
                 cacheName: 'facenest-offline-runtime-v2',
                 expiration: {
                   maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {statuses: [0, 200]},
+                plugins: [
+                  {
+                    cacheWillUpdate: async ({response}) => {
+                      const ct = (response.headers.get('content-type') || '').toLowerCase();
+                      return ct.includes('text/html') ? null : response;
+                    },
+                  },
+                ],
+              },
+            },
+            {
+              urlPattern: /\/ffmpeg\/.*\.(wasm|js)$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'facenest-offline-ffmpeg-v1',
+                expiration: {
+                  maxEntries: 6,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
                 },
                 cacheableResponse: {statuses: [0, 200]},
@@ -184,6 +204,25 @@ export default defineConfig(() => {
             }
             const stat = fs.statSync(filePath);
             res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('Content-Length', String(stat.size));
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            fs.createReadStream(filePath).pipe(res);
+          });
+          server.middlewares.use('/ffmpeg', (req, res, next) => {
+            const clean = (req.url ?? '').split('?')[0];
+            if (!/^\/[a-zA-Z0-9._-]+\.(js|wasm)$/.test(clean)) return next();
+            const filePath = path.resolve(__dirname, 'public', 'ffmpeg', clean.slice(1));
+            if (!fs.existsSync(filePath)) {
+              res.statusCode = 404;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end(`Missing FFmpeg asset: /ffmpeg${clean}`);
+              return;
+            }
+            const stat = fs.statSync(filePath);
+            res.setHeader(
+              'Content-Type',
+              clean.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
+            );
             res.setHeader('Content-Length', String(stat.size));
             res.setHeader('Cache-Control', 'public, max-age=3600');
             fs.createReadStream(filePath).pipe(res);
@@ -315,7 +354,7 @@ export default defineConfig(() => {
     },
     optimizeDeps: {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
-      exclude: ['onnxruntime-web'],
+      exclude: ['onnxruntime-web', '@ffmpeg/ffmpeg', '@ffmpeg/core'],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],

@@ -311,6 +311,73 @@ export function estimateVideoFrameCount(
   return Math.max(1, Math.floor(durationSeconds * safeFps) + 1);
 }
 
+export interface VideoExtractionEstimate {
+  estimatedFrames: number;
+  estimatedStorageBytes: number;
+  estimatedTimeSeconds: number;
+  zipPartsCount: number;
+  shouldSuggest1Fps: boolean;
+}
+
+/**
+ * Estimates frame count, JPEG storage in IndexedDB, and rough processing time
+ * before starting an extraction (especially useful before "every frame").
+ */
+export function estimateVideoExtraction(options: {
+  durationSeconds: number;
+  width: number;
+  height: number;
+  mode: 'fps' | 'every';
+  fps: number;
+  sourceFps?: number;
+  exactFrameCount?: number;
+  maxEdge: number;
+  decoder: 'webcodecs' | 'ffmpeg-wasm' | 'browser-video';
+  zipBatchSize?: number;
+}): VideoExtractionEstimate {
+  const safeSrc = Number.isFinite(options.sourceFps) && (options.sourceFps ?? 0) > 0 ? (options.sourceFps as number) : 30;
+  const estimatedFrames =
+    options.mode === 'every' && options.exactFrameCount && options.exactFrameCount > 0
+      ? options.exactFrameCount
+      : estimateVideoFrameCount(options.durationSeconds, options.mode, options.fps, safeSrc);
+
+  // Compute scaled dimensions to estimate average JPEG size per frame
+  const w = options.width > 0 ? options.width : 1280;
+  const h = options.height > 0 ? options.height : 720;
+  const scale = options.maxEdge > 0 ? Math.min(1, options.maxEdge / Math.max(w, h)) : 1;
+  const outPixels = Math.max(1, w * scale) * Math.max(1, h * scale);
+  // Rough JPEG q=0.8 bytes/pixel (~0.18 bytes/px for typical video frames, clamped sensible range)
+  const bytesPerFrame = Math.max(12_000, Math.min(900_000, Math.round(outPixels * 0.18)));
+  const estimatedStorageBytes = estimatedFrames * bytesPerFrame;
+
+  // Conservative throughput estimates (frames/sec)
+  const speedFps =
+    options.decoder === 'webcodecs'
+      ? options.mode === 'every'
+        ? 45
+        : 18
+      : options.decoder === 'ffmpeg-wasm'
+        ? options.mode === 'every'
+          ? 12
+          : 5
+        : options.mode === 'every'
+          ? 20
+          : 6;
+  const estimatedTimeSeconds = Math.max(1, Math.round(estimatedFrames / speedFps));
+  const batch = Math.max(1, options.zipBatchSize ?? 400);
+  const zipPartsCount = Math.max(1, Math.ceil(estimatedFrames / batch));
+  const shouldSuggest1Fps =
+    options.mode === 'every' && (estimatedFrames > 5000 || estimatedStorageBytes > 400 * 1024 * 1024);
+
+  return {
+    estimatedFrames,
+    estimatedStorageBytes,
+    estimatedTimeSeconds,
+    zipPartsCount,
+    shouldSuggest1Fps,
+  };
+}
+
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return '—';
   const total = Math.round(seconds);

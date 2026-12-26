@@ -8,6 +8,7 @@ import {
   computeVideoTimelines,
   decodeScrfdStrides,
   estimateSimilarityTransform,
+  estimateVideoExtraction,
   estimateVideoFrameCount,
   findBlurryPhotosInResult,
   formatDuration,
@@ -100,6 +101,40 @@ test('estimateVideoFrameCount handles 10-minute video in both modes', () => {
   assert.equal(estimateVideoFrameCount(600, 'fps', 1), 601);
   assert.equal(estimateVideoFrameCount(600, 'every', 1, 24), 14400);
   assert.equal(formatDuration(600), '10m 00s');
+});
+
+test('estimateVideoExtraction estimates frames, storage, time, ZIP parts, and suggests 1fps on 90-min video', () => {
+  const ninetyMin = 90 * 60;
+  const every = estimateVideoExtraction({
+    durationSeconds: ninetyMin,
+    width: 1920,
+    height: 1080,
+    mode: 'every',
+    fps: 1,
+    sourceFps: 30,
+    maxEdge: 640,
+    decoder: 'ffmpeg-wasm',
+    zipBatchSize: 400,
+  });
+  assert.equal(every.estimatedFrames, 162000);
+  assert.equal(every.shouldSuggest1Fps, true);
+  assert.ok(every.estimatedStorageBytes > 1024 * 1024 * 1024);
+  assert.ok(every.zipPartsCount > 400);
+
+  const oneFps = estimateVideoExtraction({
+    durationSeconds: ninetyMin,
+    width: 1920,
+    height: 1080,
+    mode: 'fps',
+    fps: 1,
+    sourceFps: 30,
+    maxEdge: 640,
+    decoder: 'ffmpeg-wasm',
+    zipBatchSize: 400,
+  });
+  assert.equal(oneFps.estimatedFrames, 5401);
+  assert.equal(oneFps.shouldSuggest1Fps, false);
+  assert.ok(oneFps.estimatedStorageBytes < every.estimatedStorageBytes / 20);
 });
 
 test('extras analytics compute best shots, together albums, blur, and timelines', () => {
