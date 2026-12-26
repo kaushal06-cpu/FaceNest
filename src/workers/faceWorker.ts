@@ -291,7 +291,7 @@ self.onmessage = async (event: MessageEvent) => {
       let dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
 
       if (dets.length === 0 && msg.retryCloseup) {
-        const p = padRgbaImage(rgba, msg.width, msg.height, 0.25);
+        const p = padRgbaImage(rgba, msg.width, msg.height, 0.5);
         const retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
         if (retryDets.length > 0) {
           workRgba = p.padded;
