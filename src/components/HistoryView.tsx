@@ -373,7 +373,7 @@ export function HistoryView({
                           key={idx}
                           className="w-14 h-16 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden"
                         >
-                          <img src={thumb} alt="" className="w-full h-full object-cover" />
+                          <img loading="lazy" decoding="async" src={thumb} alt="" className="w-full h-full object-cover" />
                         </div>
                       ))
                     ) : (
@@ -497,7 +497,7 @@ export function HistoryView({
                 >
                   <div className="w-20 h-14 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden shrink-0 flex items-center justify-center">
                     {item.thumbnail ? (
-                      <img src={item.thumbnail} alt="" className="w-full h-full object-cover" />
+                      <img loading="lazy" decoding="async" src={item.thumbnail} alt="" className="w-full h-full object-cover" />
                     ) : isVideoExtract ? (
                       <Film className="w-5 h-5 text-[var(--fn-muted)]" />
                     ) : (
@@ -614,7 +614,7 @@ export function HistoryView({
               >
                 <div className="flex items-center gap-1.5 shrink-0">
                   {run.thumbnails.slice(0, 3).map((t) => (
-                    <img
+                    <img loading="lazy" decoding="async"
                       key={t}
                       src={mediaUrl(t)}
                       alt=""
