@@ -65,9 +65,13 @@ export default function App() {
 
   // Reopen the last tab and sorted run after a reload or a phone closing the page.
   useEffect(() => {
-    const rid = localStorage.getItem('facenest_run');
-    if (!rid) return;
-    void getBrowserRun(rid).then((run) => {
+       // Ask the browser not to evict saved work when storage runs low.
+    void navigator.storage?.persist?.();
+    const saved = localStorage.getItem('facenest_run');
+    const latest = saved
+      ? Promise.resolve(saved)
+      : listBrowserRunSummaries().then((all) => [...all].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0]?.id);
+    void latest.then((id) => (id ? getBrowserRun(id) : null)).then((run) => {
       if (!run) return;
       setActiveBrowserRun(run);
       setActiveResult(run.result);
