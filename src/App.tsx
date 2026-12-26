@@ -1,76 +1,119 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Monitor, Moon, Sun } from 'lucide-react';
+import { backendApi } from './api/backendClient';
 import { FaceNestLogo } from './components/FaceNestLogo';
-import { ScanView } from './components/ScanView';
-import { VideoView } from './components/VideoView';
-import { FoldersView } from './components/FoldersView';
-import { ReviewView } from './components/ReviewView';
-import { CodeGuideView } from './components/CodeGuideView';
+import { LogoOptionsPanel } from './components/LogoOptionsPanel';
+import { SortView } from './components/SortView';
+import { VideoExtractView } from './components/VideoExtractView';
+import { StudioView } from './components/StudioView';
+import { HistoryView } from './components/HistoryView';
+import { ExtrasView } from './components/ExtrasView';
 import {
-  clusterByCosine,
   computeLaplacianVariance,
   getExtension,
   isInsideOutputFolder,
   isSupportedImage,
-  mergeEngineClusters,
   readJpegExifOrientation,
-  renameEngineCluster,
   resolveUniqueFilename,
-  splitFaceToNewCluster,
 } from './engine/facenestEngine';
 import type {
   AppTab,
+  BackendHealth,
   EngineImportResult,
-  HistoryEntry,
+  LogoVariant,
   ScannedLocalFile,
   SupportedExt,
+  ThemeMode,
 } from './types/facenest';
 
-const RESULT_STORAGE_KEY = 'facenest.realEngineResult.v2';
+const THEME_KEY = 'facenest.theme';
+const LOGO_KEY = 'facenest.logoVariant';
 
-function loadSavedResult(): EngineImportResult | null {
-  try {
-    const raw = localStorage.getItem(RESULT_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    return parsed && Array.isArray(parsed.clusters) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-const TABS: Array<{ id: AppTab; label: string; shortLabel: string }> = [
-  { id: 'scan', label: 'Scan', shortLabel: 'Scan' },
-  { id: 'video', label: 'Video', shortLabel: 'Video' },
-  { id: 'folders', label: 'Folders', shortLabel: 'Folders' },
-  { id: 'review', label: 'Review', shortLabel: 'Review' },
-  { id: 'code', label: 'Engine', shortLabel: 'Code' },
+const TABS: Array<{ id: AppTab; label: string }> = [
+  { id: 'sort', label: 'Sort' },
+  { id: 'video', label: 'Video' },
+  { id: 'studio', label: 'Studio' },
+  { id: 'history', label: 'History' },
+  { id: 'extras', label: 'Extras' },
 ];
 
+function applyTheme(mode: ThemeMode) {
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const isDark = mode === 'dark' || (mode === 'system' && prefersDark);
+  document.documentElement.classList.toggle('dark', isDark);
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>('scan');
+  const [activeTab, setActiveTab] = useState<AppTab>('sort');
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+    } catch {
+      // ignore
+    }
+    return 'system';
+  });
+  const [logoVariant, setLogoVariant] = useState<LogoVariant>(() => {
+    try {
+      const saved = localStorage.getItem(LOGO_KEY);
+      if (saved === 'woven' || saved === 'brush' || saved === 'etched') return saved;
+    } catch {
+      // ignore
+    }
+    return 'woven';
+  });
+  const [showLogoPanel, setShowLogoPanel] = useState(false);
+
+  const [health, setHealth] = useState<BackendHealth | null>(null);
+  const [activeResult, setActiveResult] = useState<EngineImportResult | null>(null);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [undoDepth, setUndoDepth] = useState(0);
+
   const [localFiles, setLocalFiles] = useState<ScannedLocalFile[]>([]);
   const [rootFolderName, setRootFolderName] = useState<string | null>(null);
-  const [excludedCount, setExcludedCount] = useState(0);
-  const [isReading, setIsReading] = useState(false);
-  const [readDone, setReadDone] = useState(0);
-  const [readTotal, setReadTotal] = useState(0);
-  const [engineResult, setEngineResult] = useState<EngineImportResult | null>(() => loadSavedResult());
-  const [history, setHistory] = useState<HistoryEntry[]>([]);
-  const [importError, setImportError] = useState<string | null>(null);
+  const [isReadingLocal, setIsReadingLocal] = useState(false);
+  const [localReadDone, setLocalReadDone] = useState(0);
+  const [localReadTotal, setLocalReadTotal] = useState(0);
+
+  // Sync theme to documentElement + system listener
+  useEffect(() => {
+    applyTheme(theme);
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
+    if (theme !== 'system') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => applyTheme('system');
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [theme]);
 
   useEffect(() => {
     try {
-      if (engineResult) {
-        localStorage.setItem(RESULT_STORAGE_KEY, JSON.stringify(engineResult));
-      } else {
-        localStorage.removeItem(RESULT_STORAGE_KEY);
-      }
+      localStorage.setItem(LOGO_KEY, logoVariant);
     } catch {
-      // ignore storage quota errors
+      // ignore
     }
-  }, [engineResult]);
+  }, [logoVariant]);
 
-  // Revoke object URLs on clear / unmount
+  const refreshHealth = useCallback(async () => {
+    try {
+      const info = await backendApi.health();
+      setHealth(info);
+    } catch {
+      setHealth(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshHealth();
+  }, [refreshHealth]);
+
   useEffect(() => {
     return () => {
       for (const f of localFiles) {
@@ -79,44 +122,34 @@ export default function App() {
     };
   }, [localFiles]);
 
-  const handlePickFolder = useCallback(async (fileList: FileList) => {
-    setImportError(null);
+  const handlePickLocalFolder = useCallback(async (fileList: FileList) => {
     const all = Array.from(fileList);
-    if (all.length === 0) return;
-
+    if (!all.length) return;
     const firstPath = (all[0] as File & { webkitRelativePath?: string }).webkitRelativePath ?? '';
     const rootName = firstPath.includes('/') ? firstPath.split('/')[0] : 'Selected folder';
     setRootFolderName(rootName);
 
-    let skippedOutput = 0;
     const eligible: File[] = [];
     for (const file of all) {
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-      if (isInsideOutputFolder(rel, 'FaceNest_Sorted')) {
-        skippedOutput++;
-        continue;
-      }
-      if (isSupportedImage(file.name)) {
-        eligible.push(file);
-      }
+      if (isInsideOutputFolder(rel, 'FaceNest_Sorted')) continue;
+      if (isSupportedImage(file.name)) eligible.push(file);
     }
 
-    setExcludedCount(skippedOutput);
     setLocalFiles([]);
-    setReadDone(0);
-    setReadTotal(eligible.length);
-    setIsReading(true);
+    setLocalReadDone(0);
+    setLocalReadTotal(eligible.length);
+    setIsReadingLocal(true);
 
     const usedNames = new Set<string>();
     const results: ScannedLocalFile[] = [];
-
     for (let i = 0; i < eligible.length; i++) {
       const file = eligible[i];
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
       const ext = getExtension(file.name) as SupportedExt;
       const { name: plannedCopyName, isDuplicate } = resolveUniqueFilename(file.name, usedNames);
-
       const id = `${rel}-${file.size}-${i}`;
+
       if (ext === 'heic' || ext === 'heif') {
         results.push({
           id,
@@ -129,57 +162,39 @@ export default function App() {
           plannedCopyName,
           isDuplicateFilename: isDuplicate,
         });
-        setReadDone(i + 1);
+        setLocalReadDone(i + 1);
         continue;
       }
 
       let exifOrientation = 1;
       try {
         if (ext === 'jpg' || ext === 'jpeg') {
-          const head = await file.slice(0, 65536).arrayBuffer();
-          exifOrientation = readJpegExifOrientation(head);
+          exifOrientation = readJpegExifOrientation(await file.slice(0, 65536).arrayBuffer());
         }
       } catch {
         exifOrientation = 1;
       }
 
       const objectUrl = URL.createObjectURL(file);
-      const decoded = await new Promise<{
-        ok: boolean;
-        w?: number;
-        h?: number;
-        blur?: number;
-        err?: string;
-      }>((resolve) => {
+      const decoded = await new Promise<{ ok: boolean; w?: number; h?: number; blur?: number }>((resolve) => {
         const img = new Image();
         img.onload = () => {
-          try {
-            const sampleW = Math.min(256, img.naturalWidth || 256);
-            const sampleH = Math.max(
-              16,
-              Math.round(((img.naturalHeight || 256) / Math.max(1, img.naturalWidth)) * sampleW)
-            );
-            const canvas = document.createElement('canvas');
-            canvas.width = sampleW;
-            canvas.height = sampleH;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
-              resolve({ ok: true, w: img.naturalWidth, h: img.naturalHeight });
-              return;
-            }
-            ctx.drawImage(img, 0, 0, sampleW, sampleH);
-            const data = ctx.getImageData(0, 0, sampleW, sampleH).data;
-            resolve({
-              ok: true,
-              w: img.naturalWidth,
-              h: img.naturalHeight,
-              blur: computeLaplacianVariance(data, sampleW, sampleH),
-            });
-          } catch (err) {
-            resolve({ ok: false, err: err instanceof Error ? err.message : 'Decode failed' });
-          }
+          const sw = Math.min(200, img.naturalWidth || 200);
+          const sh = Math.max(16, Math.round(((img.naturalHeight || 200) / Math.max(1, img.naturalWidth)) * sw));
+          const c = document.createElement('canvas');
+          c.width = sw;
+          c.height = sh;
+          const ctx = c.getContext('2d');
+          if (!ctx) return resolve({ ok: true, w: img.naturalWidth, h: img.naturalHeight });
+          ctx.drawImage(img, 0, 0, sw, sh);
+          resolve({
+            ok: true,
+            w: img.naturalWidth,
+            h: img.naturalHeight,
+            blur: computeLaplacianVariance(ctx.getImageData(0, 0, sw, sh).data, sw, sh),
+          });
         };
-        img.onerror = () => resolve({ ok: false, err: 'Corrupt or unsupported image file' });
+        img.onerror = () => resolve({ ok: false });
         img.src = objectUrl;
       });
 
@@ -193,7 +208,6 @@ export default function App() {
           sizeBytes: file.size,
           exifOrientation,
           status: 'unreadable',
-          errorReason: decoded.err,
           plannedCopyName,
           isDuplicateFilename: isDuplicate,
         });
@@ -214,85 +228,97 @@ export default function App() {
           isDuplicateFilename: isDuplicate,
         });
       }
-      setReadDone(i + 1);
+      setLocalReadDone(i + 1);
     }
 
     setLocalFiles(results);
-    setIsReading(false);
+    setIsReadingLocal(false);
   }, []);
 
-  const handleImportEngineJson = useCallback(async (file: File) => {
-    setImportError(null);
+  const handleImportJson = useCallback(async (file: File) => {
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as EngineImportResult;
-      if (!parsed || !Array.isArray(parsed.clusters) || !Array.isArray(parsed.copy_actions)) {
-        setImportError('That file is not a valid facenest_results.json export.');
-        return;
+      const parsed = JSON.parse(await file.text()) as EngineImportResult;
+      if (parsed && Array.isArray(parsed.clusters)) {
+        setActiveResult(parsed);
+        setActiveRunId(parsed.run_id ?? null);
+        setUndoDepth(0);
       }
-      setEngineResult(parsed);
-      setHistory([]);
-      setActiveTab('folders');
     } catch {
-      setImportError('Could not read that JSON file.');
+      // ignore invalid json
     }
   }, []);
 
-  const pushHistory = (label: string, current: EngineImportResult) => {
-    setHistory((prev) => [...prev.slice(-19), { label, result: current }]);
-  };
-
-  const handleThresholdChange = (threshold: number) => {
-    if (!engineResult || !engineResult.all_faces || engineResult.all_faces.length === 0) return;
-    pushHistory('threshold', engineResult);
-    const { clusters, review } = clusterByCosine(engineResult.all_faces, threshold);
-    setEngineResult({
-      ...engineResult,
-      similarity_threshold: threshold,
-      clusters,
-      review_faces: review,
-    });
-  };
-
-  const handleRename = (clusterId: string, newName: string) => {
-    if (!engineResult) return;
-    pushHistory('rename', engineResult);
-    setEngineResult(renameEngineCluster(engineResult, clusterId, newName));
-  };
-
-  const handleMerge = (targetId: string, sourceId: string) => {
-    if (!engineResult) return;
-    pushHistory('merge', engineResult);
-    setEngineResult(mergeEngineClusters(engineResult, targetId, sourceId));
-  };
-
-  const handleSplit = (clusterId: string, faceId: string) => {
-    if (!engineResult) return;
-    pushHistory('split', engineResult);
-    setEngineResult(splitFaceToNewCluster(engineResult, clusterId, faceId));
-  };
-
-  const handleUndo = () => {
-    if (history.length === 0) return;
-    const prev = history[history.length - 1];
-    setEngineResult(prev.result);
-    setHistory((curr) => curr.slice(0, -1));
+  const cycleTheme = () => {
+    setTheme((prev) => (prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light'));
   };
 
   return (
-    <div className="min-h-screen bg-[#0A0A0B] text-[#F2EFE9] flex flex-col">
-      <header className="border-b border-[#26262A] bg-[#0A0A0B]">
-        <div className="max-w-[1280px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-3 sm:gap-6">
-          <button
-            type="button"
-            onClick={() => setActiveTab('scan')}
-            className="flex items-center gap-2 text-[#F2EFE9] cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <FaceNestLogo size={24} />
-            <span className="text-[16px] sm:text-[17px] font-semibold tracking-tight">FaceNest</span>
-          </button>
+    <div className="min-h-screen bg-[var(--fn-bg)] text-[var(--fn-ink)] flex flex-col">
+      <header className="border-b border-[var(--fn-border)] bg-[var(--fn-bg)] sticky top-0 z-30">
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-8">
+          <div className="h-14 sm:h-16 flex items-center justify-between gap-4">
+            <button
+              type="button"
+              onClick={() => setActiveTab('sort')}
+              className="flex items-center gap-2 text-[var(--fn-ink)] cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <FaceNestLogo variant={logoVariant} size={24} />
+              <span className="fn-serif text-xl sm:text-[22px] font-medium tracking-tight">
+                FaceNest
+              </span>
+            </button>
 
-          <nav className="flex items-center gap-2.5 sm:gap-7" aria-label="Main navigation">
+            <nav className="hidden sm:flex items-center gap-7" aria-label="Main navigation">
+              {TABS.map((tab) => {
+                const active = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`text-[13px] font-medium tracking-[0.02em] whitespace-nowrap shrink-0 py-1.5 border-b-2 fn-transition cursor-pointer ${
+                      active
+                        ? 'text-[var(--fn-ink)] border-[var(--fn-accent)]'
+                        : 'text-[var(--fn-muted)] hover:text-[var(--fn-ink)] border-transparent'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowLogoPanel(true)}
+                className="px-2.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-[11px] uppercase tracking-[0.12em] font-medium cursor-pointer"
+                title="Compare 3 logo options"
+              >
+                Logos
+              </button>
+              <button
+                type="button"
+                onClick={cycleTheme}
+                aria-label={`Theme: ${theme}. Click to cycle.`}
+                title={`Theme: ${theme}`}
+                className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-[var(--fn-ink)] cursor-pointer"
+              >
+                {theme === 'light' ? (
+                  <Sun className="w-3.5 h-3.5" />
+                ) : theme === 'dark' ? (
+                  <Moon className="w-3.5 h-3.5" />
+                ) : (
+                  <Monitor className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <nav
+            className="sm:hidden flex items-center justify-between border-t border-[var(--fn-border)] -mx-4 px-4"
+            aria-label="Mobile navigation"
+          >
             {TABS.map((tab) => {
               const active = activeTab === tab.id;
               return (
@@ -300,14 +326,13 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`text-[12px] sm:text-sm font-medium whitespace-nowrap shrink-0 py-1 border-b-2 fn-transition cursor-pointer ${
+                  className={`text-[12px] font-medium py-2.5 border-b-2 fn-transition cursor-pointer whitespace-nowrap ${
                     active
-                      ? 'text-[#F2EFE9] border-[#D99B26]'
-                      : 'text-[#9A968F] hover:text-[#F2EFE9] border-transparent'
+                      ? 'text-[var(--fn-ink)] border-[var(--fn-accent)]'
+                      : 'text-[var(--fn-muted)] hover:text-[var(--fn-ink)] border-transparent'
                   }`}
                 >
-                  <span className="sm:hidden">{tab.shortLabel}</span>
-                  <span className="hidden sm:inline">{tab.label}</span>
+                  {tab.label}
                 </button>
               );
             })}
@@ -315,58 +340,89 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-[1280px] mx-auto px-5 sm:px-8 py-10">
-        {activeTab === 'scan' && (
-          <ScanView
+      <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-10 sm:py-12">
+        {activeTab === 'sort' && (
+          <SortView
+            health={health}
+            activeResult={activeResult}
+            activeRunId={activeRunId}
+            undoDepth={undoDepth}
             localFiles={localFiles}
             rootFolderName={rootFolderName}
-            excludedCount={excludedCount}
-            isReading={isReading}
-            readDone={readDone}
-            readTotal={readTotal}
-            onPickFolder={handlePickFolder}
-            onImportEngineJson={handleImportEngineJson}
-            onClearFolder={() => {
+            isReadingLocal={isReadingLocal}
+            localReadDone={localReadDone}
+            localReadTotal={localReadTotal}
+            onPickLocalFolder={handlePickLocalFolder}
+            onImportJson={handleImportJson}
+            onResultReady={(res, rid, depth) => {
+              setActiveResult(res);
+              if (rid !== undefined) setActiveRunId(rid);
+              if (depth !== undefined) setUndoDepth(depth);
+            }}
+            onRefreshHealth={refreshHealth}
+            onClearLocal={() => {
               setLocalFiles([]);
               setRootFolderName(null);
-              setExcludedCount(0);
-              setReadDone(0);
-              setReadTotal(0);
+              setLocalReadDone(0);
+              setLocalReadTotal(0);
             }}
-            engineResult={engineResult}
-            onOpenFolders={() => setActiveTab('folders')}
-            importError={importError}
           />
         )}
 
-        {activeTab === 'video' && <VideoView />}
+        {activeTab === 'video' && <VideoExtractView health={health} />}
 
-        {activeTab === 'folders' && (
-          <FoldersView
-            result={engineResult}
-            history={history}
-            onThresholdChange={handleThresholdChange}
-            onRename={handleRename}
-            onMerge={handleMerge}
-            onSplit={handleSplit}
-            onUndo={handleUndo}
-            onGoToScan={() => setActiveTab('scan')}
+        {activeTab === 'studio' && <StudioView health={health} />}
+
+        {activeTab === 'history' && (
+          <HistoryView
+            health={health}
+            onReopenRun={(res, rid, depth) => {
+              setActiveResult(res);
+              setActiveRunId(rid);
+              setUndoDepth(depth);
+              setActiveTab('sort');
+            }}
           />
         )}
 
-        {activeTab === 'review' && (
-          <ReviewView localFiles={localFiles} engineResult={engineResult} />
+        {activeTab === 'extras' && (
+          <ExtrasView
+            health={health}
+            activeRunId={activeRunId}
+            activeResult={activeResult}
+            undoDepth={undoDepth}
+            onResultUpdated={(res, rid, depth) => {
+              setActiveResult(res);
+              setActiveRunId(rid);
+              setUndoDepth(depth);
+            }}
+          />
         )}
-
-        {activeTab === 'code' && <CodeGuideView />}
       </main>
 
-      <footer className="border-t border-[#26262A] py-5 px-5 sm:px-8">
-        <div className="max-w-[1280px] mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs text-[#9A968F]">
-          <span>FaceNest · Offline copy-only photo sorting</span>
-          <span>Originals are never moved or deleted</span>
+      <footer className="border-t border-[var(--fn-border)] py-6 px-4 sm:px-8">
+        <div className="max-w-[1280px] mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[var(--fn-muted)]">
+          <span>FaceNest — Offline PC archive · Copy-only safety</span>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => setShowLogoPanel(true)}
+              className="hover:text-[var(--fn-accent)] cursor-pointer sm:hidden"
+            >
+              Compare 3 logo options
+            </button>
+            <span>Start locally: python3 start_facenest.py</span>
+          </div>
         </div>
       </footer>
+
+      {showLogoPanel && (
+        <LogoOptionsPanel
+          selected={logoVariant}
+          onSelect={setLogoVariant}
+          onClose={() => setShowLogoPanel(false)}
+        />
+      )}
     </div>
   );
 }

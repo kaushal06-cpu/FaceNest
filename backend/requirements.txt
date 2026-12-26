@@ -1,0 +1,19 @@
+# Core API server
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+python-multipart>=0.0.12
+
+# Offline face detection & recognition (SCRFD + ArcFace)
+insightface>=0.7.3
+onnxruntime>=1.19.0
+opencv-python>=4.10.0
+numpy>=1.26.0
+pillow>=10.4.0
+
+# Optional: iPhone HEIC/HEIF photo support
+pillow-heif>=0.18.0
+
+# Optional GPU acceleration (install the ONE matching your PC):
+#   NVIDIA CUDA:  pip install onnxruntime-gpu
+#   Windows GPU:  pip install onnxruntime-directml

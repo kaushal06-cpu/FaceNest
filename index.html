@@ -1,19 +1,26 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FaceNest — Offline Photo Sorting</title>
-    <meta name="description" content="Sort photos by person completely offline on Android, iOS, Windows, and macOS. Copy-only safety, no cloud uploads." />
-    <meta property="og:title" content="FaceNest — Offline Photo Sorting" />
-    <meta property="og:description" content="Sort photos by person completely offline on Android, iOS, Windows, and macOS. Copy-only safety, no cloud uploads." />
+    <title>FaceNest — Offline Photo Archive</title>
+    <meta name="description" content="Editorial offline photo and video organizer. Sort by person, extract every video frame, build slideshows, and browse run history locally." />
+    <meta property="og:title" content="FaceNest — Offline Photo Archive" />
+    <meta property="og:description" content="Editorial offline photo and video organizer. Sort by person, extract every video frame, build slideshows, and browse run history locally." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('facenest.theme') || 'system';
+          var dark = t === 'dark' || (t === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (dark) document.documentElement.classList.add('dark');
+          else document.documentElement.classList.remove('dark');
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#0A0A0B] text-[#F2EFE9] antialiased selection:bg-[#D99B26]/25 selection:text-[#F2EFE9]">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
