@@ -1,0 +1,34 @@
+name: facenest
+description: Offline photo sorting by person for Android, iOS, Windows, and macOS.
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  file_selector: ^1.0.3
+  photo_manager: ^3.5.1
+  onnxruntime: ^1.4.1
+  image: ^4.3.0
+  path: ^1.9.1
+  path_provider: ^2.1.5
+  sqflite: ^2.4.1
+  sqflite_common_ffi: ^2.3.4
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    # Desktop ONNX models (bundled or loaded from app support dir)
+    - assets/models/det_10g.onnx
+    - assets/models/w600k_r50.onnx
+    # Lighter mobile ONNX models
+    - assets/models/det_500m.onnx
+    - assets/models/w600k_mbf.onnx

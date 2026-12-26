@@ -1,132 +1,70 @@
-export type PhotoCategory = 'sharp' | 'blurry' | 'side-face' | 'group' | 'no-face' | 'custom';
+export type SupportedExt = 'jpg' | 'jpeg' | 'png' | 'webp' | 'heic' | 'heif';
 
-export interface FaceBox {
-  /** Normalized 0..1 coordinates relative to image dimensions */
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  /** CSS object-position crop helper for crisp avatar framing */
-  focusX: number;
-  focusY: number;
-}
-
-export interface FaceDetection {
+export interface ScannedLocalFile {
   id: string;
-  photoId: string;
-  box: FaceBox;
-  /** SCRFD detection confidence 0..1 */
-  detConfidence: number;
-  /** Laplacian variance blur score (higher = sharper) */
-  blurScore: number;
-  /** Estimated shortest face edge in pixels */
-  faceSizePx: number;
-  /** Estimated head yaw angle in degrees (0 = frontal, 75 = side profile) */
-  yawDeg: number;
-  /** L2-normalized ArcFace-style embedding vector */
-  embedding: number[];
-  /** Human-readable label hint for inspection */
-  note?: string;
-}
-
-export interface PhotoItem {
-  id: string;
-  filename: string;
   relativePath: string;
-  src: string;
-  width: number;
-  height: number;
-  sizeBytes: number;
-  category: PhotoCategory;
-  capturedAt: string;
-  faces: FaceDetection[];
-}
-
-export interface PersonCluster {
-  id: string;
-  name: string;
-  isNamed: boolean;
-  /** Reference face id used for cluster thumbnail */
-  coverFaceId: string;
-  /** Face ids belonging to this cluster */
-  faceIds: string[];
-  /** Centroid L2-normalized embedding */
-  centroid: number[];
-  /** Matched against a previously remembered named identity */
-  matchedMemoryId?: string;
-  /** Cosine similarity score to matched memory (if any) */
-  memorySimilarity?: number;
-}
-
-export interface RememberedPerson {
-  id: string;
-  name: string;
-  centroid: number[];
-  sampleCount: number;
-  avatarSrc: string;
-  avatarFocusX: number;
-  avatarFocusY: number;
-  updatedAt: string;
-}
-
-export interface ScanThresholds {
-  minDetConfidence: number;
-  minBlurScore: number;
-  minFaceSizePx: number;
-  similarityThreshold: number;
-  minClusterSize: number;
-}
-
-export interface ReviewItem {
-  faceId: string;
-  photoId: string;
-  reasons: string[];
-  suggestedClusterId?: string;
-  suggestedSimilarity?: number;
-}
-
-export interface CopyOperation {
-  id: string;
-  sourcePath: string;
-  destinationFolder: string;
-  destinationPath: string;
   filename: string;
-  operation: 'COPY';
-  reason: 'person' | 'group-multi-copy' | 'review' | 'no-face';
-  photoId: string;
+  ext: SupportedExt;
+  sizeBytes: number;
+  previewUrl?: string;
+  width?: number;
+  height?: number;
+  exifOrientation: number;
+  blurScore?: number;
+  status: 'ok' | 'unreadable' | 'needs-native-heic';
+  errorReason?: string;
+  plannedCopyName: string;
+  isDuplicateFilename: boolean;
 }
 
-export interface ScanResult {
-  clusters: PersonCluster[];
-  reviewItems: ReviewItem[];
-  noFacePhotoIds: string[];
-  manifest: CopyOperation[];
-  scannedAt: string;
-  totalFacesDetected: number;
-  groupPhotoCopies: number;
+export interface EngineFaceObservation {
+  face_id: string;
+  photo_path: string;
+  bbox: number[];
+  landmarks_5?: number[][];
+  det_score: number;
+  blur_score: number;
+  face_size_px: number;
+  embedding: number[];
 }
 
-export interface HistorySnapshot {
+export interface EnginePersonCluster {
+  cluster_id: string;
+  name: string;
+  is_named: boolean;
+  face_ids: string[];
+  centroid: number[];
+}
+
+export interface EngineUnreadableFile {
+  path: string;
+  reason: string;
+}
+
+export interface EngineCopyAction {
+  source_path: string;
+  destination_path: string;
+  destination_folder: string;
+  reason: 'person' | 'group' | 'review' | 'no_face';
+}
+
+export interface EngineImportResult {
+  input_dir: string;
+  output_dir: string;
+  similarity_threshold: number;
+  total_images_scanned: number;
+  clusters: EnginePersonCluster[];
+  review_faces: EngineFaceObservation[];
+  no_face_paths: string[];
+  unreadable_files: EngineUnreadableFile[];
+  copy_actions: EngineCopyAction[];
+  /** Optional flat list of all faces if exported for live threshold re-clustering */
+  all_faces?: EngineFaceObservation[];
+}
+
+export interface HistoryEntry {
   label: string;
-  result: ScanResult;
-  timestamp: string;
+  result: EngineImportResult;
 }
 
-export type PipelineStageId =
-  | 'idle'
-  | 'scan'
-  | 'detect'
-  | 'align'
-  | 'embed'
-  | 'cluster'
-  | 'copy'
-  | 'done';
-
-export interface PipelineStage {
-  id: Exclude<PipelineStageId, 'idle' | 'done'>;
-  title: string;
-  detail: string;
-  durationMs: number;
-}
-
-export type NavTab = 'scanner' | 'people' | 'memory' | 'blueprint';
+export type AppTab = 'scan' | 'folders' | 'review' | 'code';

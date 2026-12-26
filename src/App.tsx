@@ -1,48 +1,32 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Code2, FolderHeart, ScanFace, Users } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { FaceNestLogo } from './components/FaceNestLogo';
-import { ScannerView } from './components/ScannerView';
-import { PeopleView } from './components/PeopleView';
-import { MemoryView } from './components/MemoryView';
-import { BlueprintView } from './components/BlueprintView';
-import { PIPELINE_STAGES, SAMPLE_LIBRARY } from './data/sampleLibrary';
+import { ScanView } from './components/ScanView';
+import { FoldersView } from './components/FoldersView';
+import { ReviewView } from './components/ReviewView';
+import { CodeGuideView } from './components/CodeGuideView';
 import {
-  DEFAULT_THRESHOLDS,
-  assignReviewFaceToCluster,
-  assignReviewFaceToNewPerson,
-  computeBlurScoreFromPixels,
-  l2Normalize,
-  mergeClusters,
-  renameCluster,
-  runOfflineSortEngine,
-  splitFaceFromCluster,
-  upsertRememberedPerson,
+  clusterByCosine,
+  computeLaplacianVariance,
+  getExtension,
+  isInsideOutputFolder,
+  isSupportedImage,
+  mergeEngineClusters,
+  readJpegExifOrientation,
+  renameEngineCluster,
+  resolveUniqueFilename,
+  splitFaceToNewCluster,
 } from './engine/facenestEngine';
 import type {
-  HistorySnapshot,
-  NavTab,
-  PhotoItem,
-  PipelineStageId,
-  RememberedPerson,
-  ScanResult,
-  ScanThresholds,
+  AppTab,
+  EngineImportResult,
+  HistoryEntry,
+  ScannedLocalFile,
+  SupportedExt,
 } from './types/facenest';
 
-const MEMORY_STORAGE_KEY = 'facenest.rememberedPeople.v1';
-const RESULT_STORAGE_KEY = 'facenest.lastScanResult.v1';
+const RESULT_STORAGE_KEY = 'facenest.realEngineResult.v2';
 
-function loadRemembered(): RememberedPerson[] {
-  try {
-    const raw = localStorage.getItem(MEMORY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadLastResult(): ScanResult | null {
+function loadSavedResult(): EngineImportResult | null {
   try {
     const raw = localStorage.getItem(RESULT_STORAGE_KEY);
     if (!raw) return null;
@@ -53,390 +37,332 @@ function loadLastResult(): ScanResult | null {
   }
 }
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; shortLabel: string; icon: typeof ScanFace }> = [
-  { id: 'scanner', label: 'Scanner', shortLabel: 'Scan', icon: ScanFace },
-  { id: 'people', label: 'Sorted Folders', shortLabel: 'Folders', icon: FolderHeart },
-  { id: 'memory', label: 'Memory', shortLabel: 'Memory', icon: Users },
-  { id: 'blueprint', label: 'Flutter Guide', shortLabel: 'Guide', icon: Code2 },
+const TABS: Array<{ id: AppTab; label: string; shortLabel: string }> = [
+  { id: 'scan', label: 'Scan', shortLabel: 'Scan' },
+  { id: 'folders', label: 'Folders', shortLabel: 'Folders' },
+  { id: 'review', label: 'Review', shortLabel: 'Review' },
+  { id: 'code', label: 'Engine & Flutter', shortLabel: 'Engine' },
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('scanner');
-  const [photos, setPhotos] = useState<PhotoItem[]>(SAMPLE_LIBRARY);
-  const [thresholds, setThresholds] = useState<ScanThresholds>(DEFAULT_THRESHOLDS);
-  const [pipelineStage, setPipelineStage] = useState<PipelineStageId>('idle');
-  const [stageProgress, setStageProgress] = useState(0);
-  const [isScanning, setIsScanning] = useState(false);
-  const [scanResult, setScanResult] = useState<ScanResult | null>(() => loadLastResult());
-  const [remembered, setRemembered] = useState<RememberedPerson[]>(() => loadRemembered());
-  const [history, setHistory] = useState<HistorySnapshot[]>([]);
-  const [toast, setToast] = useState<string | null>(null);
-  const scanTimerRef = useRef<number | null>(null);
+  const [activeTab, setActiveTab] = useState<AppTab>('scan');
+  const [localFiles, setLocalFiles] = useState<ScannedLocalFile[]>([]);
+  const [rootFolderName, setRootFolderName] = useState<string | null>(null);
+  const [excludedCount, setExcludedCount] = useState(0);
+  const [isReading, setIsReading] = useState(false);
+  const [readDone, setReadDone] = useState(0);
+  const [readTotal, setReadTotal] = useState(0);
+  const [engineResult, setEngineResult] = useState<EngineImportResult | null>(() => loadSavedResult());
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [importError, setImportError] = useState<string | null>(null);
 
   useEffect(() => {
     try {
-      localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(remembered));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [remembered]);
-
-  useEffect(() => {
-    try {
-      if (scanResult) {
-        localStorage.setItem(RESULT_STORAGE_KEY, JSON.stringify(scanResult));
+      if (engineResult) {
+        localStorage.setItem(RESULT_STORAGE_KEY, JSON.stringify(engineResult));
       } else {
         localStorage.removeItem(RESULT_STORAGE_KEY);
       }
     } catch {
-      // ignore
+      // ignore storage quota errors
     }
-  }, [scanResult]);
+  }, [engineResult]);
 
+  // Revoke object URLs on clear / unmount
   useEffect(() => {
     return () => {
-      if (scanTimerRef.current) window.clearTimeout(scanTimerRef.current);
-    };
-  }, []);
-
-  const showToast = useCallback((message: string) => {
-    setToast(message);
-    window.setTimeout(() => {
-      setToast((curr) => (curr === message ? null : curr));
-    }, 2600);
-  }, []);
-
-  const pushHistory = useCallback((label: string, current: ScanResult) => {
-    setHistory((prev) => [
-      ...prev.slice(-19),
-      { label, result: current, timestamp: new Date().toISOString() },
-    ]);
-  }, []);
-
-  const handleRunScan = useCallback(() => {
-    if (isScanning || photos.length === 0) return;
-    setIsScanning(true);
-    setActiveTab('scanner');
-    setStageProgress(5);
-
-    let stageIdx = 0;
-    const stepNext = () => {
-      if (stageIdx >= PIPELINE_STAGES.length) {
-        const computed = runOfflineSortEngine(photos, thresholds, remembered);
-        setScanResult(computed);
-        setHistory([]);
-        setPipelineStage('done');
-        setStageProgress(100);
-        setIsScanning(false);
-        showToast(
-          `Sorted into ${computed.clusters.length} people, ${computed.reviewItems.length} Review, and ${computed.noFacePhotoIds.length} No Face`
-        );
-        return;
+      for (const f of localFiles) {
+        if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
       }
-      const stage = PIPELINE_STAGES[stageIdx];
-      setPipelineStage(stage.id);
-      setStageProgress(Math.round(((stageIdx + 0.85) / PIPELINE_STAGES.length) * 100));
-      stageIdx++;
-      scanTimerRef.current = window.setTimeout(stepNext, stage.durationMs);
     };
-    stepNext();
-  }, [isScanning, photos, thresholds, remembered, showToast]);
+  }, [localFiles]);
 
-  const handleUploadFiles = useCallback(
-    async (fileList: FileList) => {
-      const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
-      if (files.length === 0) return;
+  const handlePickFolder = useCallback(async (fileList: FileList) => {
+    setImportError(null);
+    const all = Array.from(fileList);
+    if (all.length === 0) return;
 
-      const added: PhotoItem[] = [];
-      for (const file of files) {
-        const dataUrl = await new Promise<string>((resolve) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result ?? ''));
-          reader.readAsDataURL(file);
+    const firstPath = (all[0] as File & { webkitRelativePath?: string }).webkitRelativePath ?? '';
+    const rootName = firstPath.includes('/') ? firstPath.split('/')[0] : 'Selected folder';
+    setRootFolderName(rootName);
+
+    let skippedOutput = 0;
+    const eligible: File[] = [];
+    for (const file of all) {
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      if (isInsideOutputFolder(rel, 'FaceNest_Sorted')) {
+        skippedOutput++;
+        continue;
+      }
+      if (isSupportedImage(file.name)) {
+        eligible.push(file);
+      }
+    }
+
+    setExcludedCount(skippedOutput);
+    setLocalFiles([]);
+    setReadDone(0);
+    setReadTotal(eligible.length);
+    setIsReading(true);
+
+    const usedNames = new Set<string>();
+    const results: ScannedLocalFile[] = [];
+
+    for (let i = 0; i < eligible.length; i++) {
+      const file = eligible[i];
+      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      const ext = getExtension(file.name) as SupportedExt;
+      const { name: plannedCopyName, isDuplicate } = resolveUniqueFilename(file.name, usedNames);
+
+      const id = `${rel}-${file.size}-${i}`;
+      if (ext === 'heic' || ext === 'heif') {
+        results.push({
+          id,
+          relativePath: rel,
+          filename: file.name,
+          ext,
+          sizeBytes: file.size,
+          exifOrientation: 1,
+          status: 'needs-native-heic',
+          plannedCopyName,
+          isDuplicateFilename: isDuplicate,
         });
-        if (!dataUrl) continue;
+        setReadDone(i + 1);
+        continue;
+      }
 
-        const metrics = await new Promise<{ w: number; h: number; blur: number }>((resolve) => {
-          const img = new Image();
-          img.onload = () => {
+      let exifOrientation = 1;
+      try {
+        if (ext === 'jpg' || ext === 'jpeg') {
+          const head = await file.slice(0, 65536).arrayBuffer();
+          exifOrientation = readJpegExifOrientation(head);
+        }
+      } catch {
+        exifOrientation = 1;
+      }
+
+      const objectUrl = URL.createObjectURL(file);
+      const decoded = await new Promise<{
+        ok: boolean;
+        w?: number;
+        h?: number;
+        blur?: number;
+        err?: string;
+      }>((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          try {
             const sampleW = Math.min(256, img.naturalWidth || 256);
             const sampleH = Math.max(
               16,
-              Math.round(((img.naturalHeight || 256) / (img.naturalWidth || 256)) * sampleW)
+              Math.round(((img.naturalHeight || 256) / Math.max(1, img.naturalWidth)) * sampleW)
             );
             const canvas = document.createElement('canvas');
             canvas.width = sampleW;
             canvas.height = sampleH;
             const ctx = canvas.getContext('2d');
             if (!ctx) {
-              resolve({ w: img.naturalWidth, h: img.naturalHeight, blur: 100 });
+              resolve({ ok: true, w: img.naturalWidth, h: img.naturalHeight });
               return;
             }
             ctx.drawImage(img, 0, 0, sampleW, sampleH);
-            const pixels = ctx.getImageData(0, 0, sampleW, sampleH).data;
+            const data = ctx.getImageData(0, 0, sampleW, sampleH).data;
             resolve({
+              ok: true,
               w: img.naturalWidth,
               h: img.naturalHeight,
-              blur: computeBlurScoreFromPixels(pixels, sampleW, sampleH),
+              blur: computeLaplacianVariance(data, sampleW, sampleH),
             });
-          };
-          img.onerror = () => resolve({ w: 800, h: 600, blur: 80 });
-          img.src = dataUrl;
-        });
+          } catch (err) {
+            resolve({ ok: false, err: err instanceof Error ? err.message : 'Decode failed' });
+          }
+        };
+        img.onerror = () => resolve({ ok: false, err: 'Corrupt or unsupported image file' });
+        img.src = objectUrl;
+      });
 
-        const id = `upload-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-        // Generate deterministic embedding derived from blur/size for browser preview testing
-        // (full local SCRFD+ArcFace ONNX inference runs inside the PC/Flutter engine).
-        const seedVec = l2Normalize(
-          Array.from({ length: 12 }, (_, i) => Math.sin((metrics.blur + i * 17 + file.size) * 0.01))
-        );
-        const lowBlur = metrics.blur < thresholds.minBlurScore;
-        added.push({
+      if (!decoded.ok) {
+        URL.revokeObjectURL(objectUrl);
+        results.push({
           id,
+          relativePath: rel,
           filename: file.name,
-          relativePath: `LocalUpload/${file.name}`,
-          src: dataUrl,
-          width: metrics.w,
-          height: metrics.h,
+          ext,
           sizeBytes: file.size,
-          category: 'custom',
-          capturedAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
-          faces: [
-            {
-              id: `face-${id}`,
-              photoId: id,
-              box: { x: 0.30, y: 0.18, w: 0.40, h: 0.46, focusX: 50, focusY: 38 },
-              detConfidence: lowBlur ? 0.64 : 0.89,
-              blurScore: metrics.blur,
-              faceSizePx: Math.round(Math.min(metrics.w, metrics.h) * 0.28),
-              yawDeg: 8,
-              embedding: seedVec,
-              note: 'Measured live via canvas Laplacian variance',
-            },
-          ],
+          exifOrientation,
+          status: 'unreadable',
+          errorReason: decoded.err,
+          plannedCopyName,
+          isDuplicateFilename: isDuplicate,
+        });
+      } else {
+        results.push({
+          id,
+          relativePath: rel,
+          filename: file.name,
+          ext,
+          sizeBytes: file.size,
+          previewUrl: objectUrl,
+          width: decoded.w,
+          height: decoded.h,
+          exifOrientation,
+          blurScore: decoded.blur,
+          status: 'ok',
+          plannedCopyName,
+          isDuplicateFilename: isDuplicate,
         });
       }
-
-      setPhotos((prev) => [...prev, ...added]);
-      setPipelineStage('idle');
-      setStageProgress(0);
-      showToast(`Added ${added.length} local photo${added.length === 1 ? '' : 's'} (live blur scored)`);
-    },
-    [thresholds.minBlurScore, showToast]
-  );
-
-  const handleRenameCluster = (clusterId: string, newName: string) => {
-    if (!scanResult) return;
-    const prevCluster = scanResult.clusters.find((c) => c.id === clusterId);
-    if (!prevCluster) return;
-    pushHistory(`Rename ${prevCluster.name}`, scanResult);
-    const updated = renameCluster(scanResult, photos, clusterId, newName);
-    setScanResult(updated);
-    const namedCluster = updated.clusters.find((c) => c.id === clusterId);
-    if (namedCluster) {
-      setRemembered((prev) => upsertRememberedPerson(prev, namedCluster, photos));
+      setReadDone(i + 1);
     }
-    showToast(`Renamed to "${newName}" and saved to memory`);
+
+    setLocalFiles(results);
+    setIsReading(false);
+  }, []);
+
+  const handleImportEngineJson = useCallback(async (file: File) => {
+    setImportError(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as EngineImportResult;
+      if (!parsed || !Array.isArray(parsed.clusters) || !Array.isArray(parsed.copy_actions)) {
+        setImportError('That file is not a valid facenest_results.json export.');
+        return;
+      }
+      setEngineResult(parsed);
+      setHistory([]);
+      setActiveTab('folders');
+    } catch {
+      setImportError('Could not read that JSON file.');
+    }
+  }, []);
+
+  const pushHistory = (label: string, current: EngineImportResult) => {
+    setHistory((prev) => [...prev.slice(-19), { label, result: current }]);
   };
 
-  const handleMergeClusters = (targetId: string, sourceId: string) => {
-    if (!scanResult) return;
-    const source = scanResult.clusters.find((c) => c.id === sourceId);
-    pushHistory(`Merge ${source?.name ?? 'cluster'}`, scanResult);
-    const updated = mergeClusters(scanResult, photos, targetId, sourceId);
-    setScanResult(updated);
-    showToast('Merged person folders');
+  const handleThresholdChange = (threshold: number) => {
+    if (!engineResult || !engineResult.all_faces || engineResult.all_faces.length === 0) return;
+    pushHistory('threshold', engineResult);
+    const { clusters, review } = clusterByCosine(engineResult.all_faces, threshold);
+    setEngineResult({
+      ...engineResult,
+      similarity_threshold: threshold,
+      clusters,
+      review_faces: review,
+    });
   };
 
-  const handleSplitFace = (clusterId: string, faceId: string, dest: 'new-person' | 'review') => {
-    if (!scanResult) return;
-    pushHistory('Split photo', scanResult);
-    const updated = splitFaceFromCluster(scanResult, photos, clusterId, faceId, dest);
-    setScanResult(updated);
-    showToast(dest === 'new-person' ? 'Split photo to a new person folder' : 'Moved photo to Review');
+  const handleRename = (clusterId: string, newName: string) => {
+    if (!engineResult) return;
+    pushHistory('rename', engineResult);
+    setEngineResult(renameEngineCluster(engineResult, clusterId, newName));
   };
 
-  const handleAssignReview = (faceId: string, clusterId: string) => {
-    if (!scanResult) return;
-    pushHistory('Assign review photo', scanResult);
-    const updated = assignReviewFaceToCluster(scanResult, photos, faceId, clusterId);
-    setScanResult(updated);
-    showToast('Assigned photo to person folder');
+  const handleMerge = (targetId: string, sourceId: string) => {
+    if (!engineResult) return;
+    pushHistory('merge', engineResult);
+    setEngineResult(mergeEngineClusters(engineResult, targetId, sourceId));
   };
 
-  const handleAssignReviewNewPerson = (faceId: string, name?: string) => {
-    if (!scanResult) return;
-    pushHistory('Create person from Review', scanResult);
-    const updated = assignReviewFaceToNewPerson(scanResult, photos, faceId, name);
-    setScanResult(updated);
-    showToast('Created new person folder from Review');
+  const handleSplit = (clusterId: string, faceId: string) => {
+    if (!engineResult) return;
+    pushHistory('split', engineResult);
+    setEngineResult(splitFaceToNewCluster(engineResult, clusterId, faceId));
   };
 
   const handleUndo = () => {
     if (history.length === 0) return;
-    const last = history[history.length - 1];
-    setScanResult(last.result);
-    setHistory((prev) => prev.slice(0, -1));
-    showToast(`Undid: ${last.label}`);
-  };
-
-  const handleRenameRemembered = (id: string, newName: string) => {
-    setRemembered((prev) => prev.map((p) => (p.id === id ? { ...p, name: newName } : p)));
-    showToast(`Updated remembered person to "${newName}"`);
-  };
-
-  const handleForgetRemembered = (id: string) => {
-    setRemembered((prev) => prev.filter((p) => p.id !== id));
-    showToast('Removed from remembered people');
+    const prev = history[history.length - 1];
+    setEngineResult(prev.result);
+    setHistory((curr) => curr.slice(0, -1));
   };
 
   return (
-    <div className="min-h-screen fn-ambient-canvas flex flex-col">
-      {/* Clean 3-zone top bar */}
-      <header className="sticky top-0 z-30 glass-panel-strong border-x-0 border-t-0">
-        <div className="max-w-[1380px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
+    <div className="min-h-screen bg-[#0A0A0B] text-[#F2EFE9] flex flex-col">
+      <header className="border-b border-[#26262A] bg-[#0A0A0B]">
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-3 sm:gap-6">
           <button
             type="button"
-            onClick={() => setActiveTab('scanner')}
-            className="flex items-center gap-2.5 cursor-pointer whitespace-nowrap shrink-0"
+            onClick={() => setActiveTab('scan')}
+            className="flex items-center gap-2 text-[#F2EFE9] cursor-pointer whitespace-nowrap shrink-0"
           >
-            <FaceNestLogo size={34} />
-            <span className="font-display text-lg font-bold tracking-tight text-white">
-              FaceNest
-            </span>
+            <FaceNestLogo size={24} />
+            <span className="text-[16px] sm:text-[17px] font-semibold tracking-tight">FaceNest</span>
           </button>
 
-          <nav className="hidden md:flex items-center gap-6" aria-label="Primary navigation">
-            {NAV_ITEMS.map((item) => {
-              const active = activeTab === item.id;
+          <nav className="flex items-center gap-3.5 sm:gap-7" aria-label="Main navigation">
+            {TABS.map((tab) => {
+              const active = activeTab === tab.id;
               return (
                 <button
-                  key={item.id}
+                  key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 py-1 border-b-2 ${
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`text-[13px] sm:text-sm font-medium whitespace-nowrap shrink-0 py-1 border-b-2 fn-transition cursor-pointer ${
                     active
-                      ? 'text-white border-cyan-400'
-                      : 'text-slate-400 hover:text-slate-200 border-transparent'
+                      ? 'text-[#F2EFE9] border-[#D99B26]'
+                      : 'text-[#9A968F] hover:text-[#F2EFE9] border-transparent'
                   }`}
                 >
-                  {item.label}
+                  <span className="sm:hidden">{tab.shortLabel}</span>
+                  <span className="hidden sm:inline">{tab.label}</span>
                 </button>
               );
             })}
           </nav>
-
-          <button
-            type="button"
-            onClick={handleRunScan}
-            disabled={isScanning || photos.length === 0}
-            className="px-4 py-2 rounded-xl text-xs font-semibold text-white fn-gradient-bg hover:opacity-95 transition-opacity cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45"
-          >
-            {isScanning ? 'Scanning...' : 'Run Scan'}
-          </button>
         </div>
-
-        {/* Compact mobile navigation row */}
-        <nav
-          className="md:hidden border-t border-white/10 px-2.5 py-1.5 grid grid-cols-4 gap-1"
-          aria-label="Mobile navigation"
-        >
-          {NAV_ITEMS.map((item) => {
-            const active = activeTab === item.id;
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-label={item.label}
-                onClick={() => setActiveTab(item.id)}
-                className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer ${
-                  active ? 'bg-slate-800 text-white' : 'text-slate-400'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span>{item.shortLabel}</span>
-              </button>
-            );
-          })}
-        </nav>
       </header>
 
-      {/* Main workspace content */}
-      <main className="flex-1 w-full max-w-[1380px] mx-auto px-4 sm:px-6 py-7">
-        {activeTab === 'scanner' && (
-          <ScannerView
-            photos={photos}
-            thresholds={thresholds}
-            onChangeThresholds={setThresholds}
-            pipelineStage={pipelineStage}
-            stageProgress={stageProgress}
-            isScanning={isScanning}
-            onRunScan={handleRunScan}
-            onUploadFiles={handleUploadFiles}
-            onResetSample={() => {
-              setPhotos(SAMPLE_LIBRARY);
-              setPipelineStage('idle');
-              setStageProgress(0);
-              showToast('Restored built-in test set');
+      <main className="flex-1 w-full max-w-[1280px] mx-auto px-5 sm:px-8 py-10">
+        {activeTab === 'scan' && (
+          <ScanView
+            localFiles={localFiles}
+            rootFolderName={rootFolderName}
+            excludedCount={excludedCount}
+            isReading={isReading}
+            readDone={readDone}
+            readTotal={readTotal}
+            onPickFolder={handlePickFolder}
+            onImportEngineJson={handleImportEngineJson}
+            onClearFolder={() => {
+              setLocalFiles([]);
+              setRootFolderName(null);
+              setExcludedCount(0);
+              setReadDone(0);
+              setReadTotal(0);
             }}
-            onClearLibrary={() => {
-              setPhotos([]);
-              setScanResult(null);
-              setHistory([]);
-              setPipelineStage('idle');
-              setStageProgress(0);
-            }}
-            scanResult={scanResult}
-            onOpenPeople={() => setActiveTab('people')}
-            rememberedCount={remembered.length}
+            engineResult={engineResult}
+            onOpenFolders={() => setActiveTab('folders')}
+            importError={importError}
           />
         )}
 
-        {activeTab === 'people' && (
-          <PeopleView
-            photos={photos}
-            scanResult={scanResult}
+        {activeTab === 'folders' && (
+          <FoldersView
+            result={engineResult}
             history={history}
-            onRunScan={handleRunScan}
-            onRenameCluster={handleRenameCluster}
-            onMergeClusters={handleMergeClusters}
-            onSplitFace={handleSplitFace}
-            onAssignReview={handleAssignReview}
-            onAssignReviewNewPerson={handleAssignReviewNewPerson}
+            onThresholdChange={handleThresholdChange}
+            onRename={handleRename}
+            onMerge={handleMerge}
+            onSplit={handleSplit}
             onUndo={handleUndo}
+            onGoToScan={() => setActiveTab('scan')}
           />
         )}
 
-        {activeTab === 'memory' && (
-          <MemoryView
-            people={remembered}
-            onRename={handleRenameRemembered}
-            onForget={handleForgetRemembered}
-          />
+        {activeTab === 'review' && (
+          <ReviewView localFiles={localFiles} engineResult={engineResult} />
         )}
 
-        {activeTab === 'blueprint' && <BlueprintView />}
+        {activeTab === 'code' && <CodeGuideView />}
       </main>
 
-      {/* Quiet minimal footer */}
-      <footer className="border-t border-white/10 py-5 px-4 sm:px-6 mt-8">
-        <div className="max-w-[1380px] mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-slate-400">
-          <span>FaceNest · Offline copy-only photo sorting workbench</span>
-          <span>SCRFD · ArcFace (ONNX Runtime) · HDBSCAN cosine clustering</span>
+      <footer className="border-t border-[#26262A] py-5 px-5 sm:px-8">
+        <div className="max-w-[1280px] mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs text-[#9A968F]">
+          <span>FaceNest · Offline copy-only photo sorting</span>
+          <span>Originals are never moved or deleted</span>
         </div>
       </footer>
-
-      {/* Subtle transient feedback toast */}
-      {toast && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-5 right-5 z-50 glass-panel-strong rounded-xl px-4 py-2.5 text-xs font-medium text-white shadow-2xl shadow-black/50 border border-cyan-400/35 animate-fn-enter"
-        >
-          {toast}
-        </div>
-      )}
     </div>
   );
 }
