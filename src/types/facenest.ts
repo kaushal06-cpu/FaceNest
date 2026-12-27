@@ -4,7 +4,7 @@ export type ThemeMode = 'light' | 'dark';
 
 export type LogoVariant = 'woven' | 'brush' | 'etched';
 
-export type AppTab = 'sort' | 'find' | 'video' | 'studio' | 'history' | 'extras' | 'training';
+export type AppTab = 'sort' | 'find' | 'video' | 'studio' | 'history' | 'extras';
 
 export interface EngineFaceObservation {
   face_id: string;

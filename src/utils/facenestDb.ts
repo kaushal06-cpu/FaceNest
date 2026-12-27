@@ -1,5 +1,5 @@
 /**
- * Local browser storage (IndexedDB v2) for FaceNest:
+ * Local browser storage (IndexedDB v3) for FaceNest:
  * - runs: full sorted photo/PDF/video runs (reopen after restart)
  * - face_cache: content-hash cache so rescans stay fast
  * - video_frames: individual video frame Blobs for memory-safe long videos
@@ -21,7 +21,6 @@ const STORE_CACHE = 'face_cache';
 const STORE_VIDEO_FRAMES = 'video_frames';
 const STORE_DRAFTS = 'drafts';
 const STORE_MEDIA_HISTORY = 'media_history';
-const STORE_FIND_SOURCES = 'find_sources';
 
 export interface StoredRunItem {
   id: string;
@@ -103,28 +102,6 @@ export interface StoredVideoFrameRecord {
   blob: Blob;
 }
 
-export interface StoredFindSourceRecord {
-  key: string; // `${historyId}::${sourceId}`
-  historyId: string;
-  sourceId: string;
-  fileName: string;
-  relPath: string;
-  sourceKind: 'image' | 'pdf-page' | 'video-frame';
-  pageNumber?: number;
-  totalPages?: number;
-  timestampSeconds?: number;
-  durationSeconds?: number;
-  videoFileName?: string;
-  containerFileName?: string;
-  sizeBytes: number;
-  mimeType: string;
-  isOriginal: boolean;
-  sha256?: string;
-  lastModified?: number;
-  blob: Blob;
-  savedAt: number;
-}
-
 export interface DraftSortItem {
   id: string;
   name: string;
@@ -155,8 +132,6 @@ export interface SortDraftRecord {
 export interface FindPeopleDraftRecord {
   id: 'find_draft';
   updatedAt: number;
-  activeHistoryId?: string;
-  keepLocalCopy?: boolean;
   crowdTilesEnabled: boolean;
   videoFps: number;
   speedProfile: 'responsive' | 'fast';
@@ -182,19 +157,7 @@ export interface FindPeopleDraftRecord {
     fileName: string;
     kind: 'image' | 'pdf' | 'video';
     pageNumber?: number;
-    totalPages?: number;
     timestampSeconds?: number;
-    durationSeconds?: number;
-    videoId?: string;
-    videoFileName?: string;
-    sourceSizeBytes?: number;
-    sourceSha256?: string;
-    sourceLastModified?: number;
-    containerFileName?: string;
-    containerSizeBytes?: number;
-    containerSha256?: string;
-    containerLastModified?: number;
-    mimeType?: string;
     label: string;
     width: number;
     height: number;
@@ -332,34 +295,13 @@ export interface FindPeopleHistoryPayload {
   confidentThreshold: number;
   status?: 'running' | 'paused' | 'stopped' | 'completed';
   completedIds?: string[];
-  keepLocalCopy?: boolean;
-  originalsSaved?: boolean;
-  originalsSavedCount?: number;
-  originalsTotalCount?: number;
-  originalsBytes?: number;
   matches: Array<{
     matchId?: string;
     faceIndex?: number;
     sourceId: string;
     label: string;
     fileName: string;
-    relPath?: string;
     kind: 'image' | 'pdf' | 'video';
-    pageNumber?: number;
-    totalPages?: number;
-    timestampSeconds?: number;
-    durationSeconds?: number;
-    videoId?: string;
-    videoFileName?: string;
-    sourceSizeBytes?: number;
-    sourceSha256?: string;
-    sourceLastModified?: number;
-    containerFileName?: string;
-    containerSizeBytes?: number;
-    containerSha256?: string;
-    containerLastModified?: number;
-    mimeType?: string;
-    hasSavedOriginal?: boolean;
     personId: string;
     personName: string;
     score: number;
@@ -407,35 +349,29 @@ export interface StorageEstimateInfo {
 
 let cachedDbPromise: Promise<IDBDatabase> | null = null;
 
+function ensureObjectStores(db: IDBDatabase): void {
+  if (!db.objectStoreNames.contains(STORE_RUNS)) {
+    db.createObjectStore(STORE_RUNS, { keyPath: 'id' });
+  }
+  if (!db.objectStoreNames.contains(STORE_CACHE)) {
+    db.createObjectStore(STORE_CACHE, { keyPath: 'key' });
+  }
+  if (!db.objectStoreNames.contains(STORE_VIDEO_FRAMES)) {
+    const s = db.createObjectStore(STORE_VIDEO_FRAMES, { keyPath: 'key' });
+    s.createIndex('by_run', 'videoRunId', { unique: false });
+  }
+  if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
+    db.createObjectStore(STORE_DRAFTS, { keyPath: 'id' });
+  }
+  if (!db.objectStoreNames.contains(STORE_MEDIA_HISTORY)) {
+    db.createObjectStore(STORE_MEDIA_HISTORY, { keyPath: 'id' });
+  }
+}
+
 function openDb(): Promise<IDBDatabase> {
   if (cachedDbPromise) return cachedDbPromise;
   const p = new Promise<IDBDatabase>((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_RUNS)) {
-        db.createObjectStore(STORE_RUNS, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORE_CACHE)) {
-        db.createObjectStore(STORE_CACHE, { keyPath: 'key' });
-      }
-      if (!db.objectStoreNames.contains(STORE_VIDEO_FRAMES)) {
-        const s = db.createObjectStore(STORE_VIDEO_FRAMES, { keyPath: 'key' });
-        s.createIndex('by_run', 'videoRunId', { unique: false });
-      }
-      if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
-        db.createObjectStore(STORE_DRAFTS, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORE_MEDIA_HISTORY)) {
-        db.createObjectStore(STORE_MEDIA_HISTORY, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORE_FIND_SOURCES)) {
-        const fs = db.createObjectStore(STORE_FIND_SOURCES, { keyPath: 'key' });
-        fs.createIndex('by_history', 'historyId', { unique: false });
-      }
-    };
-    req.onsuccess = () => {
-      const db = req.result;
+    const attachSuccess = (db: IDBDatabase) => {
       db.onversionchange = () => {
         db.close();
         if (cachedDbPromise === p) cachedDbPromise = null;
@@ -445,9 +381,33 @@ function openDb(): Promise<IDBDatabase> {
       };
       resolve(db);
     };
-    req.onerror = () => {
+
+    const fail = (err: DOMException | Error | null) => {
       if (cachedDbPromise === p) cachedDbPromise = null;
-      reject(req.error ?? new Error('Could not open local browser storage.'));
+      reject(err ?? new Error('Could not open local browser storage.'));
+    };
+
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      ensureObjectStores(req.result);
+    };
+    req.onsuccess = () => {
+      attachSuccess(req.result);
+    };
+    req.onerror = () => {
+      // If this browser already created a higher schema version (e.g. after a snapshot rollback),
+      // reopen without forcing a downgrade so existing saved data remains accessible.
+      if (req.error?.name === 'VersionError') {
+        const fallbackReq = indexedDB.open(DB_NAME);
+        fallbackReq.onsuccess = () => {
+          attachSuccess(fallbackReq.result);
+        };
+        fallbackReq.onerror = () => {
+          fail(fallbackReq.error);
+        };
+        return;
+      }
+      fail(req.error);
     };
   });
   cachedDbPromise = p;
@@ -581,82 +541,6 @@ export async function clearVideoRunFrames(videoRunId: string): Promise<void> {
   });
 }
 
-export async function saveFindSourceBlob(record: StoredFindSourceRecord): Promise<void> {
-  const db = await openDb();
-  const tx = db.transaction(STORE_FIND_SOURCES, 'readwrite');
-  tx.objectStore(STORE_FIND_SOURCES).put(record);
-  await new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('Failed to save matched file in browser storage.'));
-  });
-}
-
-export async function getFindSourceBlob(
-  historyId: string,
-  sourceId: string
-): Promise<StoredFindSourceRecord | null> {
-  if (!historyId || !sourceId) return null;
-  const db = await openDb();
-  const tx = db.transaction(STORE_FIND_SOURCES, 'readonly');
-  const val = await reqToPromise(tx.objectStore(STORE_FIND_SOURCES).get(`${historyId}::${sourceId}`));
-  return (val as StoredFindSourceRecord | undefined) ?? null;
-}
-
-export async function getFindSourceMetasForHistory(
-  historyId: string
-): Promise<Map<string, Omit<StoredFindSourceRecord, 'blob'> & { blobSize: number }>> {
-  const out = new Map<string, Omit<StoredFindSourceRecord, 'blob'> & { blobSize: number }>();
-  if (!historyId) return out;
-  const db = await openDb();
-  const tx = db.transaction(STORE_FIND_SOURCES, 'readonly');
-  const idx = tx.objectStore(STORE_FIND_SOURCES).index('by_history');
-  await new Promise<void>((resolve, reject) => {
-    const req = idx.openCursor(IDBKeyRange.only(historyId));
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor) {
-        resolve();
-        return;
-      }
-      const val = cursor.value as StoredFindSourceRecord;
-      const { blob, ...rest } = val;
-      out.set(val.sourceId, { ...rest, blobSize: blob?.size ?? val.sizeBytes ?? 0 });
-      cursor.continue();
-    };
-    req.onerror = () => reject(req.error ?? new Error('Failed to read saved Find People files.'));
-  });
-  return out;
-}
-
-export async function getFindSourceStatsForHistory(
-  historyId: string
-): Promise<{ count: number; totalBytes: number }> {
-  if (!historyId) return { count: 0, totalBytes: 0 };
-  const metas = await getFindSourceMetasForHistory(historyId);
-  let count = 0;
-  let totalBytes = 0;
-  for (const m of metas.values()) {
-    if (m.isOriginal && m.blobSize > 0) {
-      count += 1;
-      totalBytes += m.blobSize;
-    }
-  }
-  return { count, totalBytes };
-}
-
-export async function deleteFindSourcesForHistory(historyId: string): Promise<void> {
-  if (!historyId) return;
-  const db = await openDb();
-  const tx = db.transaction(STORE_FIND_SOURCES, 'readwrite');
-  const idx = tx.objectStore(STORE_FIND_SOURCES).index('by_history');
-  const keys = await reqToPromise(idx.getAllKeys(historyId));
-  for (const k of keys) tx.objectStore(STORE_FIND_SOURCES).delete(k);
-  await new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('Failed to clear saved Find People files.'));
-  });
-}
-
 export type AnyDraftRecord =
   | SortDraftRecord
   | VideoDraftRecord
@@ -734,9 +618,6 @@ export async function deleteMediaHistoryEntry(id: string): Promise<void> {
   if (entry?.videoRunId) {
     await clearVideoRunFrames(entry.videoRunId).catch(() => {});
   }
-  if (entry?.kind === 'find-people') {
-    await deleteFindSourcesForHistory(id).catch(() => {});
-  }
   const db = await openDb();
   const tx = db.transaction(STORE_MEDIA_HISTORY, 'readwrite');
   tx.objectStore(STORE_MEDIA_HISTORY).delete(id);
@@ -783,7 +664,7 @@ export async function getStorageEstimateInfo(): Promise<StorageEstimateInfo> {
 export async function clearAllBrowserData(): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(
-    [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_DRAFTS, STORE_MEDIA_HISTORY, STORE_FIND_SOURCES],
+    [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_DRAFTS, STORE_MEDIA_HISTORY],
     'readwrite'
   );
   tx.objectStore(STORE_RUNS).clear();
@@ -791,7 +672,6 @@ export async function clearAllBrowserData(): Promise<void> {
   tx.objectStore(STORE_VIDEO_FRAMES).clear();
   tx.objectStore(STORE_DRAFTS).clear();
   tx.objectStore(STORE_MEDIA_HISTORY).clear();
-  tx.objectStore(STORE_FIND_SOURCES).clear();
   await new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('Failed to clear saved browser data.'));

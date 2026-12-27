@@ -77,8 +77,8 @@ export default defineConfig(() => {
         },
         injectManifest: {
           maximumFileSizeToCacheInBytes: 40 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs}'],
-          globIgnores: ['**/ort/*.wasm', '**/models/*.onnx', '**/models/w600k_r50/**', '**/ffmpeg/*.wasm', '**/ffmpeg/*.js', '**/audio/*.mp3'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,mjs,mp3}'],
+          globIgnores: ['**/ort/*.wasm', '**/models/*.onnx', '**/models/w600k_r50/**', '**/ffmpeg/*.wasm', '**/ffmpeg/*.js'],
         },
         devOptions: {
           enabled: false,

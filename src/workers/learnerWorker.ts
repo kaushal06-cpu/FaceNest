@@ -1,10 +1,9 @@
 /// <reference lib="webworker" />
-import { trainMatchScorer, type LocalLearningState, type TrainingTrigger } from '../utils/localLearner';
+import { trainMatchScorer, type LocalLearningState } from '../utils/localLearner';
 
 interface TrainRequest {
   id: string;
   state: LocalLearningState;
-  trigger?: TrainingTrigger;
 }
 
 export interface TrainResponse {
@@ -13,8 +12,8 @@ export interface TrainResponse {
 }
 
 self.onmessage = (event: MessageEvent<TrainRequest>) => {
-  const { id, state, trigger } = event.data;
-  const updated = trainMatchScorer(state, { trigger });
+  const { id, state } = event.data;
+  const updated = trainMatchScorer(state);
   const res: TrainResponse = { id, state: updated };
   self.postMessage(res);
 };

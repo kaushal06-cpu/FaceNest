@@ -135,22 +135,16 @@ async function purgeStaleV1Caches(): Promise<void> {
 }
 
 async function fetchValidModelBytes(url: string, bypassCache = false): Promise<ArrayBuffer> {
-  const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const fetchUrl = bypassCache ? `${url}${url.includes('?') ? '&' : '?'}fnretry=${nonce}` : url;
-  const resp = await fetch(fetchUrl, bypassCache ? { cache: 'no-store' } : { cache: 'default' });
-  const contentType = resp.headers.get('content-type') || 'unknown';
+  const fetchUrl = bypassCache ? `${url}${url.includes('?') ? '&' : '?'}v=3` : url;
+  const resp = await fetch(fetchUrl, bypassCache ? { cache: 'reload' } : undefined);
   const respCheck = await isValidAssetResponse(url, resp);
   if (!respCheck.ok) {
-    throw new Error(
-      `Model load failed: ${resp.url || fetchUrl} [HTTP ${resp.status}, content-type: ${contentType}] — ${respCheck.reason || 'invalid reply'}`
-    );
+    throw new Error(`Could not load bundled model (${resp.status}): ${url} (${respCheck.reason || 'invalid reply'})`);
   }
   const buf = await resp.arrayBuffer();
   const bufCheck = isValidAssetBuffer(url, buf);
   if (!bufCheck.ok) {
-    throw new Error(
-      `Model binary invalid: ${resp.url || fetchUrl} [HTTP ${resp.status}, bytes: ${buf.byteLength}] — ${bufCheck.reason || 'corrupt file'}`
-    );
+    throw new Error(`Bundled model file invalid (${url}): ${bufCheck.reason || 'corrupt file'}`);
   }
   return buf;
 }
@@ -165,18 +159,14 @@ async function fetchModelBytes(url: string): Promise<ArrayBuffer> {
       if (hit) {
         const hitBuf = await hit.arrayBuffer();
         if (isValidAssetBuffer(url, hitBuf).ok) return hitBuf;
-        await cache.delete(url, { ignoreSearch: true });
+        await cache.delete(url);
       }
       let buf: ArrayBuffer;
       try {
         buf = await fetchValidModelBytes(url, false);
-      } catch (firstErr) {
-        // Retry once bypassing any stale service-worker/HTTP cache entry (never caches failure)
-        try {
-          buf = await fetchValidModelBytes(url, true);
-        } catch (retryErr) {
-          throw retryErr instanceof Error ? retryErr : firstErr;
-        }
+      } catch {
+        // Retry once bypassing any stale service-worker/HTTP cache entry
+        buf = await fetchValidModelBytes(url, true);
       }
       if (isValidAssetBuffer(url, buf).ok) {
         await cache.put(

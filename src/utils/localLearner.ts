@@ -66,38 +66,20 @@ export interface MatchScorerModel {
   rollbackReason?: string;
 }
 
-export type TrainingTrigger =
-  | 'confirm'
-  | 'reject'
-  | 'merge'
-  | 'move'
-  | 'rename'
-  | 'split'
-  | 'upload'
-  | 'manual'
-  | 'rollback';
-
-export interface LearningHistoryEntry {
-  version: number;
-  createdAt: number;
-  evalScore: number;
-  accuracyBefore?: number;
-  accuracyAfter?: number;
-  pairCount: number;
-  status: 'active' | 'rolled_back';
-  reason?: string;
-  whatChanged?: string;
-  trigger?: TrainingTrigger;
-  modelSnapshot?: MatchScorerModel;
-}
-
 export interface LocalLearningState {
   version: 1;
   feedback: LearningFeedbackEntry[];
   cannotLink: Array<[string, string]>;
   people: Record<string, LearnedPersonProfile>;
   model: MatchScorerModel;
-  history: LearningHistoryEntry[];
+  history: Array<{
+    version: number;
+    createdAt: number;
+    evalScore: number;
+    pairCount: number;
+    status: 'active' | 'rolled_back';
+    reason?: string;
+  }>;
 }
 
 const STORAGE_KEY = 'facenest_local_learner_v1';
@@ -257,44 +239,7 @@ export function splitTrainHoldout(
  * adapter + per-person thresholds over recorded feedback.
  * Activates a new version ONLY if it beats the previous version on held-out examples.
  */
-function cloneModelSnapshot(m: MatchScorerModel): MatchScorerModel {
-  return {
-    ...m,
-    weights: [...m.weights] as [number, number, number, number],
-    adapterScale: [...(m.adapterScale || [])],
-    perPersonThresholds: { ...(m.perPersonThresholds || {}) },
-  };
-}
-
-function describeModelDelta(prev: MatchScorerModel, next: MatchScorerModel): string {
-  const parts: string[] = [];
-  const simDelta = next.weights[0] - prev.weights[0];
-  const biasDelta = next.bias - prev.bias;
-  if (Math.abs(simDelta) >= 0.05) {
-    parts.push(`sim weight ${simDelta > 0 ? '+' : ''}${simDelta.toFixed(2)}`);
-  }
-  if (Math.abs(biasDelta) >= 0.05) {
-    parts.push(`threshold bias ${biasDelta > 0 ? '+' : ''}${biasDelta.toFixed(2)}`);
-  }
-  const threshChanged = Object.keys(next.perPersonThresholds).filter(
-    (k) => Math.abs((next.perPersonThresholds[k] ?? 0) - (prev.perPersonThresholds[k] ?? 0)) >= 0.01
-  ).length;
-  if (threshChanged > 0) {
-    parts.push(`${threshChanged} person threshold${threshChanged === 1 ? '' : 's'} adjusted`);
-  }
-  const adapterChanged = next.adapterScale.some(
-    (v, idx) => Math.abs(v - (prev.adapterScale[idx] ?? 1)) >= 0.01
-  );
-  if (adapterChanged) {
-    parts.push('embedding adapter updated');
-  }
-  return parts.length > 0 ? parts.join(', ') : 'Weights recalibrated from feedback';
-}
-
-export function trainMatchScorer(
-  state: LocalLearningState,
-  options?: { trigger?: TrainingTrigger }
-): LocalLearningState {
+export function trainMatchScorer(state: LocalLearningState): LocalLearningState {
   const trainable = state.feedback.filter(
     (e) => Number.isFinite(e.features[0]) && e.reason !== 'not_a_face'
   );
@@ -302,7 +247,6 @@ export function trainMatchScorer(
     return state;
   }
 
-  const trigger: TrainingTrigger = options?.trigger ?? state.feedback[0]?.action ?? 'manual';
   const { train, holdout } = splitTrainHoldout(trainable);
   const prevModel = state.model;
   const prevHoldout = evaluateModelAccuracy(prevModel, holdout);
@@ -378,26 +322,6 @@ export function trainMatchScorer(
     ? candidate.holdoutScore >= prevHoldout
     : candidate.holdoutScore > prevHoldout;
 
-  const whatChanged = describeModelDelta(prevModel, candidate);
-  // Seed baseline version entry once so users can always roll back to v1.
-  const seededHistory =
-    state.history.length === 0
-      ? [
-          {
-            version: prevModel.version,
-            createdAt: prevModel.createdAt,
-            evalScore: prevHoldout,
-            accuracyBefore: prevHoldout,
-            accuracyAfter: prevHoldout,
-            pairCount: prevModel.pairCount,
-            status: 'active' as const,
-            whatChanged: 'Baseline default scorer',
-            trigger: 'manual' as const,
-            modelSnapshot: cloneModelSnapshot({ ...prevModel, holdoutScore: prevHoldout }),
-          },
-        ]
-      : state.history;
-
   if (!beatsPrevious) {
     const kept: MatchScorerModel = {
       ...prevModel,
@@ -414,16 +338,12 @@ export function trainMatchScorer(
           version: candidateVersion,
           createdAt: Date.now(),
           evalScore: candidate.holdoutScore,
-          accuracyBefore: prevHoldout,
-          accuracyAfter: candidate.holdoutScore,
           pairCount: trainable.length,
           status: 'rolled_back' as const,
           reason: kept.rollbackReason,
-          whatChanged: `Skipped promotion (${whatChanged})`,
-          trigger,
         },
-        ...seededHistory,
-      ].slice(0, 30),
+        ...state.history,
+      ].slice(0, 20),
     };
   }
 
@@ -444,76 +364,11 @@ export function trainMatchScorer(
         version: candidateVersion,
         createdAt: Date.now(),
         evalScore: candidate.holdoutScore,
-        accuracyBefore: prevHoldout,
-        accuracyAfter: candidate.holdoutScore,
         pairCount: trainable.length,
         status: 'active' as const,
-        whatChanged,
-        trigger,
-        modelSnapshot: cloneModelSnapshot(candidate),
       },
-      ...seededHistory,
-    ].slice(0, 30),
-  };
-}
-
-/**
- * Restores the active scorer to a previously promoted version snapshot from history.
- */
-export function rollbackToVersion(
-  state: LocalLearningState,
-  targetVersion: number
-): { state: LocalLearningState; ok: boolean; message: string } {
-  const target = state.history.find(
-    (h) => h.version === targetVersion && h.status === 'active' && h.modelSnapshot
-  );
-  if (!target || !target.modelSnapshot) {
-    return {
-      state,
-      ok: false,
-      message: `Version v${targetVersion} does not have a saved rollback snapshot.`,
-    };
-  }
-  const prevVersion = state.model.version;
-  const prevAcc = state.model.holdoutScore ?? state.model.evalScore;
-  const restored = cloneModelSnapshot({
-    ...target.modelSnapshot,
-    rolledBackFrom: prevVersion,
-    rollbackReason: `Manually rolled back from v${prevVersion} to v${targetVersion}.`,
-  });
-  const nextPeople = Object.fromEntries(
-    Object.entries(state.people).map(([id, prof]) => [
-      id,
-      {
-        ...prof,
-        threshold: restored.perPersonThresholds[id] ?? prof.threshold,
-      },
-    ])
-  );
-  return {
-    ok: true,
-    message: `Rolled back from v${prevVersion} to v${targetVersion}.`,
-    state: {
-      ...state,
-      model: restored,
-      people: nextPeople,
-      history: [
-        {
-          version: targetVersion,
-          createdAt: Date.now(),
-          evalScore: restored.holdoutScore ?? restored.evalScore,
-          accuracyBefore: prevAcc,
-          accuracyAfter: restored.holdoutScore ?? restored.evalScore,
-          pairCount: restored.pairCount,
-          status: 'rolled_back' as const,
-          reason: `Manual rollback from v${prevVersion} to v${targetVersion}.`,
-          whatChanged: `Restored weights and thresholds from v${targetVersion}`,
-          trigger: 'rollback' as const,
-          modelSnapshot: cloneModelSnapshot(restored),
-        },
-        ...state.history,
-      ].slice(0, 30),
-    },
+      ...state.history,
+    ].slice(0, 20),
   };
 }
 
