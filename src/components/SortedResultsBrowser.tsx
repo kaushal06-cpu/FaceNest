@@ -25,6 +25,7 @@ export type ResultsCollectionView =
   | null
   | { kind: 'person'; clusterId: string }
   | { kind: 'group' }
+  | { kind: 'others' }
   | { kind: 'review' }
   | { kind: 'no-face' };
 
@@ -201,6 +202,14 @@ export function SortedResultsBrowser({
 
   // Lists for special categories
   const groupPhotoList = useMemo(() => Array.from(groupPhotoIds), [groupPhotoIds]);
+  const othersFaces = activeResult.others_faces ?? [];
+  const othersPhotoIds = useMemo(
+    () =>
+      activeResult.others_paths && activeResult.others_paths.length > 0
+        ? activeResult.others_paths
+        : Array.from(new Set(othersFaces.map((f) => f.photo_path))),
+    [activeResult.others_paths, othersFaces]
+  );
   const reviewFaces = activeResult.review_faces ?? [];
   const reviewPhotoIds = useMemo(
     () =>
@@ -251,6 +260,10 @@ export function SortedResultsBrowser({
     `person:${runIdKey}:${activeCluster?.cluster_id ?? ''}`
   );
   const groupPager = useProgressiveCount(groupPhotoList.length, `group:${runIdKey}`);
+  const othersPager = useProgressiveCount(
+    othersFaces.length > 0 ? othersFaces.length : othersPhotoIds.length,
+    `others:${runIdKey}`
+  );
   const reviewPager = useProgressiveCount(
     reviewFaces.length > 0 ? reviewFaces.length : reviewPhotoIds.length,
     `review:${runIdKey}`
@@ -337,6 +350,8 @@ export function SortedResultsBrowser({
   // =========================================================================
   if (activeCollection === null) {
     const groupPreview = groupPhotoList[0] ? getThumbProps(groupPhotoList[0]) : null;
+    const othersPreviewId = othersFaces[0]?.photo_path ?? othersPhotoIds[0];
+    const othersPreview = othersPreviewId ? getThumbProps(othersPreviewId) : null;
     const reviewPreviewId = reviewFaces[0]?.photo_path ?? reviewPhotoIds[0];
     const reviewPreview = reviewPreviewId ? getThumbProps(reviewPreviewId) : null;
     const noFacePreview = noFaceIds[0] ? getThumbProps(noFaceIds[0]) : null;
@@ -434,12 +449,12 @@ export function SortedResultsBrowser({
           )}
         </div>
 
-        {/* Special Collections: Group photos, Review, No Face */}
+        {/* Special Collections: Group photos, Others, Review, No Face */}
         <div className="space-y-3 pt-4 border-t border-[var(--fn-border)]">
           <h3 className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
             More folders
           </h3>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
             {/* Group photos */}
             <button
               type="button"
@@ -467,6 +482,38 @@ export function SortedResultsBrowser({
                 </p>
                 <p className="text-[11px] text-[var(--fn-muted)] mt-0.5 truncate">
                   {groupPhotoList.length > 0 ? 'Tap to preview all' : 'None found'}
+                </p>
+              </div>
+            </button>
+
+            {/* Others (one-off background faces) */}
+            <button
+              type="button"
+              onClick={() => setActiveCollection({ kind: 'others' })}
+              className="text-left border border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-accent)] p-3 flex items-center gap-3 fn-transition cursor-pointer min-h-[82px]"
+            >
+              <div className="w-16 h-16 shrink-0 bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden flex items-center justify-center">
+                {othersPreview ? (
+                  <ProgressiveThumb
+                    src={othersPreview.src}
+                    blob={othersPreview.blob}
+                    name={othersPreview.name}
+                    mimeType={othersPreview.mimeType}
+                    knownError={othersPreview.knownError}
+                    compact
+                  />
+                ) : (
+                  <Users className="w-5 h-5 text-[var(--fn-muted)]" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-medium">Others</p>
+                <p className="text-xs text-[var(--fn-muted)] tabular-nums">
+                  {othersPhotoIds.length} {othersPhotoIds.length === 1 ? 'photo' : 'photos'}
+                  {othersFaces.length > 0 ? ` · ${othersFaces.length} one-off` : ''}
+                </p>
+                <p className="text-[11px] text-[var(--fn-muted)] mt-0.5 truncate">
+                  {othersPhotoIds.length > 0 ? 'One-off background faces' : 'None separated'}
                 </p>
               </div>
             </button>
@@ -1121,6 +1168,109 @@ export function SortedResultsBrowser({
                     className="px-4 py-2 min-h-[42px] border border-[var(--fn-border)] text-xs font-medium cursor-pointer"
                   >
                     Load more ({reviewPager.remaining} left)
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </>
+      )}
+
+      {/* ---------------- OTHERS DETAIL ---------------- */}
+      {activeCollection.kind === 'others' && (
+        <>
+          {renderBackBar(
+            'Others',
+            `${othersPhotoIds.length} ${othersPhotoIds.length === 1 ? 'photo' : 'photos'} · ${othersFaces.length} one-off background face(s)`
+          )}
+          <p className="text-xs text-[var(--fn-muted)]">
+            Clear one-off faces seen in the background or only once. Tap any photo to inspect, or assign a face to a person or a new group.
+          </p>
+          {othersFaces.length === 0 && othersPhotoIds.length === 0 ? (
+            <p className="text-xs text-[var(--fn-muted)] py-8 text-center">No one-off background faces in Others.</p>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {othersFaces.slice(0, othersPager.visibleCount).map((face) => {
+                  const t = getThumbProps(face.photo_path);
+                  const photoIdx = othersPhotoIds.indexOf(face.photo_path);
+                  const topSuggestions = activeBrowserRun
+                    ? getReviewTopSuggestions(
+                        face,
+                        activeResult.clusters,
+                        activeResult.all_faces ?? [],
+                        2,
+                        constraints
+                      )
+                    : [];
+                  return (
+                    <div
+                      key={face.face_id}
+                      className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-2.5 text-xs"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openLightboxForIds(
+                              othersPhotoIds,
+                              photoIdx >= 0 ? photoIdx : 0,
+                              'Others'
+                            )
+                          }
+                          className="w-16 h-16 shrink-0 border border-[var(--fn-border)] bg-[var(--fn-card)] overflow-hidden cursor-pointer"
+                          aria-label={`Open ${t.name} full screen`}
+                        >
+                          <ProgressiveThumb
+                            src={t.src}
+                            blob={t.blob}
+                            name={t.name}
+                            mimeType={t.mimeType}
+                            knownError={t.knownError}
+                            compact
+                          />
+                        </button>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <p className="font-medium truncate">{t.name}</p>
+                          <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                            Sharpness {face.blur_score.toFixed(0)} · Size {Math.round(face.face_size_px)}px · Conf {(face.det_score * 100).toFixed(0)}%
+                          </p>
+                          <p className="text-[11px] text-[var(--fn-muted)]">One-off background face</p>
+                        </div>
+                      </div>
+                      {activeBrowserRun && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {topSuggestions.map((s) => (
+                            <button
+                              key={s.clusterId}
+                              type="button"
+                              onClick={() => onAssignReviewFace(face.face_id, s.clusterId)}
+                              className="px-2.5 py-1.5 min-h-[34px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-card)] text-[11px] font-medium cursor-pointer tabular-nums"
+                            >
+                              {s.clusterName} ({Math.round(Math.max(0, s.similarity) * 100)}%)
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => onAssignReviewFace(face.face_id, '__new__')}
+                            className="px-2.5 py-1.5 min-h-[34px] bg-[var(--fn-ink)] text-[var(--fn-bg)] text-[11px] cursor-pointer"
+                          >
+                            New person
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              {othersPager.hasMore && (
+                <div ref={othersPager.sentinelRef} className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    onClick={othersPager.loadMore}
+                    className="px-4 py-2 min-h-[42px] border border-[var(--fn-border)] text-xs font-medium cursor-pointer"
+                  >
+                    Load more ({othersPager.remaining} left)
                   </button>
                 </div>
               )}

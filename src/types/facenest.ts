@@ -38,7 +38,7 @@ export interface EngineCopyAction {
   source_path: string;
   destination_path: string;
   destination_folder: string;
-  reason: 'person' | 'group' | 'review' | 'no_face';
+  reason: 'person' | 'group' | 'others' | 'review' | 'no_face';
 }
 
 export interface EngineImportResult {
@@ -55,6 +55,8 @@ export interface EngineImportResult {
   elapsed_seconds?: number;
   max_between_person_similarity?: number | null;
   clusters: EnginePersonCluster[];
+  others_faces?: EngineFaceObservation[];
+  others_paths?: string[];
   review_faces: EngineFaceObservation[];
   review_paths?: string[];
   no_face_paths: string[];

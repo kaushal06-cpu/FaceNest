@@ -9,16 +9,17 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
   - Runs inside a dedicated Web Worker using **WebGPU only after a deterministic parity self-test matches CPU WASM results** (no `NaN`/drift/zero-collapse); otherwise falls back safely to verified CPU **WASM** with a clear notice.
   - Per-file SHA-256 face embedding cache stored in **IndexedDB** with strict validation (`isValidFaceCacheEntry`) so failed or corrupted scans are never cached or reused.
   - Live progress bar, active provider (`WebGPU`/`WASM`), `img/s` speed, cache hits, **ETA**, pause, resume, and cancel.
-  - Adjustable cosine **match threshold slider** (regroups instantly without rescanning).
-  - **Automatic split-group merge suggestions + Merge all**, **tap to rename**, **tap to merge**, **split** individual photos to a new person, **undo**, **ZIP per person**, and **Download all sorted (.zip)** (`PersonName/`, `Group photos/`, `Review/`, `No Face/`).
+  - Adjustable cosine **match threshold slider** (regroups instantly without rescanning, default `0.34`).
+  - **Automatic split-group merge suggestions + Merge all**, **tap to rename**, **tap to merge**, **split** individual photos to a new person, **Move all / Confirm all / Reject all** with one-click **undo**, **ZIP per person**, and **Download all sorted (.zip)** (`PersonName/`, `Group photos/`, `Others/`, `Review/`, `No Face/`).
   - **All people list beside Rename & Merge**: selecting any person displays a scrollable list of all sorted people right beside Rename, Merge, and ZIP export on both PC and phone.
   - **Group photos included by default**: multi-person photos are copied into each person's folder by default (with a clear toggle to keep them in `"Group photos"` only).
   - **Animal & idol geometry filtering**: 5-point landmark sanity checks (`isPlausibleHumanFaceDetection`) reject unlikely animal snouts, statues/idols, extreme aspect ratios, and wildly tilted detections before embedding.
-  - **Faster average-link clustering**: cached per-row best-neighbor indices speed up UPGMA grouping while keeping exact order-independent results and never mixing distinct people.
+  - **Faster average-link clustering & `"Others"` separation**: cached per-row best-neighbor indices speed up UPGMA grouping while keeping exact order-independent results and never mixing distinct people. `separateOthersFromClusters` keeps recurring people and clear solo portraits in named people folders while moving unnamed one-off background/small faces (`< 85 px` or from multi-face photos) into **`Others/`**.
+  - **Consistent scan mode matrix & CPU thread budget**: `resolveScanSettings` handles all 16 combinations of **Fast scan**, **Retry close-up**, **Crowd mode**, and **Responsive / Fast** profile cleanly. Cross-origin isolation (`COOP`/`COEP`/`CORP`) is enabled by default in Vite dev/preview (`VITE_COOP_COEP !== '0'`) for WASM threads, and `computeWorkerAndThreadPlan` keeps `workers × threads < hardwareConcurrency` on multi-core devices.
   - **Crowd / group mode**: adaptive overlapping multi-scale tiled detection (2×2 up to 4×4 + full-frame) with NMS deduplication supporting up to 2,000 faces per photo.
   - **Review gating & review screen**: blurry or low-confidence faces that sit close to multiple people are routed to **`Review/`** instead of guessing. A dedicated **Review** panel shows both Review faces and uncertain assigned matches for one-tap assign, move, or split.
   - **Remembered people across sorts**: custom names (ignoring generic `"Person N"`) and their blended embeddings are stored in `localStorage` and matched one-to-one on future sorts, with per-person **Forget** and **Forget all** controls.
-  - **Fast, non-blocking checkpointing**: uses a cached singleton IndexedDB connection and writes lightweight `sort_job_checkpoint` records every 10 items (or 2s) instead of rewriting all photo blobs on every photo.
+  - **Non-freezing phone folder loading & checkpointing**: files ingest in batches of 24 with yielding, and `thumbWorker.ts` generates compact JPEG thumbnails off the main thread for the visible slice only. Lightweight `sort_job_checkpoint` records persist every 10 items (or 2s) and **Find My People** saves `find_draft` and completed runs to History for reload resume and reopening.
   - **Mobile previews & stability**: Object URLs are keyed to run ID/count instead of object identity, and broken preview URLs fall back cleanly to initials/filename badges instead of blank boxes.
 - **Rich Uploads & PDF Support**
   - Drag and drop photos, folders (`webkitdirectory` on PC browsers, multi-photo selection everywhere), PDFs, and videos.
@@ -32,22 +33,22 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
   - Streams frames **one by one** directly into IndexedDB so memory stays flat on long videos.
   - **Pause, resume, cancel**, and **reload resume**, plus paged gallery, **batched ZIP export** (400 frames per part), full-screen viewer, and **History save & reopen**.
   - Separate **Sort extracted frames by person** action that saves results to History with video FPS for timeline analysis.
-- **Studio (Slideshow Maker + Fast Seekable MP4 + 30 CC0 Tracks)**
+- **Studio (Slideshow Maker + Fast Seekable MP4 + 40 CC0 Tracks)**
   - **Fast, seekable H.264/AAC MP4 export** via self-hosted `ffmpeg.wasm` (`-movflags +faststart`, `-r 15` on static slides / `25` with fade, `-g 30` keyframe every 2 seconds, `yuv420p`, letterboxed aspect preservation, trimmed looping audio with volume control). Automatically falls back to real-time browser `MediaRecorder` recording if `ffmpeg.wasm` fails.
   - **Resume after refresh**: saves `studio_draft` (title, timing, resolution, track/trim/volume/audio file up to 20 MB, selected order, and photos up to 40 MB) in IndexedDB.
   - **Reopened exports pinned at the top**: reopening a saved video from History switches directly to Studio and shows the playable video player and download button right at the top.
   - Live **Preview Player** (play/pause, timeline scrubber, live audio preview) right above export.
   - **Three audio sources**:
-    - **30 built-in royalty-free CC0 1.0 stereo MP3 loops** in `public/audio/` with **category filters** (`All`, `Calm`, `Warm`, `Upbeat`, `Cinematic`, `Retro`, `Celebration`), **search**, **per-track Play/Stop preview** (comfortable mobile tap targets), and **licence links**.
+    - **40 built-in royalty-free CC0 1.0 stereo MP3 loops** in `public/audio/` with **category filters** (`All`, `Calm`, `Warm`, `Upbeat`, `Cinematic`, `Retro`, `Celebration`), **search**, **per-track Play/Stop preview** (comfortable mobile tap targets), and **licence links**.
     - **My audio file** (MP3, WAV, M4A, AAC, FLAC, OGG).
     - **Extract audio from my video** (decodes supported MP4/AAC or WebM/Opus video soundtracks directly into WAV via Web Audio API).
   - **Trim start / trim end**, **volume slider (0–100%)**, and **trimmed loop preview** applied to both preview playback and exported video.
   - Saves exports to History for instant reopen/replay/download (plus optional native H.264 MP4 when the local PC accelerator is running).
 - **Persistent Browser History & Opt-In Cloud Backup**
-  - Saves sorted face runs, **video frame extraction sessions**, **Studio exports**, and **in-progress drafts for Sort, Video, Extras, and Studio** across browser reloads and restarts.
+  - Saves sorted face runs, **Find My People searches** (reopen, rename, delete, download matches CSV), **video frame extraction sessions**, **Studio exports**, and **in-progress drafts for Sort, Find My People, Video, Extras, and Studio** across browser reloads and restarts.
   - **Pull-to-refresh** on mobile (when scrolled to the top) refreshes the current view without leaving your active screen or losing progress.
   - **Cloud backup is strictly opt-in and off by default**: zero network calls or auth listeners are started until you enable it. This imported build ships with a safe zero-network Firebase stub because `firebase-applet-config.json` is not included in the repository; enable real Firebase provisioning to turn on account-private Google Sign-In + Firestore sync (metadata, clusters, and embeddings only — never raw photos or videos).
-  - Reopen any item straight back into Sort, Video, Studio, or Extras with one tap, rename, download ZIP/video (with group photos included in each person's folder by default), or delete.
+  - Reopen any item straight back into Sort, Find My People, Video, Studio, or Extras with one tap, rename, download ZIP/video/CSV (with group photos included in each person's folder by default, plus `Others/`), or delete.
 - **Extras (Saved-Run Picker + All Tools + Draft Resume)**
   - **Resume after refresh**: restores `extras_draft` (thresholds, selected people, PDF title/files up to 25 MB, selfie up to 15 MB).
   - **Find person by selfie**: uses `matchSelfieEmbedding` matching against all indexed faces **and falls back to cluster centroids** when per-face records are absent, displaying `X people · Y indexed faces` so selfie search never silently reports 0 people.
@@ -56,7 +57,7 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
   - **Best shots ranking** & **Contact Sheet PDF** generator.
   - **Who appears together** shared pair albums, **Video person timeline**, **Merge / Rename / Undo** with an **always-visible scrollable People list** beside the controls, and **seekable MP4 one-person highlight reel** download (with WebM fallback).
 - **PWA & Offline Support**
-  - Installable Progressive Web App via `vite-plugin-pwa` with generated icons and offline caching (`facenest-offline-assets-v3`) dynamically covering all 30 `ROYALTY_FREE_TRACKS` audio files, ONNX runtime WASM/MJS, and PDF.js worker.
+  - Installable Progressive Web App via `vite-plugin-pwa` with generated icons and offline caching (`facenest-offline-assets-v3`, audio cache `facenest-offline-audio-v2` with `maxEntries: 60`) dynamically covering all 40 `ROYALTY_FREE_TRACKS` audio files, ONNX runtime WASM/MJS, and PDF.js worker.
 
 ## Setup & Offline Use
 
@@ -69,6 +70,10 @@ npm run dev
 ```
 
 `npm run build` automatically runs `scripts/copy-ffmpeg-core.mjs` (`prebuild`) to copy both `ffmpeg-core.{js,wasm}` into `public/ffmpeg/` and `onnxruntime-web` `.wasm` runtimes into `public/ort/`.
+
+### Cross-Origin Isolation (WASM Threads)
+
+Vite `server.headers` and `preview.headers` send `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cross-Origin-Resource-Policy: same-origin` by default so browsers unlock `SharedArrayBuffer` and multi-threaded WASM. Set `VITE_COOP_COEP=0` to disable if embedding in a cross-origin iframe that forbids `require-corp`.
 
 ### Optional Local Speed Boost (PC)
 
@@ -84,22 +89,38 @@ When detected automatically, a subtle toggle appears on Sort and an MP4 export b
 
 The offline Flutter Android app in `flutter_app/` remains separate and builds via `.github/workflows/build-apk.yml` (no `INTERNET` permission added).
 
-## Built-In Audio Licences (30 Tracks)
+## Built-In Audio Licences (40 Tracks)
 
-All 30 bundled stereo MP3 loops under `public/audio/` are released under **[CC0 1.0 Universal (Public Domain Dedication)](https://creativecommons.org/publicdomain/zero/1.0/)**, with no attribution required:
+All 40 bundled stereo MP3 loops under `public/audio/` are released under **[CC0 1.0 Universal (Public Domain Dedication)](https://creativecommons.org/publicdomain/zero/1.0/)**, with no attribution required:
 
-- Calm: `quiet_courtyard.mp3`, `warm_paper_morning.mp3`, `soft_horizon.mp3`, `candlelight_piano.mp3`, `morning_tea_strings.mp3`, `morning_breeze.mp3`, `meadow_lullaby.mp3`
-- Warm: `coastal_breeze.mp3`, `garden_vows.mp3`, `family_table.mp3`, `autumn_letters.mp3`, `ember_acoustic.mp3`, `quiet_epilogue.mp3`
-- Upbeat: `sunlit_reel.mp3`, `weekend_postcard.mp3`, `golden_hour_drive.mp3`, `traveler_guitar.mp3`
-- Cinematic: `cinematic_atlas.mp3`, `paper_lanterns.mp3`, `wide_open_valley.mp3`, `lantern_harbor.mp3`
-- Retro: `rainy_notebook_lofi.mp3`, `retro_polaroid.mp3`, `midnight_train.mp3`, `tape_deck_memories.mp3`, `vinyl_sunday.mp3`, `city_lights_synth.mp3`
-- Celebration: `rooftop_confetti.mp3`, `birthday_sparkler.mp3`, `festival_drums.mp3`
+- Calm: `quiet_courtyard.mp3`, `warm_paper_morning.mp3`, `soft_horizon.mp3`, `candlelight_piano.mp3`, `morning_tea_strings.mp3`, `morning_breeze.mp3`, `meadow_lullaby.mp3`, `still_water_harp.mp3`, `pine_ridge_dawn.mp3`
+- Warm: `coastal_breeze.mp3`, `garden_vows.mp3`, `family_table.mp3`, `autumn_letters.mp3`, `ember_acoustic.mp3`, `quiet_epilogue.mp3`, `courtyard_tea_lute.mp3`, `sunday_bakery_rhodes.mp3`
+- Upbeat: `sunlit_reel.mp3`, `weekend_postcard.mp3`, `golden_hour_drive.mp3`, `traveler_guitar.mp3`, `bicycle_postcard.mp3`, `summer_steps_marimba.mp3`
+- Cinematic: `cinematic_atlas.mp3`, `paper_lanterns.mp3`, `wide_open_valley.mp3`, `lantern_harbor.mp3`, `harbor_horizon_strings.mp3`, `mountain_rail_score.mp3`
+- Retro: `rainy_notebook_lofi.mp3`, `retro_polaroid.mp3`, `midnight_train.mp3`, `tape_deck_memories.mp3`, `vinyl_sunday.mp3`, `city_lights_synth.mp3`, `cassette_window_lofi.mp3`
+- Celebration: `rooftop_confetti.mp3`, `birthday_sparkler.mp3`, `festival_drums.mp3`, `lantern_parade_beat.mp3`
+
+## Verified 276-Photo Benchmark (Node WASM, Single-Threaded)
+
+Measured on the 276 real JPGs in `public/assets/aistudio/` using the bundled `det_500m.onnx` (dynamic `[1, 3, "?", "?"]` input) and `w600k_mbf.onnx` models (match threshold `0.34`, blur floor `15`, min face `36 px`):
+
+| Run | Mode / Settings | Time | Speed | Total Faces | People (Multi / Solo) | Others | Review | No Face | Same-Photo Violations |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Before (old defaults) | `0.45 / det 0.58 / blur 45 / 40 px` | — | — | — | 91 (43 / 48) | — | 287 | — | 0 |
+| Before (pre-`Others`) | Responsive (`640 / 960`) | 110.50 s | 2.50 img/s | — | 90 (49 / 41) | — | 231 | — | 0 |
+| Before (pre-`Others`) | Fast | 79.99 s | 3.45 img/s | — | — | — | — | — | 0 |
+| After (`v3.6`) | Responsive (`640 / 960 / det 0.42`) | **65.66 s** | **4.20 img/s** | 687 | **66 (61 / 5)** | **38** (24 photos) | **221** (66 photos) | 41 | **0** |
+| After (`v3.6`) | Fast profile (`480 / 768 / det 0.42`) | **51.08 s** | **5.40 img/s** | 623 | **51 (47 / 4)** | **26** (21 photos) | **222** (70 photos) | 47 | **0** |
+| After (`v3.6`) | Fast scan toggle (`320 / 640 / det 0.45`) | **37.84 s** | **7.29 img/s** | 552 | **38 (36 / 2)** | **23** (16 photos) | **203** (65 photos) | 57 | **0** |
+
+Top 10 cluster sizes (after, Responsive): `[66, 60, 47, 31, 20, 11, 9, 8, 8, 7]`. All 276 photos decoded with `0` unreadable errors.
 
 ## Known Limits
 
+- **Privacy warning**: If you placed personal test photos/videos under `public/assets/aistudio/`, remove that folder before building or publishing your app publicly so personal media is never bundled into `dist/`.
 - **Bundled models**: Both `public/models/det_500m.onnx` (SCRFD detector, ~2.5 MB) and `public/models/w600k_mbf.onnx` (InsightFace ArcFace MobileFaceNet recognizer, ~13 MB, from `buffalo_sc.zip` v0.7) are bundled locally for offline face sorting.
 - **Firebase config (`firebase-applet-config.json`)**: Not included in the repository. `src/firebase.ts` and `src/services/cloudBackup.ts` ship as zero-network stubs (`isFirebaseConfigured = false`) so builds succeed cleanly and zero cloud requests happen until you configure Firebase.
-- **GitHub Pages lockfile**: `.github/workflows/deploy-pages.yml` uses `npm ci`, which requires a committed `package-lock.json`.
+- **GitHub Pages lockfile**: `.github/workflows/deploy-pages.yml` uses `npm ci` against the committed `package-lock.json`.
 - **Flutter SDK**: Building `flutter_app/` (`.github/workflows/build-apk.yml`) requires Flutter/Android SDK tooling (not bundled with the web build environment).
 - **Crowd detection ceiling**: Tiled multi-scale detection merges up to 2,000 faces per photo in browser memory.
 - **HEIC/HEIF photos**: Supported where the browser natively decodes HEIC (e.g., iOS/macOS Safari).
@@ -109,16 +130,25 @@ All 30 bundled stereo MP3 loops under `public/audio/` are released under **[CC0 
 
 Please verify the following directly on a real Android phone (Chrome) and iPhone (Safari):
 
-1. End-to-end face sorting on real portraits, group photos, animals, and idols.
-2. Thumbnail rendering, scrolling, Rename, Merge, and All People sidebar layout on small viewports.
-3. Video frame extraction with real MP4/MOV camera clips — both with *Keep a private local copy* **off** (refresh → reselect → resume) and **on** (OPFS resume).
-4. Refresh/resume behavior on Sort, Video, Extras, and Studio with real multi-megabyte media.
-5. Studio seekable MP4 playback with sound, scrubbing/seeking, and download on iOS Safari and Android Chrome.
-6. Extras selfie search against a real sorted run on a phone, plus duplicate finder, blur exclusion, contact sheet PDF, and highlight clip download.
-7. Offline PWA install and offline playback of all 30 CC0 audio tracks.
+1. End-to-end face sorting on real portraits, group photos, animals, and idols — confirm `Others/` separates one-off background faces and `Review/` captures unsure/blurry faces.
+2. Folder loading of 200+ photos stays responsive without UI freezing, with worker thumbnails appearing progressively as you scroll.
+3. Reload resume in both **Sort** and **Find My People**, plus reopening, renaming, deleting, and downloading CSV from **History** for saved Find My People searches.
+4. Multi-threaded WASM (`crossOriginIsolated === true`) speed difference between **Fast** and **Responsive**, and **Crowd mode** + **Retry close-up** combinations.
+5. Video frame extraction with real MP4/MOV camera clips — including 10–90 minute clips — both with *Keep a private local copy* **off** (refresh → reselect → resume) and **on** (OPFS resume).
+6. Studio seekable MP4 playback with sound, scrubbing/seeking, and download on iOS Safari and Android Chrome.
+7. Extras selfie search against a real sorted run on a phone, plus duplicate finder, blur exclusion, contact sheet PDF, and highlight clip download.
+8. Offline PWA install and offline playback of all 40 CC0 audio tracks.
 
 ## Changelog
 
+- **v3.6 — `Others` Folder, Find My People History & Resume, Strict Thread Budget, Worker Thumbnails & 40 CC0 Tracks**
+  - Added `separateOthersFromClusters` (`src/engine/facenestEngine.ts`) to move unnamed single-face background/small (`< 85 px`) detections into **`Others/`**, wired through `browserFaceClient.ts`, `SortedResultsBrowser.tsx`, `SortView.tsx`, and ZIP exports.
+  - Added `resolveScanSettings` covering all 16 combinations of Fast scan, Retry close-up, Crowd mode, and Responsive/Fast profile, and replaced hardcoded `detScoreThreshold: 0.5` with the resolved threshold.
+  - Enabled COOP/COEP/CORP headers by default in `vite.config.ts` (`VITE_COOP_COEP !== '0'`) and enforced `workers × threads < hardwareConcurrency` in `computeWorkerAndThreadPlan` and `faceWorker.ts`.
+  - Added batched folder ingestion (24 files/chunk) and off-thread JPEG thumbnail generation (`src/workers/thumbWorker.ts` + `src/utils/thumbWorkerClient.ts`) for the visible slice only.
+  - Added `find_draft` reload resume in **Find My People**, saved completed searches to **History** (`kind: 'find-people'`) with reopen, rename, delete, and matches CSV export, and persisted `speedProfile` / `preferWebGpu` in `sort_draft`.
+  - Synthesized 10 additional CC0 1.0 stereo MP3 loops (**40 total**) under `public/audio/`, bumped `facenest-offline-audio-v2` `maxEntries` to `60`, and generated `package-lock.json` for `.github/workflows/deploy-pages.yml`.
+  - Updated UI hairline borders and default `0.34` threshold across Sort, Video, and Extras, and verified `npm test` (`53/53` passing), 276-photo benchmark, and seekable `faststart` H.264/AAC MP4 export.
 - **v3.5 — GPU Parity Self-Test, Cache Guard, Visible Local Copy on Phones, Extras People List & 30 CC0 Tracks**
   - Enabled WebGPU in `faceWorker.ts` **only after a deterministic parity self-test matches CPU WASM** (`compareProviderOutputs`); otherwise falls back cleanly to verified CPU WASM with notice.
   - Added strict face-cache validation (`isValidFaceCacheEntry`) on both read and write so failed, `NaN`, or zero-norm scans are never cached.

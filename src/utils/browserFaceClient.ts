@@ -8,6 +8,7 @@ import {
   clusterByAverageLink,
   resolveUniqueFilename,
   sanitizeFolderName,
+  separateOthersFromClusters,
   type ClusteringConstraints,
 } from '../engine/facenestEngine';
 import type { EngineCopyAction, EngineFaceObservation, EngineImportResult } from '../types/facenest';
@@ -78,6 +79,7 @@ export function computeWorkerAndThreadPlan(options: {
     return { workers: 1, threadsPerWorker: t, totalThreads: t };
   }
 
+  const maxAllowedTotal = cores >= 2 ? cores - 1 : 1;
   let workers = 1;
   if (options.highAccuracy) {
     workers = ramGb < 6 || cores < 4 ? 1 : 2;
@@ -90,21 +92,86 @@ export function computeWorkerAndThreadPlan(options: {
     // Responsive mode leaves most cores free so the device stays smooth while sorting.
     workers = ramGb < 6 || cores <= 4 ? 1 : 2;
   }
+  workers = Math.max(1, Math.min(workers, maxAllowedTotal));
 
   if (!isolated) {
     return { workers, threadsPerWorker: 1, totalThreads: workers };
   }
 
+  // Always keep workers * threadsPerWorker strictly below hardwareConcurrency when cores >= 2.
   const threadBudget =
     profile === 'fast'
-      ? Math.max(1, cores)
-      : Math.max(1, Math.min(Math.max(1, cores - 1), Math.floor(cores * 0.6)));
-  const maxThreadsPerWorker = Math.min(4, Math.max(1, Math.floor(threadBudget / workers)));
-  const threadsPerWorker = Math.max(1, maxThreadsPerWorker);
+      ? maxAllowedTotal
+      : Math.max(1, Math.min(maxAllowedTotal, Math.floor(cores * 0.6)));
+  const threadsPerWorker = Math.max(1, Math.min(4, Math.floor(threadBudget / workers)));
   return {
     workers,
     threadsPerWorker,
     totalThreads: workers * threadsPerWorker,
+  };
+}
+
+export interface ResolvedScanSettings {
+  speedProfile: SpeedProfile;
+  inputSize: number;
+  decodeMaxSide: number;
+  detScoreThreshold: number;
+  crowdMode: boolean;
+  retryCloseup: boolean;
+  fastMode: boolean;
+}
+
+/**
+ * Resolves consistent detector/decode settings across all 16 combinations of
+ * (fastMode, retryCloseup, crowdMode, speedProfile).
+ */
+export function resolveScanSettings(options: {
+  fastMode: boolean;
+  retryCloseup: boolean;
+  crowdMode?: boolean;
+  speedProfile?: SpeedProfile;
+  isLowRamDevice?: boolean;
+}): ResolvedScanSettings {
+  const fastMode = Boolean(options.fastMode);
+  const crowdMode = Boolean(options.crowdMode);
+  const retryCloseup = Boolean(options.retryCloseup);
+  const speedProfile: SpeedProfile = options.speedProfile ?? (fastMode ? 'fast' : 'responsive');
+  const isLowRamDevice = Boolean(options.isLowRamDevice);
+
+  const inputSize = crowdMode
+    ? fastMode
+      ? 480
+      : 640
+    : fastMode
+      ? 320
+      : speedProfile === 'fast'
+        ? 480
+        : 640;
+
+  const decodeMaxSide = crowdMode
+    ? fastMode
+      ? isLowRamDevice
+        ? 1400
+        : 1800
+      : isLowRamDevice
+        ? 1600
+        : 2200
+    : fastMode
+      ? 640
+      : speedProfile === 'fast'
+        ? 768
+        : 960;
+
+  const detScoreThreshold = crowdMode ? 0.38 : fastMode ? 0.45 : 0.42;
+
+  return {
+    speedProfile,
+    inputSize,
+    decodeMaxSide,
+    detScoreThreshold,
+    crowdMode,
+    retryCloseup,
+    fastMode,
   };
 }
 
@@ -1113,7 +1180,11 @@ export function buildResultFromObservations(
   const known = applyKnownNames ? loadKnownPeople() : [];
   const { clusters: namedClusters } =
     known.length > 0 ? applyKnownPeopleNames(rawClusters, known) : { clusters: rawClusters };
-  const clusters = hydrateClusterPhotoPaths(namedClusters, allFaces);
+  const { clusters: separatedClusters, others } = options?.exactThreshold
+    ? { clusters: namedClusters, others: [] as EngineFaceObservation[] }
+    : separateOthersFromClusters(namedClusters, allFaces);
+  const clusters = hydrateClusterPhotoPaths(separatedClusters, allFaces);
+  const othersPaths = Array.from(new Set(others.map((f) => f.photo_path)));
   const reviewPaths = Array.from(new Set(review.map((f) => f.photo_path)));
 
   const copy_actions: EngineCopyAction[] = [];
@@ -1146,6 +1217,7 @@ export function buildResultFromObservations(
       pushCopy(p, c.name, (photoClusterCount.get(p) ?? 1) > 1 ? 'group' : 'person');
     }
   }
+  for (const op of othersPaths) pushCopy(op, 'Others', 'others');
   for (const rp of reviewPaths) pushCopy(rp, 'Review', 'review');
   for (const nf of noFacePaths) pushCopy(nf, 'No Face', 'no_face');
 
@@ -1162,6 +1234,8 @@ export function buildResultFromObservations(
     images_per_sec: elapsedSeconds > 0 ? Number((totalItems / elapsedSeconds).toFixed(2)) : 0,
     elapsed_seconds: Number(elapsedSeconds.toFixed(2)),
     clusters,
+    others_faces: others,
+    others_paths: othersPaths,
     review_faces: review,
     review_paths: reviewPaths,
     no_face_paths: noFacePaths,
@@ -1277,21 +1351,22 @@ export async function runBrowserFaceSort(
     }
   };
 
-  const speedProfile: SpeedProfile = options.speedProfile ?? (options.fastMode ? 'fast' : 'responsive');
+  const navMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4;
+  const isLowRamDevice = navMem <= 4 || (navigator.hardwareConcurrency ?? 2) <= 4;
+  const resolved = resolveScanSettings({
+    fastMode: options.fastMode,
+    retryCloseup: options.retryCloseup,
+    crowdMode: options.crowdMode,
+    speedProfile: options.speedProfile,
+    isLowRamDevice,
+  });
+  const speedProfile: SpeedProfile = resolved.speedProfile;
   const cp = options.resumeCheckpoint ?? null;
   const completedSet = new Set<string>(cp?.completedIds ?? []);
   const requestedModel: RecModelKind = 'mbf';
-  // Ensure "Fast" speed profile is measurably faster than "Responsive" on every device
-  // by using a lighter detector resolution and decode cap when not in crowd mode.
-  const inputSize = options.fastMode ? 320 : speedProfile === 'fast' && !options.crowdMode ? 480 : 640;
-  const navMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4;
-  const isLowRamDevice = navMem <= 4 || (navigator.hardwareConcurrency ?? 2) <= 4;
-  // Shrink oversized phone photos before worker transfer while preserving detail for crowd shots
-  const decodeMaxSide = options.crowdMode
-    ? (isLowRamDevice ? 1600 : 2200)
-    : options.fastMode || speedProfile === 'fast'
-      ? 640
-      : 960;
+  const inputSize = resolved.inputSize;
+  const decodeMaxSide = resolved.decodeMaxSide;
+  const detScoreThreshold = resolved.detScoreThreshold;
   const startMs = performance.now();
   const baseElapsedMs = cp?.elapsedBeforeMs ?? 0;
   let doneCount = completedSet.size;
@@ -1513,7 +1588,7 @@ export async function runBrowserFaceSort(
               inputSize,
               retryCloseup: options.retryCloseup,
               crowdMode: options.crowdMode,
-              detScoreThreshold: 0.5,
+              detScoreThreshold,
               recModel,
               preferWebGpu,
               speedProfile,

@@ -62,7 +62,20 @@ import {
 } from '../utils/findPeopleStorage';
 import { renderPdfToPages } from '../utils/pdfRender';
 import { makeFaceCropDataUrl, normalizeBbox } from '../utils/previewUtils';
+import {
+  getDraftRecord,
+  saveDraftRecord,
+  saveMediaHistoryEntry,
+  type FindPeopleDraftRecord,
+  type MediaHistoryRecord,
+} from '../utils/facenestDb';
 import { ProgressPanel } from './ProgressPanel';
+
+interface FindPeopleViewProps {
+  reopenEntry?: MediaHistoryRecord | null;
+  onReopenConsumed?: () => void;
+  onSavedToHistory?: () => void;
+}
 
 interface QueuedSearchFile {
   id: string;
@@ -214,7 +227,11 @@ function normalizeDetectedFaces(
   });
 }
 
-export function FindPeopleView() {
+export function FindPeopleView({
+  reopenEntry = null,
+  onReopenConsumed,
+  onSavedToHistory,
+}: FindPeopleViewProps = {}) {
   const [people, setPeople] = useState<FindPerson[]>(() => loadSavedFindPeople());
   const [newPersonName, setNewPersonName] = useState('');
   const [pendingRefQueue, setPendingRefQueue] = useState<PendingRefPicker[]>([]);
@@ -286,9 +303,181 @@ export function FindPeopleView() {
   const pdfsInputRef = useRef<HTMLInputElement | null>(null);
   const videosInputRef = useRef<HTMLInputElement | null>(null);
 
+  const draftRestoredRef = useRef(false);
+
   useEffect(() => {
     saveFindPeople(people);
   }, [people]);
+
+  // Restore saved Find My People draft after reload (settings, scanned metadata, overrides).
+  useEffect(() => {
+    if (draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+    void getDraftRecord<FindPeopleDraftRecord>('find_draft')
+      .then((draft) => {
+        if (!draft) return;
+        setCrowdTilesEnabled(Boolean(draft.crowdTilesEnabled));
+        if (Number.isFinite(draft.videoFps) && draft.videoFps > 0) setVideoFps(draft.videoFps);
+        if (draft.speedProfile === 'fast' || draft.speedProfile === 'responsive') {
+          setSpeedProfile(draft.speedProfile);
+        }
+        if (Number.isFinite(draft.confidentThreshold)) {
+          setConfidentThreshold(draft.confidentThreshold);
+        }
+        setIncludePossibleInExport(Boolean(draft.includePossibleInExport));
+        if (draft.people.length > 0 && people.length === 0) {
+          setPeople(
+            draft.people.map((p) => ({
+              id: p.id,
+              name: p.name,
+              createdAt: draft.updatedAt,
+              confirmedEmbeddings: [],
+              rejectedEmbeddings: [],
+              references: p.embeddings.map((emb, idx) => ({
+                id: `${p.id}_r${idx}`,
+                fileName: `Saved ref ${idx + 1}`,
+                cropDataUrl: idx === 0 ? p.previewDataUrl : undefined,
+                embedding: emb,
+                bboxNorm: [0, 0, 1, 1],
+                blurScore: 100,
+                faceSizePx: 112,
+                detScore: 0.99,
+                isBlurry: false,
+                isSmall: false,
+                isSide: false,
+                warnings: [],
+              })),
+            }))
+          );
+        }
+        if (draft.scannedSources.length > 0) {
+          setScannedSources(
+            draft.scannedSources.map((s) => ({
+              sourceItem: {
+                id: s.id,
+                sourceKind:
+                  s.kind === 'pdf'
+                    ? 'pdf-page'
+                    : s.kind === 'video'
+                      ? 'video-frame'
+                      : 'image',
+                fileName: s.fileName,
+                relPath: s.label || s.fileName,
+                pageNumber: s.pageNumber,
+                timestampSeconds: s.timestampSeconds,
+              },
+              faces: s.faces.map((f, idx) => ({
+                faceIndex: idx,
+                bboxNorm: f.bboxNorm,
+                detScore: f.detScore,
+                blurScore: f.blurScore,
+                faceSizePx: f.faceSizePx,
+                embedding: f.embedding,
+              })),
+            }))
+          );
+          if (draft.matchOverrides.length > 0) {
+            setMatchOverrides(
+              new Map(
+                draft.matchOverrides
+                  .filter(([, v]) => v.status === 'confirmed' || v.status === 'rejected')
+                  .map(([k, v]) => [k, v.status as 'confirmed' | 'rejected'])
+              )
+            );
+          }
+          setNotice(
+            `Restored ${draft.scannedSources.length} scanned item(s) from your last Find People session.`
+          );
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Reopen a Find My People entry selected from History.
+  useEffect(() => {
+    if (!reopenEntry || reopenEntry.kind !== 'find-people' || !reopenEntry.findPayload) return;
+    const fp = reopenEntry.findPayload;
+    setConfidentThreshold(fp.confidentThreshold);
+    setNotice(
+      `Opened "${reopenEntry.title}" from History — ${fp.people.length} people, ${fp.matchedCount} confident & ${fp.possibleCount} possible matches across ${fp.totalSources} item(s). Download CSV from History or re-run search with your files.`
+    );
+    onReopenConsumed?.();
+  }, [reopenEntry, onReopenConsumed]);
+
+  // Persist lightweight Find My People draft when results or settings change.
+  useEffect(() => {
+    if (!draftRestoredRef.current) return;
+    const timer = window.setTimeout(() => {
+      const rec: FindPeopleDraftRecord = {
+        id: 'find_draft',
+        updatedAt: Date.now(),
+        crowdTilesEnabled,
+        videoFps,
+        speedProfile,
+        confidentThreshold,
+        includePossibleInExport,
+        people: people.map((p) => ({
+          id: p.id,
+          name: p.name,
+          referenceCount: p.references.length,
+          faceCount: p.references.length,
+          previewDataUrl: p.references[0]?.cropDataUrl,
+          embeddings: p.references.slice(0, 12).map((r) => r.embedding),
+        })),
+        queuedFileMetas: queuedFiles.slice(0, 500).map((f) => ({
+          id: f.id,
+          name: f.file.name,
+          kind: f.kind,
+          sizeBytes: f.file.size,
+        })),
+        scannedSources: scannedSources.slice(0, 400).map((s) => ({
+          id: s.sourceItem.id,
+          fileKey: s.sourceItem.relPath || s.sourceItem.fileName,
+          fileName: s.sourceItem.fileName,
+          kind:
+            s.sourceItem.sourceKind === 'pdf-page'
+              ? 'pdf'
+              : s.sourceItem.sourceKind === 'video-frame'
+                ? 'video'
+                : 'image',
+          pageNumber: s.sourceItem.pageNumber,
+          timestampSeconds: s.sourceItem.timestampSeconds,
+          label: s.sourceItem.relPath || s.sourceItem.fileName,
+          width: 0,
+          height: 0,
+          faces: s.faces.map((f) => ({
+            faceId: `${s.sourceItem.id}_f${f.faceIndex}`,
+            bboxNorm: f.bboxNorm,
+            detScore: f.detScore,
+            blurScore: f.blurScore,
+            faceSizePx: f.faceSizePx,
+            embedding: f.embedding,
+          })),
+        })),
+        matchOverrides: Array.from(matchOverrides.entries()).map(([k, v]) => [
+          k,
+          { status: v, personId: '', autoMatched: true },
+        ]),
+        completedIds: scannedSources.map((s) => s.sourceItem.id),
+        isComplete: !isScanning && scannedSources.length > 0,
+        totalFiles: queuedFiles.length,
+      };
+      void saveDraftRecord(rec).catch(() => {});
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [
+    crowdTilesEnabled,
+    videoFps,
+    speedProfile,
+    confidentThreshold,
+    includePossibleInExport,
+    people,
+    queuedFiles,
+    scannedSources,
+    matchOverrides,
+    isScanning,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1110,6 +1299,73 @@ export function FindPeopleView() {
       setNotice(
         `Finished searching ${collectedSources.length} item(s) across ${totalFacesFound} detected faces in ${elapsedSec.toFixed(1)}s on-device.`
       );
+
+      // Save completed Find My People search to History for easy reopen / CSV export / rename / delete.
+      if (!cancelScanRef.current && collectedSources.length > 0 && people.length > 0) {
+        try {
+          const finalMatches = rematchAllSources(
+            collectedSources,
+            people,
+            {
+              confidentThreshold,
+              possibleThreshold: Math.max(
+                DEFAULT_FIND_POSSIBLE_THRESHOLD - 0.08,
+                confidentThreshold - 0.09
+              ),
+              overrides: matchOverrides,
+            }
+          );
+          const peopleById = new Map(people.map((p) => [p.id, p]));
+          const confidentCount = finalMatches.filter(
+            (m) => m.status === 'confident' || m.status === 'confirmed'
+          ).length;
+          const possibleCount = finalMatches.filter((m) => m.status === 'possible').length;
+          const titleNames = people.slice(0, 3).map((p) => p.name).join(', ');
+          const extraCount = people.length > 3 ? ` +${people.length - 3}` : '';
+          await saveMediaHistoryEntry({
+            id: `find_${Date.now().toString(36)}`,
+            kind: 'find-people',
+            title: `Find: ${titleNames}${extraCount}`,
+            createdAt: Date.now(),
+            sizeBytes: 0,
+            durationSeconds: elapsedSec,
+            resolution: `${collectedSources.length} items`,
+            thumbnail: people.find((p) => p.references[0]?.cropDataUrl)?.references[0]?.cropDataUrl,
+            findPayload: {
+              people: people.map((p) => ({
+                id: p.id,
+                name: p.name,
+                referenceCount: p.references.length,
+                faceCount: p.references.length,
+                previewDataUrl: p.references[0]?.cropDataUrl,
+              })),
+              totalSources: collectedSources.length,
+              totalFiles: queuedFiles.length,
+              matchedCount: confidentCount,
+              possibleCount,
+              confidentThreshold,
+              matches: finalMatches.slice(0, 500).map((m) => ({
+                sourceId: m.sourceItem.id,
+                label: m.sourceItem.relPath || m.sourceItem.fileName,
+                fileName: m.sourceItem.fileName,
+                kind:
+                  m.sourceItem.sourceKind === 'pdf-page'
+                    ? 'pdf'
+                    : m.sourceItem.sourceKind === 'video-frame'
+                      ? 'video'
+                      : 'image',
+                personId: m.personId,
+                personName: peopleById.get(m.personId)?.name ?? m.personId,
+                score: m.score,
+                tier: m.status === 'possible' ? 'possible' : 'confident',
+              })),
+            },
+          });
+          onSavedToHistory?.();
+        } catch {
+          // non-fatal if quota is tight
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Find People scan failed.');
     } finally {
@@ -1397,7 +1653,7 @@ export function FindPeopleView() {
       </div>
 
       {error && (
-        <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[var(--fn-accent)] px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3">
           <span>{error}</span>
           {!isScanning && queuedFiles.length > 0 && people.length > 0 && (
             <button
@@ -1414,7 +1670,7 @@ export function FindPeopleView() {
         </div>
       )}
       {notice && (
-        <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-4 py-3 text-sm">
+        <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[#2E7D4F] px-4 py-3 text-sm">
           {notice}
         </div>
       )}
@@ -2000,7 +2256,7 @@ export function FindPeopleView() {
 
           {/* Not Found summary */}
           {(activeResultFilter === 'all' || activeResultFilter === 'not-found') && notFoundPeople.length > 0 && (
-            <div className="fn-card p-4 space-y-2 border-l-2 border-[var(--fn-border)]">
+            <div className="fn-card p-4 space-y-2 border border-[var(--fn-border)]">
               <p className="text-xs font-medium text-[var(--fn-muted)] uppercase tracking-[0.12em]">
                 Not found ({notFoundPeople.length})
               </p>

@@ -37,7 +37,7 @@ const REC_R50_CACHE_KEY = publicAssetUrl('models/w600k_r50/w600k_r50.onnx');
 ort.env.wasm.wasmPaths = new URL(publicAssetUrl('ort/'), self.location.origin).href;
 const isCrossOrigin = typeof self !== 'undefined' && Boolean((self as unknown as { crossOriginIsolated?: boolean }).crossOriginIsolated);
 const hwThreads = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2;
-ort.env.wasm.numThreads = isCrossOrigin ? Math.min(4, Math.max(2, hwThreads - 1)) : 1;
+ort.env.wasm.numThreads = isCrossOrigin ? Math.min(4, Math.max(1, hwThreads - 1)) : 1;
 ort.env.wasm.proxy = false;
 
 const INV_128 = 1 / 128.0;
@@ -332,7 +332,7 @@ function targetWasmThreads(speedProfile: 'fast' | 'responsive', explicitThreads?
   if (typeof explicitThreads === 'number' && Number.isFinite(explicitThreads) && explicitThreads >= 1) {
     return Math.max(1, Math.min(8, Math.floor(explicitThreads)));
   }
-  return speedProfile === 'fast' ? Math.min(4, Math.max(2, hwThreads - 1)) : 1;
+  return speedProfile === 'fast' ? Math.min(4, Math.max(1, hwThreads - 1)) : 1;
 }
 
 async function ensureInitialized(

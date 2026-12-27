@@ -80,6 +80,7 @@ import {
   triggerUrlDownload,
 } from '../utils/browserMedia';
 import { renderPdfToPages } from '../utils/pdfRender';
+import { generateThumbnailInWorker } from '../utils/thumbWorkerClient';
 import {
   classifyUploadedFiles,
   groupUnreadableFiles,
@@ -229,6 +230,8 @@ export function SortView({
   const [uploadStats, setUploadStats] = useState<UploadCategoryStats | null>(null);
   const [showUnsupported, setShowUnsupported] = useState(false);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  const [pickedThumbs, setPickedThumbs] = useState<Map<string, Blob>>(() => new Map());
+  const pickedThumbsRequestedRef = useRef<Set<string>>(new Set());
   // Match strictness persists synchronously in localStorage and NEVER changes by itself.
   const [matchThreshold, setMatchThreshold] = useState<number>(() => loadSavedMatchThreshold() ?? DEFAULT_MATCH_THRESHOLD);
   const [fastMode, setFastMode] = useState(false);
@@ -377,6 +380,12 @@ export function SortView({
         }
         setFastMode(draft.fastMode);
         setCrowdMode(Boolean(draft.crowdMode));
+        if (draft.speedProfile === 'fast' || draft.speedProfile === 'responsive') {
+          setSpeedProfile(draft.speedProfile);
+        }
+        if (typeof draft.preferWebGpu === 'boolean') {
+          setPreferWebGpu(draft.preferWebGpu);
+        }
         setRetryCloseup(draft.retryCloseup);
         setIncludeGroupInPersonZip(
           typeof draft.includeGroupInPersonZip === 'boolean' ? draft.includeGroupInPersonZip : true
@@ -409,6 +418,8 @@ export function SortView({
         matchThreshold,
         fastMode,
         crowdMode,
+        speedProfile,
+        preferWebGpu,
         retryCloseup,
         includeGroupInPersonZip,
         checkedIds: Array.from(checkedIds),
@@ -417,7 +428,48 @@ export function SortView({
       }).catch(() => {});
     }, 500);
     return () => window.clearTimeout(t);
-  }, [checkedIds, sourceLabel, matchThreshold, fastMode, crowdMode, retryCloseup, includeGroupInPersonZip, savedDraft?.pendingJob]);
+  }, [checkedIds, sourceLabel, matchThreshold, fastMode, crowdMode, speedProfile, preferWebGpu, retryCloseup, includeGroupInPersonZip, savedDraft?.pendingJob]);
+
+  useEffect(() => {
+    setPickedThumbs(new Map());
+    pickedThumbsRequestedRef.current.clear();
+  }, [pickedItems]);
+
+  // Generate small JPEG preview thumbnails in the background worker only for the visible slice.
+  useEffect(() => {
+    if (pickedItems.length === 0) return;
+    let cancelled = false;
+    const slice = pickedItems.slice(0, pickedVisibleCount);
+    const pending = slice.filter(
+      (p) => !pickedThumbsRequestedRef.current.has(p.id) && p.blob.size > 40_000
+    );
+    if (pending.length === 0) return;
+    for (const p of pending) pickedThumbsRequestedRef.current.add(p.id);
+    void (async () => {
+      const BATCH = 4;
+      for (let i = 0; i < pending.length && !cancelled; i += BATCH) {
+        const chunk = pending.slice(i, i + BATCH);
+        const results = await Promise.all(
+          chunk.map(async (p) => ({
+            id: p.id,
+            thumb: await generateThumbnailInWorker(p.blob, 260, 0.7),
+          }))
+        );
+        if (cancelled) return;
+        const ok = results.filter((r): r is { id: string; thumb: Blob } => Boolean(r.thumb));
+        if (ok.length > 0) {
+          setPickedThumbs((prev) => {
+            const next = new Map(prev);
+            for (const r of ok) next.set(r.id, r.thumb);
+            return next;
+          });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pickedItems, pickedVisibleCount]);
 
   useEffect(() => {
     try {
@@ -508,18 +560,35 @@ export function SortView({
       etaSeconds: null,
     });
 
-    const nextItems: PickedSortItem[] = stats.images.files.map((file, idx) => {
+    const nextItems: PickedSortItem[] = [];
+    const INGEST_BATCH = 24;
+    const imgFiles = stats.images.files;
+    for (let idx = 0; idx < imgFiles.length; idx++) {
+      if (cancelLoadRef.current) break;
+      const file = imgFiles[idx];
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-      return {
+      nextItems.push({
         id: `img_${idx}_${file.name}`,
         name: file.name,
         relPath: rel,
         sourceKind: 'image',
         blob: file,
-      };
-    });
+      });
+      if ((idx + 1) % INGEST_BATCH === 0 || idx === imgFiles.length - 1) {
+        const elapsed = (performance.now() - startMs) / 1000;
+        const rate = elapsed > 0.05 ? (idx + 1) / elapsed : 0;
+        setLoadProgress({
+          label: 'Loading files',
+          message: `Queued ${idx + 1} of ${totalToLoad} file(s)...`,
+          done: idx + 1,
+          total: totalToLoad,
+          etaSeconds: rate > 0 ? Math.max(0, (totalToLoad - (idx + 1)) / rate) : null,
+        });
+        await new Promise<void>((r) => window.setTimeout(r, 0));
+      }
+    }
 
-    let loadedCount = stats.images.files.length;
+    let loadedCount = nextItems.length;
     if (stats.pdfs.files.length > 0) {
       try {
         for (let pIdx = 0; pIdx < stats.pdfs.files.length; pIdx++) {
@@ -1131,11 +1200,15 @@ export function SortView({
       };
       const remainingReview = (activeBrowserRun.result.review_faces ?? []).filter((f) => !assignedIds.has(f.face_id));
       const remainingReviewPaths = Array.from(new Set(remainingReview.map((f) => f.photo_path)));
+      const remainingOthers = (activeBrowserRun.result.others_faces ?? []).filter((f) => !assignedIds.has(f.face_id));
+      const remainingOthersPaths = Array.from(new Set(remainingOthers.map((f) => f.photo_path)));
       applyBrowserMutation(
-        `Create "${newCluster.name}" from ${accepted.length} Review face(s)`,
+        `Create "${newCluster.name}" from ${accepted.length} face(s)`,
         {
           ...activeBrowserRun.result,
           clusters: [...activeBrowserRun.result.clusters, newCluster],
+          others_faces: remainingOthers,
+          others_paths: remainingOthersPaths,
           review_faces: remainingReview,
           review_paths: remainingReviewPaths,
         },
@@ -1182,23 +1255,27 @@ export function SortView({
 
     const remainingReview = (activeBrowserRun.result.review_faces ?? []).filter((f) => !assignedIds.has(f.face_id));
     const remainingReviewPaths = Array.from(new Set(remainingReview.map((f) => f.photo_path)));
+    const remainingOthers = (activeBrowserRun.result.others_faces ?? []).filter((f) => !assignedIds.has(f.face_id));
+    const remainingOthersPaths = Array.from(new Set(remainingOthers.map((f) => f.photo_path)));
     const updatedClusters = activeBrowserRun.result.clusters.map((c) =>
       c.cluster_id === targetClusterId
         ? { ...c, face_ids: Array.from(new Set([...c.face_ids, ...addedIds])) }
         : c
     );
     applyBrowserMutation(
-      `Assign ${addedIds.length} Review face(s) to ${targetCluster.name}`,
+      `Assign ${addedIds.length} face(s) to ${targetCluster.name}`,
       {
         ...activeBrowserRun.result,
         clusters: updatedClusters,
+        others_faces: remainingOthers,
+        others_paths: remainingOthersPaths,
         review_faces: remainingReview,
         review_paths: remainingReviewPaths,
       },
       prevConstraints
     );
     setNotice(
-      `Assigned ${addedIds.length} Review face(s) to "${targetCluster.name}"` +
+      `Assigned ${addedIds.length} face(s) to "${targetCluster.name}"` +
         (skippedSamePhoto > 0 ? ` (${skippedSamePhoto} skipped for same-photo safety)` : '') +
         ' and remembered.'
     );
@@ -1341,6 +1418,11 @@ export function SortView({
       }
       if (groupPhotoIds.size > 0) {
         await addFromList('Group photos', Array.from(groupPhotoIds));
+      }
+      const othersIds = (activeResult.others_paths ?? Array.from(new Set((activeResult.others_faces ?? []).map((f) => f.photo_path))))
+        .filter((p) => !groupPhotoIds.has(p));
+      if (othersIds.length > 0) {
+        await addFromList('Others', othersIds);
       }
       const reviewIds = (activeResult.review_paths ?? Array.from(new Set(activeResult.review_faces.map((f) => f.photo_path))))
         .filter((p) => !groupPhotoIds.has(p));
@@ -1555,7 +1637,7 @@ export function SortView({
       <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
         <div className="max-w-2xl">
           <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
-            01 / Sort Photos &amp; PDFs
+            Sort Photos &amp; PDFs
           </p>
           <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
             Sort every photo by person, right in your browser.
@@ -1606,7 +1688,7 @@ export function SortView({
 
       {/* Resume unfinished sort after reload */}
       {pendingJob && !isWorking && pendingJob.completedIds.length < pendingJob.total && (
-        <div className="fn-card p-4 border-l-2 border-[var(--fn-accent)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="fn-card p-4 border border-[var(--fn-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-xs space-y-0.5">
             <p className="font-medium text-sm">Unfinished sort saved</p>
             <p className="text-[var(--fn-muted)] tabular-nums">
@@ -1993,7 +2075,7 @@ export function SortView({
 
           {/* Live Preview: current photo with face boxes + clickable person cards + Pause/Cancel */}
           {isWorking && (livePhoto || (partialRun && partialRun.result.clusters.length > 0)) && (
-            <div className="fn-card p-5 space-y-4 border-l-2 border-[var(--fn-accent)]">
+            <div className="fn-card p-5 space-y-4 border border-[var(--fn-border)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-accent)]">
@@ -2189,9 +2271,9 @@ export function SortView({
                     >
                       <div className="aspect-square w-full overflow-hidden">
                         <ProgressiveThumb
-                          blob={p.blob}
+                          blob={pickedThumbs.get(p.id) ?? p.blob}
                           name={p.name}
-                          mimeType={p.blob.type}
+                          mimeType={pickedThumbs.has(p.id) ? 'image/jpeg' : p.blob.type}
                           compact
                         />
                       </div>
@@ -2224,7 +2306,7 @@ export function SortView({
           )}
 
           {error && (
-            <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3">
+            <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[var(--fn-accent)] px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3">
               <span>{error}</span>
               {checkedItems.length > 0 && (
                 <button
@@ -2241,7 +2323,7 @@ export function SortView({
             </div>
           )}
           {notice && (
-            <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-4 py-3 text-sm">
+            <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[#2E7D4F] px-4 py-3 text-sm">
               {notice}
             </div>
           )}
@@ -2284,7 +2366,7 @@ export function SortView({
             {activeResult &&
               typeof activeResult.match_threshold === 'number' &&
               Math.abs(activeResult.match_threshold - matchThreshold) > 0.001 && (
-                <div className="border-l-2 border-amber-500 bg-[var(--fn-surface)] px-3 py-2 text-[11px] text-[var(--fn-muted)] tabular-nums">
+                <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] px-3 py-2 text-[11px] text-[var(--fn-muted)] tabular-nums">
                   Current groups were made at <span className="font-medium text-[var(--fn-ink)]">{activeResult.match_threshold.toFixed(2)}</span>. Slider stays at{' '}
                   <span className="font-medium text-[var(--fn-ink)]">{matchThreshold.toFixed(2)}</span> — tap Apply to regroup.
                 </div>
@@ -2569,7 +2651,8 @@ export function SortView({
                 {activeResult.clusters.length} people across {activeResult.total_images_scanned} items
               </h2>
               <p className="text-xs text-[var(--fn-muted)] mt-1 tabular-nums">
-                Group photos: {groupPhotoIds.size} · Review:{' '}
+                Group photos: {groupPhotoIds.size} · Others:{' '}
+                {activeResult.others_paths?.length ?? activeResult.others_faces?.length ?? 0} · Review:{' '}
                 {activeResult.review_paths?.length ?? activeResult.review_faces.length} · No Face:{' '}
                 {activeResult.no_face_paths.length} · Unreadable: {activeResult.unreadable_files.length}
                 {typeof activeResult.images_per_sec === 'number' && activeResult.images_per_sec > 0
@@ -2646,7 +2729,7 @@ export function SortView({
 
           {/* Suggested Split-Group Merges */}
           {showSuggestedMerges && activeBrowserRun && suggestedMerges.length > 0 && (
-            <div className="fn-card p-4 space-y-3 border-l-2 border-[var(--fn-accent)]">
+            <div className="fn-card p-4 space-y-3 border border-[var(--fn-border)]">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1 min-w-0 flex-1">
                   <p className="text-xs font-medium">
@@ -2785,7 +2868,7 @@ export function SortView({
 
           {/* Wrong-Match Check Report */}
           {suspiciousFlags && (
-            <div className="fn-card p-4 space-y-3 border-l-2 border-[var(--fn-accent)]">
+            <div className="fn-card p-4 space-y-3 border border-[var(--fn-border)]">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium">
                   {suspiciousFlags.length === 0
@@ -2935,7 +3018,7 @@ export function SortView({
 
           {/* Uncertain assigned matches panel (when Review is toggled open) */}
           {showReviewScreen && activeBrowserRun && reviewUncertainFlags.length > 0 && (
-            <div className="fn-card p-4 space-y-3 border-l-2 border-[var(--fn-accent)]">
+            <div className="fn-card p-4 space-y-3 border border-[var(--fn-border)]">
               <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)]">
                 Uncertain assigned matches ({reviewUncertainFlags.length})
               </p>
@@ -2994,7 +3077,7 @@ export function SortView({
           )}
 
           {unreadableGroups.length > 0 && (
-            <div className="fn-card p-4 text-xs space-y-3 border-l-2 border-[var(--fn-accent)]">
+            <div className="fn-card p-4 text-xs space-y-3 border border-[var(--fn-border)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="font-medium text-[var(--fn-accent)]">
                   Unreadable files ({activeResult.unreadable_files.length} across {unreadableGroups.length}{' '}
@@ -3134,7 +3217,7 @@ export function SortView({
               </div>
 
               {hasSamePhotoConflict && (
-                <div className="border-l-2 border-amber-500 bg-[var(--fn-surface)] px-3 py-2 text-xs">
+                <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] px-3 py-2 text-xs">
                   These groups share {sharedPhotos.length} photo{sharedPhotos.length === 1 ? '' : 's'} (highlighted). Two faces from the same photo cannot be the same person, so merging is blocked.
                 </div>
               )}

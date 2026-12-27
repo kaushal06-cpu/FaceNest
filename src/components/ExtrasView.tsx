@@ -86,7 +86,7 @@ export function ExtrasView({
   onOpenVideoTab,
 }: ExtrasViewProps) {
   const [selfieFile, setSelfieFile] = useState<File | null>(null);
-  const [selfieThreshold, setSelfieThreshold] = useState(0.45);
+  const [selfieThreshold, setSelfieThreshold] = useState(0.34);
   const [searchingSelfie, setSearchingSelfie] = useState(false);
   const [selfieMatches, setSelfieMatches] = useState<SelfieSearchMatch[]>([]);
   const [selfieMatchedPeople, setSelfieMatchedPeople] = useState<
@@ -878,7 +878,7 @@ export function ExtrasView({
       <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="max-w-2xl">
           <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
-            05 / Tools &amp; Extras
+            Tools &amp; Extras
           </p>
           <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
             Find, clean, print, and curate.
@@ -945,12 +945,12 @@ export function ExtrasView({
       </section>
 
       {error && (
-        <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm">
+        <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[var(--fn-accent)] px-4 py-3 text-sm">
           {error}
         </div>
       )}
       {notice && (
-        <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-4 py-3 text-sm">
+        <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[#2E7D4F] px-4 py-3 text-sm">
           {notice}
         </div>
       )}
@@ -1494,7 +1494,7 @@ export function ExtrasView({
                       <div
                         key={c.cluster_id}
                         className={`flex items-center gap-2.5 p-2.5 text-xs ${
-                          isSelected ? 'bg-[var(--fn-card)] border-l-2 border-[var(--fn-accent)]' : ''
+                          isSelected ? 'bg-[var(--fn-card)] ring-1 ring-inset ring-[var(--fn-accent)]' : ''
                         }`}
                       >
                         <button

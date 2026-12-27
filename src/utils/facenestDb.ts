@@ -119,12 +119,62 @@ export interface SortDraftRecord {
   fastMode: boolean;
   highAccuracy?: boolean;
   crowdMode?: boolean;
+  speedProfile?: 'responsive' | 'fast';
+  preferWebGpu?: boolean;
   retryCloseup: boolean;
   includeGroupInPersonZip: boolean;
   keepLocalCopy?: boolean;
   checkedIds: string[];
   items: DraftSortItem[];
   pendingJob?: SortJobCheckpointPayload | null;
+}
+
+export interface FindPeopleDraftRecord {
+  id: 'find_draft';
+  updatedAt: number;
+  crowdTilesEnabled: boolean;
+  videoFps: number;
+  speedProfile: 'responsive' | 'fast';
+  confidentThreshold: number;
+  includePossibleInExport: boolean;
+  people: Array<{
+    id: string;
+    name: string;
+    referenceCount: number;
+    faceCount: number;
+    previewDataUrl?: string;
+    embeddings: number[][];
+  }>;
+  queuedFileMetas: Array<{
+    id: string;
+    name: string;
+    kind: 'image' | 'pdf' | 'video';
+    sizeBytes: number;
+  }>;
+  scannedSources: Array<{
+    id: string;
+    fileKey: string;
+    fileName: string;
+    kind: 'image' | 'pdf' | 'video';
+    pageNumber?: number;
+    timestampSeconds?: number;
+    label: string;
+    width: number;
+    height: number;
+    thumbDataUrl?: string;
+    faces: Array<{
+      faceId: string;
+      bboxNorm: [number, number, number, number];
+      detScore: number;
+      blurScore: number;
+      faceSizePx: number;
+      embedding: number[];
+    }>;
+  }>;
+  matchOverrides: Array<[string, { status: 'confirmed' | 'rejected' | 'manual'; personId: string; autoMatched: boolean }]>;
+  completedIds: string[];
+  isComplete: boolean;
+  totalFiles: number;
 }
 
 export interface SortJobCheckpointPayload {
@@ -210,9 +260,35 @@ export interface StudioDraftRecord {
   photos: Array<{ id: string; name: string; mime: string; blob: Blob }>;
 }
 
+export interface FindPeopleHistoryPayload {
+  people: Array<{
+    id: string;
+    name: string;
+    referenceCount: number;
+    faceCount: number;
+    previewDataUrl?: string;
+  }>;
+  totalSources: number;
+  totalFiles: number;
+  matchedCount: number;
+  possibleCount: number;
+  confidentThreshold: number;
+  matches: Array<{
+    sourceId: string;
+    label: string;
+    fileName: string;
+    kind: 'image' | 'pdf' | 'video';
+    personId: string;
+    personName: string;
+    score: number;
+    tier: 'confident' | 'possible';
+    thumbDataUrl?: string;
+  }>;
+}
+
 export interface MediaHistoryRecord {
   id: string;
-  kind: 'video-extract' | 'studio-export';
+  kind: 'video-extract' | 'studio-export' | 'find-people';
   title: string;
   createdAt: number;
   sizeBytes: number;
@@ -232,6 +308,7 @@ export interface MediaHistoryRecord {
     name: string;
     sizeBytes: number;
   }>;
+  findPayload?: FindPeopleHistoryPayload;
 }
 
 export interface StorageEstimateInfo {
@@ -421,7 +498,8 @@ export type AnyDraftRecord =
   | VideoDraftRecord
   | SortJobCheckpointRecord
   | ExtrasDraftRecord
-  | StudioDraftRecord;
+  | StudioDraftRecord
+  | FindPeopleDraftRecord;
 
 export async function saveDraftRecord(record: AnyDraftRecord): Promise<void> {
   const db = await openDb();

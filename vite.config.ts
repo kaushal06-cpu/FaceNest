@@ -334,7 +334,7 @@ export default defineConfig(() => {
       host: '0.0.0.0',
       port: 3000,
       allowedHosts: true,
-      ...(process.env.VITE_COOP_COEP === '1'
+      ...(process.env.VITE_COOP_COEP !== '0'
         ? {
             headers: {
               'Cross-Origin-Opener-Policy': 'same-origin',
@@ -352,7 +352,7 @@ export default defineConfig(() => {
     preview: {
       host: '0.0.0.0',
       port: 4173,
-      ...(process.env.VITE_COOP_COEP === '1'
+      ...(process.env.VITE_COOP_COEP !== '0'
         ? {
             headers: {
               'Cross-Origin-Opener-Policy': 'same-origin',

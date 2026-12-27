@@ -267,9 +267,9 @@ test('crowd tiled detection remaps and deduplicates 100, 500, and 1200 synthetic
   }
 });
 
-test('royaltyFreeTracks provides 30 CC0 tracks backed by real MP3 files on disk', async () => {
+test('royaltyFreeTracks provides 40 CC0 tracks backed by real MP3 files on disk', async () => {
   const { ROYALTY_FREE_TRACKS, filterRoyaltyFreeTracks } = await import('../data/royaltyFreeTracks');
-  assert.equal(ROYALTY_FREE_TRACKS.length, 30);
+  assert.equal(ROYALTY_FREE_TRACKS.length, 40);
   const ids = new Set<string>();
   for (const t of ROYALTY_FREE_TRACKS) {
     assert.ok(!ids.has(t.id), `duplicate track id ${t.id}`);
@@ -282,8 +282,9 @@ test('royaltyFreeTracks provides 30 CC0 tracks backed by real MP3 files on disk'
     assert.ok(existsSync(diskPath), `missing audio file on disk: ${diskPath}`);
     assert.ok(statSync(diskPath).size > 10_000, `audio file too small: ${diskPath}`);
   }
-  assert.equal(filterRoyaltyFreeTracks('', 'All').length, 30);
+  assert.equal(filterRoyaltyFreeTracks('', 'All').length, 40);
   assert.ok(filterRoyaltyFreeTracks('piano', 'All').some((t) => t.id === 'candlelight_piano'));
+  assert.ok(filterRoyaltyFreeTracks('harp', 'All').some((t) => t.id === 'still_water_harp'));
   assert.ok(filterRoyaltyFreeTracks('', 'Calm').every((t) => t.category === 'Calm'));
   assert.equal(filterRoyaltyFreeTracks('nonexistent-xyz-query', 'All').length, 0);
 });

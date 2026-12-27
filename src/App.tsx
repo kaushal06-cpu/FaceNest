@@ -89,9 +89,10 @@ export default function App() {
   }, [activeRunId]);
   const [undoDepth, setUndoDepth] = useState(0);
 
-  // Reopen triggers for Video extraction sessions & Studio exports stored in History
+  // Reopen triggers for Video extraction sessions, Studio exports & Find My People runs stored in History
   const [reopenVideoEntry, setReopenVideoEntry] = useState<MediaHistoryRecord | null>(null);
   const [reopenStudioEntry, setReopenStudioEntry] = useState<MediaHistoryRecord | null>(null);
+  const [reopenFindEntry, setReopenFindEntry] = useState<MediaHistoryRecord | null>(null);
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
   const [pullDistance, setPullDistance] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -347,7 +348,11 @@ export default function App() {
         </div>
 
         <div className={activeTab === 'find' ? '' : 'hidden'} aria-hidden={activeTab !== 'find'}>
-          <FindPeopleView />
+          <FindPeopleView
+            reopenEntry={reopenFindEntry}
+            onReopenConsumed={() => setReopenFindEntry(null)}
+            onSavedToHistory={bumpHistory}
+          />
         </div>
 
         <div className={activeTab === 'video' ? '' : 'hidden'} aria-hidden={activeTab !== 'video'}>
@@ -405,6 +410,16 @@ export default function App() {
               setActiveTab('studio');
               try {
                 localStorage.setItem('facenest_tab', 'studio');
+              } catch {
+                // ignore
+              }
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onReopenFindHistory={(entry) => {
+              setReopenFindEntry(entry);
+              setActiveTab('find');
+              try {
+                localStorage.setItem('facenest_tab', 'find');
               } catch {
                 // ignore
               }

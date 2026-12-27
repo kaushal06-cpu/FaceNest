@@ -171,7 +171,7 @@ const ASSET_STRATEGIES: Array<{ pattern: RegExp; cacheName: string; strategy: Ca
     strategy: new CacheFirst({
       cacheName: 'facenest-offline-audio-v2',
       plugins: [
-        new ExpirationPlugin({ maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 }),
+        new ExpirationPlugin({ maxEntries: 60, maxAgeSeconds: 60 * 60 * 24 * 365 }),
         new CacheableResponsePlugin({ statuses: [200] }),
       ],
     }),

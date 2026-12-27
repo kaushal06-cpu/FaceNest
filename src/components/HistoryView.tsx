@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Cloud, CloudOff, Download, Film, HardDrive, LogIn, LogOut, Pencil, RefreshCw, Trash2, UploadCloud, Video } from 'lucide-react';
+import { Cloud, CloudOff, Download, Film, HardDrive, LogIn, LogOut, Pencil, RefreshCw, Search, Trash2, UploadCloud, Video } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
 import {
   backupRunToCloud,
@@ -54,6 +54,7 @@ interface HistoryViewProps {
   onReopenRun: (result: EngineImportResult, runId: string, undoDepth: number) => void;
   onReopenVideoHistory?: (entry: MediaHistoryRecord) => void;
   onReopenStudioHistory?: (entry: MediaHistoryRecord) => void;
+  onReopenFindHistory?: (entry: MediaHistoryRecord) => void;
   onAllDataCleared: () => void;
 }
 
@@ -64,6 +65,7 @@ export function HistoryView({
   onReopenRun,
   onReopenVideoHistory,
   onReopenStudioHistory,
+  onReopenFindHistory,
   onAllDataCleared,
 }: HistoryViewProps) {
   const [browserRuns, setBrowserRuns] = useState<StoredBrowserRunSummary[]>([]);
@@ -310,6 +312,8 @@ export function HistoryView({
       onReopenVideoHistory?.(entry);
     } else if (entry.kind === 'studio-export') {
       onReopenStudioHistory?.(entry);
+    } else if (entry.kind === 'find-people') {
+      onReopenFindHistory?.(entry);
     }
   };
 
@@ -353,6 +357,13 @@ export function HistoryView({
     }
     if (groupPhotoIds.size > 0) {
       await addFolder('Group photos', Array.from(groupPhotoIds));
+    }
+    const othersIds = (
+      full.result.others_paths ??
+      Array.from(new Set((full.result.others_faces ?? []).map((f) => f.photo_path)))
+    ).filter((p) => !groupPhotoIds.has(p));
+    if (othersIds.length > 0) {
+      await addFolder('Others', othersIds);
     }
     const reviewIds = (
       full.result.review_paths ??
@@ -410,6 +421,21 @@ export function HistoryView({
           ? `Downloaded first ${maxBatch} frames as ${base}_frames.zip. Reopen in Video to download later batches.`
           : `Downloaded ${entries.length} frames as ${base}_frames.zip.`
       );
+      return;
+    }
+
+    if (entry.kind === 'find-people' && entry.findPayload) {
+      const lines = ['Person,File,Source,Label,Tier,Score'];
+      const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+      for (const m of entry.findPayload.matches) {
+        lines.push(
+          [esc(m.personName), esc(m.fileName), esc(m.kind), esc(m.label), esc(m.tier), m.score.toFixed(4)].join(',')
+        );
+      }
+      const csvBlob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+      const base = sanitizeFilename(entry.title, 'find_people');
+      triggerBlobDownload(csvBlob, `${base}_matches.csv`);
+      setNotice(`Downloaded ${entry.findPayload.matches.length} Find People match row(s) as CSV.`);
     }
   };
 
@@ -438,7 +464,7 @@ export function HistoryView({
       <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="max-w-2xl">
           <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
-            04 / History
+            History
           </p>
           <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
             Every past run, saved right in your browser.
@@ -639,12 +665,12 @@ export function HistoryView({
       </section>
 
       {error && (
-        <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm">
+        <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[var(--fn-accent)] px-4 py-3 text-sm">
           {error}
         </div>
       )}
       {notice && (
-        <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-4 py-3 text-sm">
+        <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[#2E7D4F] px-4 py-3 text-sm">
           {notice}
         </div>
       )}
@@ -819,13 +845,14 @@ export function HistoryView({
       {mediaHistory.length > 0 && (
         <section className="space-y-3">
           <h2 className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
-            Video extractions &amp; Studio exports ({mediaHistory.length})
+            Find People, Video &amp; Studio ({mediaHistory.length})
           </h2>
           <div className="divide-y divide-[var(--fn-border)] border-t border-b border-[var(--fn-border)]">
             {mediaHistory.map((item) => {
               const dateStr = new Date(item.createdAt).toLocaleString();
               const isEditing = editingId === item.id && editingKind === 'media';
               const isVideoExtract = item.kind === 'video-extract';
+              const isFindPeople = item.kind === 'find-people';
               return (
                 <article
                   key={item.id}
@@ -839,6 +866,8 @@ export function HistoryView({
                         mimeType="image/jpeg"
                         compact
                       />
+                    ) : isFindPeople ? (
+                      <Search className="w-5 h-5 text-[var(--fn-muted)]" />
                     ) : isVideoExtract ? (
                       <Film className="w-5 h-5 text-[var(--fn-muted)]" />
                     ) : (
@@ -849,7 +878,7 @@ export function HistoryView({
                   <div className="flex-1 min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)]">
                       <span className="text-[var(--fn-accent)] font-medium">
-                        {isVideoExtract ? 'Video frames' : 'Studio export'}
+                        {isFindPeople ? 'Find People' : isVideoExtract ? 'Video frames' : 'Studio export'}
                       </span>
                       <span>·</span>
                       <span className="tabular-nums">{dateStr}</span>
@@ -890,10 +919,9 @@ export function HistoryView({
                     )}
 
                     <p className="text-xs text-[var(--fn-muted)] tabular-nums">
-                      {item.resolution} · {formatDuration(item.durationSeconds)}
-                      {isVideoExtract && item.frameCount
-                        ? ` · ${item.frameCount.toLocaleString()} frames`
-                        : ''}
+                      {isFindPeople && item.findPayload
+                        ? `${item.findPayload.people.length} people · ${item.findPayload.matchedCount} confident · ${item.findPayload.possibleCount} possible · ${item.findPayload.totalSources} items scanned`
+                        : `${item.resolution} · ${formatDuration(item.durationSeconds)}${isVideoExtract && item.frameCount ? ` · ${item.frameCount.toLocaleString()} frames` : ''}`}
                     </p>
                   </div>
 
@@ -903,7 +931,7 @@ export function HistoryView({
                       onClick={() => void handleReopenMedia(item.id)}
                       className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer"
                     >
-                      {isVideoExtract ? 'Reopen in Video' : 'Reopen in Studio'}
+                      {isFindPeople ? 'Reopen in Find People' : isVideoExtract ? 'Reopen in Video' : 'Reopen in Studio'}
                     </button>
                     <button
                       type="button"
@@ -923,7 +951,7 @@ export function HistoryView({
                       onClick={() => void handleDownloadMedia(item)}
                       className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] cursor-pointer"
                       aria-label={`Download ${item.title}`}
-                      title={isVideoExtract ? 'Download frames ZIP' : 'Download video'}
+                      title={isFindPeople ? 'Download matches CSV' : isVideoExtract ? 'Download frames ZIP' : 'Download video'}
                     >
                       <Download className="w-3.5 h-3.5" />
                     </button>

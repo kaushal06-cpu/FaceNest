@@ -691,6 +691,64 @@ export function autoMergeConfidentSplits(
 }
 
 /**
+ * Routes unnamed one-off background faces (single-face clusters appearing in multi-face/crowd photos
+ * or with small background face sizes) into the "Others" bucket so the main People view stays focused
+ * on recurring people and clear solo portraits, while uncertain/blurry faces remain in "Review".
+ */
+export function separateOthersFromClusters(
+  clusters: EnginePersonCluster[],
+  allFaces: EngineFaceObservation[],
+  options?: { minSoloPortraitPx?: number }
+): { clusters: EnginePersonCluster[]; others: EngineFaceObservation[] } {
+  if (clusters.length === 0 || allFaces.length === 0) {
+    return { clusters, others: [] };
+  }
+  const minSoloPortraitPx = options?.minSoloPortraitPx ?? 85;
+  const faceById = new Map<string, EngineFaceObservation>();
+  const facesPerPhoto = new Map<string, number>();
+  for (const f of allFaces) {
+    faceById.set(f.face_id, f);
+    if (f.photo_path) {
+      facesPerPhoto.set(f.photo_path, (facesPerPhoto.get(f.photo_path) ?? 0) + 1);
+    }
+  }
+
+  const kept: EnginePersonCluster[] = [];
+  const others: EngineFaceObservation[] = [];
+
+  for (const c of clusters) {
+    if (c.is_named || c.face_ids.length >= 2) {
+      kept.push(c);
+      continue;
+    }
+    const face = c.face_ids.length === 1 ? faceById.get(c.face_ids[0]) : undefined;
+    if (!face) {
+      kept.push(c);
+      continue;
+    }
+    const photoFaceCount = face.photo_path ? (facesPerPhoto.get(face.photo_path) ?? 1) : 1;
+    const isBackgroundOneOff = photoFaceCount >= 2 || face.face_size_px < minSoloPortraitPx;
+    if (isBackgroundOneOff) {
+      others.push(face);
+    } else {
+      kept.push(c);
+    }
+  }
+
+  // Re-number unnamed clusters cleanly (Person 1, Person 2, ...) without disturbing named people.
+  let idx = 1;
+  const renumbered = kept.map((c) => {
+    if (c.is_named) return c;
+    const name = `Person ${idx}`;
+    const cluster_id = `person-${idx}`;
+    idx += 1;
+    return { ...c, cluster_id, name };
+  });
+
+  return { clusters: renumbered, others };
+}
+
+/**
  * Backwards-compatible alias delegating to order-independent average-link clustering.
  */
 export function clusterByCosine(

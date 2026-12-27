@@ -133,7 +133,7 @@ export function VideoExtractView({
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
 
   // Separate face sorting state
-  const [sortThreshold, setSortThreshold] = useState(0.45);
+  const [sortThreshold, setSortThreshold] = useState(0.34);
   const [sortProgress, setSortProgress] = useState<BrowserSortProgress | null>(null);
   const [sorting, setSorting] = useState(false);
 
@@ -1080,7 +1080,7 @@ export function VideoExtractView({
 
       <section className="pb-7 border-b border-[var(--fn-border)] max-w-2xl">
         <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
-          02 / Video Frames
+          Video Frames
         </p>
         <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
           Extract frames from 0s to the end, right in your browser.
@@ -1091,7 +1091,7 @@ export function VideoExtractView({
       </section>
 
       {canResumeSavedDraft && savedDraft && (
-        <section className="fn-card p-5 border-l-2 border-[var(--fn-accent)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <section className="fn-card p-5 border border-[var(--fn-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="space-y-1 text-xs">
             <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
               Saved progress ready to resume
@@ -1431,12 +1431,12 @@ export function VideoExtractView({
         )}
 
         {storageWarning && (
-          <div className="border-l-2 border-amber-500 bg-[var(--fn-surface)] px-4 py-3 text-xs leading-relaxed">
+          <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] px-4 py-3 text-xs leading-relaxed">
             {storageWarning}
           </div>
         )}
         {error && (
-          <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[var(--fn-accent)] px-4 py-3 text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <span>{error}</span>
             <button
               type="button"
@@ -1448,7 +1448,7 @@ export function VideoExtractView({
           </div>
         )}
         {notice && (
-          <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-4 py-3 text-sm">
+          <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[#2E7D4F] px-4 py-3 text-sm">
             {notice}
           </div>
         )}

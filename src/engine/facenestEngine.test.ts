@@ -323,56 +323,36 @@ test('computeRecommendedWorkers supports fast and responsive speed profiles', as
   assert.equal(computeRecommendedWorkers({ hardwareConcurrency: 4, deviceMemoryGb: 4, hasWebGpu: false, highAccuracy: false, speedProfile: 'responsive' }), 1);
 });
 
-test('computeWorkerAndThreadPlan prevents thread oversubscription and leaves cores free in responsive mode', async () => {
+test('computeWorkerAndThreadPlan strictly keeps workers x threads below hardwareConcurrency', async () => {
   const { computeWorkerAndThreadPlan } = await import('../utils/browserFaceClient');
-  // PC 8-core 8GB isolated: fast uses 4w x 2t = 8t (never 4w x 4t = 16t!)
-  const pcFast = computeWorkerAndThreadPlan({
-    hardwareConcurrency: 8,
-    deviceMemoryGb: 8,
+  // Check across all common phone and PC core counts (2..16) in both profiles
+  for (const cores of [2, 4, 6, 8, 12, 16]) {
+    for (const profile of ['fast', 'responsive'] as const) {
+      const plan = computeWorkerAndThreadPlan({
+        hardwareConcurrency: cores,
+        deviceMemoryGb: 8,
+        hasWebGpu: false,
+        highAccuracy: false,
+        speedProfile: profile,
+        crossOriginIsolated: true,
+      });
+      assert.equal(plan.workers * plan.threadsPerWorker, plan.totalThreads);
+      assert.ok(
+        plan.totalThreads < cores,
+        `Expected totalThreads (${plan.totalThreads}) < cores (${cores}) for profile=${profile}`
+      );
+    }
+  }
+  // Single-core fallback keeps 1 worker x 1 thread
+  const single = computeWorkerAndThreadPlan({
+    hardwareConcurrency: 1,
+    deviceMemoryGb: 2,
     hasWebGpu: false,
     highAccuracy: false,
     speedProfile: 'fast',
     crossOriginIsolated: true,
   });
-  assert.equal(pcFast.workers, 4);
-  assert.equal(pcFast.threadsPerWorker, 2);
-  assert.ok(pcFast.totalThreads <= 8);
-
-  // PC 8-core 8GB isolated: responsive leaves cores free
-  const pcResp = computeWorkerAndThreadPlan({
-    hardwareConcurrency: 8,
-    deviceMemoryGb: 8,
-    hasWebGpu: false,
-    highAccuracy: false,
-    speedProfile: 'responsive',
-    crossOriginIsolated: true,
-  });
-  assert.equal(pcResp.workers, 2);
-  assert.ok(pcResp.totalThreads < 8);
-
-  // PC 16-core 16GB isolated: fast uses 4w x 4t = 16t
-  const pc16Fast = computeWorkerAndThreadPlan({
-    hardwareConcurrency: 16,
-    deviceMemoryGb: 16,
-    hasWebGpu: false,
-    highAccuracy: false,
-    speedProfile: 'fast',
-    crossOriginIsolated: true,
-  });
-  assert.equal(pc16Fast.workers, 4);
-  assert.equal(pc16Fast.threadsPerWorker, 4);
-  assert.equal(pc16Fast.totalThreads, 16);
-
-  // Phone 6-core 4GB (e.g. iPhone/Android mid-range) isolated: no oversubscription
-  const phoneFast = computeWorkerAndThreadPlan({
-    hardwareConcurrency: 6,
-    deviceMemoryGb: 4,
-    hasWebGpu: false,
-    highAccuracy: false,
-    speedProfile: 'fast',
-    crossOriginIsolated: true,
-  });
-  assert.ok(phoneFast.totalThreads <= 6);
+  assert.equal(single.totalThreads, 1);
 
   // Non-isolated fallback keeps threadsPerWorker = 1
   const noCoi = computeWorkerAndThreadPlan({
@@ -696,3 +676,60 @@ test('clusterByAverageLink Stage 2 keeps very blurry borderline faces in Review 
   assert.ok(p1.face_ids.includes('vblur_strong'), 'Very blurry face at 0.42 should join Person 1');
   assert.ok(res.review.some((f) => f.face_id === 'vblur_border'));
 });
+
+test('separateOthersFromClusters moves one-off background faces to Others while keeping recurring people and clear solo portraits', async () => {
+  const { separateOthersFromClusters } = await import('./facenestEngine');
+  const allFaces: EngineFaceObservation[] = [
+    { face_id: 'p1_a', photo_path: '/group.jpg', bbox: [0, 0, 120, 120], det_score: 0.95, blur_score: 180, face_size_px: 120, embedding: basis(0) },
+    { face_id: 'p1_b', photo_path: '/solo1.jpg', bbox: [0, 0, 120, 120], det_score: 0.94, blur_score: 175, face_size_px: 118, embedding: basis(0) },
+    // One-off background face inside a multi-face photo -> Others
+    { face_id: 'bg_one', photo_path: '/group.jpg', bbox: [200, 0, 290, 90], det_score: 0.9, blur_score: 140, face_size_px: 90, embedding: basis(1) },
+    // Small one-off distant face -> Others
+    { face_id: 'small_one', photo_path: '/street.jpg', bbox: [0, 0, 55, 55], det_score: 0.88, blur_score: 110, face_size_px: 55, embedding: basis(2) },
+    // Large clear solo portrait -> kept as Person
+    { face_id: 'solo_clear', photo_path: '/portrait.jpg', bbox: [0, 0, 160, 160], det_score: 0.96, blur_score: 210, face_size_px: 160, embedding: basis(3) },
+    // Explicitly named singleton -> kept as Person
+    { face_id: 'named_one', photo_path: '/named.jpg', bbox: [0, 0, 60, 60], det_score: 0.9, blur_score: 140, face_size_px: 60, embedding: basis(4) },
+  ];
+  const clusters = [
+    { cluster_id: 'c1', name: 'Person 1', is_named: false, face_ids: ['p1_a', 'p1_b'], centroid: basis(0) },
+    { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['bg_one'], centroid: basis(1) },
+    { cluster_id: 'c3', name: 'Person 3', is_named: false, face_ids: ['small_one'], centroid: basis(2) },
+    { cluster_id: 'c4', name: 'Person 4', is_named: false, face_ids: ['solo_clear'], centroid: basis(3) },
+    { cluster_id: 'c5', name: 'Asha', is_named: true, face_ids: ['named_one'], centroid: basis(4) },
+  ];
+  const out = separateOthersFromClusters(clusters, allFaces);
+  assert.deepEqual(
+    out.others.map((f) => f.face_id).sort(),
+    ['bg_one', 'small_one']
+  );
+  assert.equal(out.clusters.length, 3);
+  assert.ok(out.clusters.some((c) => c.name === 'Asha' && c.is_named));
+  assert.ok(out.clusters.some((c) => c.face_ids.includes('solo_clear')));
+});
+
+test('resolveScanSettings handles all 16 combinations of scan toggles consistently', async () => {
+  const { resolveScanSettings } = await import('../utils/browserFaceClient');
+  for (const fastMode of [false, true]) {
+    for (const retryCloseup of [false, true]) {
+      for (const crowdMode of [false, true]) {
+        for (const speedProfile of ['responsive', 'fast'] as const) {
+          const s = resolveScanSettings({ fastMode, retryCloseup, crowdMode, speedProfile, isLowRamDevice: false });
+          assert.equal(s.fastMode, fastMode);
+          assert.equal(s.retryCloseup, retryCloseup);
+          assert.equal(s.crowdMode, crowdMode);
+          assert.equal(s.speedProfile, speedProfile);
+          if (crowdMode) {
+            assert.ok(s.inputSize >= 480, 'Crowd mode must keep detector resolution >= 480');
+            assert.ok(s.decodeMaxSide >= 1400, 'Crowd mode must keep decode size >= 1400 for tiling');
+            assert.equal(s.detScoreThreshold, 0.38);
+          } else if (fastMode) {
+            assert.equal(s.inputSize, 320);
+            assert.equal(s.decodeMaxSide, 640);
+          }
+        }
+      }
+    }
+  }
+});
+

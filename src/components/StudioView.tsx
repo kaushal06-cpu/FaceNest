@@ -904,7 +904,7 @@ export function StudioView({
 
       <section className="pb-7 border-b border-[var(--fn-border)] max-w-2xl">
         <p className="text-[11px] uppercase tracking-[0.18em] text-[var(--fn-accent)] font-medium">
-          03 / Make Video
+          Make Video
         </p>
         <h1 className="fn-serif text-4xl sm:text-5xl font-medium tracking-tight mt-2 leading-[1.08]">
           Preview, reorder, add audio, then export.
@@ -916,7 +916,7 @@ export function StudioView({
 
       {/* Reopened / Freshly Exported Video Card — pinned at TOP so History reopen is immediately visible */}
       {result && (
-        <section className="fn-card p-5 border-l-2 border-[#2E7D4F] space-y-3">
+        <section className="fn-card p-5 border border-[var(--fn-border)] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="text-[11px] uppercase tracking-[0.15em] text-[#2E7D4F] font-medium">
@@ -1488,12 +1488,12 @@ export function StudioView({
           </div>
 
           {error && (
-            <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-3 py-2 text-xs">
+            <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[var(--fn-accent)] px-3 py-2 text-xs">
               {error}
             </div>
           )}
           {notice && (
-            <div className="border-l-2 border-[#2E7D4F] bg-[var(--fn-surface)] px-3 py-2 text-xs">
+            <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[#2E7D4F] px-3 py-2 text-xs">
               {notice}
             </div>
           )}
