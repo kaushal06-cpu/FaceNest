@@ -389,14 +389,19 @@ export function ExtrasView({
           setError('No clear face was detected in that selfie. Try a brighter, front-facing photo.');
           return;
         }
-        const queryEmb = res.faces[0].embedding;
+        const sortedFaces = [...res.faces].sort((a, b) => (b.face_size_px ?? 0) - (a.face_size_px ?? 0));
+        const queryEmb = sortedFaces[0].embedding;
+        const multiFaceNote =
+          sortedFaces.length > 1
+            ? ` (Found ${sortedFaces.length} faces in the selfie — matched the largest face.)`
+            : '';
         const matched = matchSelfieEmbedding(queryEmb, activeResult, selfieThreshold);
         setSelfieMatches(matched.matches);
         setSelfieMatchedPeople(matched.matchedClusters);
         setNotice(
           matched.usedFallback
-            ? `Searched ${clusters.length} person group(s) (summary match): found ${matched.matchedClusters.length} matching person(s) and ${matched.matches.length} photo(s).`
-            : `Searched ${clusters.length} people (${indexedFaceCount} indexed faces) with ${res.provider}: found ${matched.matches.length} matching photo(s).`
+            ? `Searched ${clusters.length} person group(s) (summary match): found ${matched.matchedClusters.length} matching person(s) and ${matched.matches.length} photo(s).${multiFaceNote}`
+            : `Searched ${clusters.length} people (${indexedFaceCount} indexed faces) with ${res.provider}: found ${matched.matches.length} matching photo(s).${multiFaceNote}`
         );
       } else if (backendOnline && activeRunId) {
         const res = await backendApi.selfieSearch(activeRunId, selfieFile, selfieThreshold);

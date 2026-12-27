@@ -64,6 +64,8 @@ export interface StoredBrowserRun {
   thumbnails: string[];
   /** Compact cropped face JPEG data URLs keyed by cluster_id for instant person cards on reload. */
   personThumbs?: Record<string, string>;
+  /** Status of the sort run; absent on legacy records (treated as 'completed'). */
+  runStatus?: 'completed' | 'cancelled' | 'interrupted';
 }
 
 export interface StoredBrowserRunSummary {
@@ -84,6 +86,7 @@ export interface StoredBrowserRunSummary {
   unreadableCount: number;
   storageBytes: number;
   thumbnails: string[];
+  runStatus?: 'completed' | 'cancelled' | 'interrupted';
 }
 
 export interface CachedFaceRecord {
@@ -426,8 +429,25 @@ export async function saveBrowserRun(run: StoredBrowserRun): Promise<void> {
   const tx = db.transaction(STORE_RUNS, 'readwrite');
   tx.objectStore(STORE_RUNS).put(run);
   await new Promise<void>((resolve, reject) => {
+    const formatErr = (raw: unknown): Error => {
+      const err = raw as { name?: string; message?: string; code?: number } | null;
+      if (
+        err?.name === 'QuotaExceededError' ||
+        err?.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+        err?.code === 22 ||
+        (typeof err?.message === 'string' && /quota|storage.*full/i.test(err.message))
+      ) {
+        return new Error(
+          'Could not save this run to History because device storage is full. Remove older runs in History to free space.'
+        );
+      }
+      return raw instanceof Error
+        ? raw
+        : new Error(err?.message || 'Failed to save run in browser storage.');
+    };
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('Failed to save run in browser storage.'));
+    tx.onerror = () => reject(formatErr(tx.error));
+    tx.onabort = () => reject(formatErr(tx.error));
   });
 }
 
@@ -461,6 +481,7 @@ export async function listBrowserRunSummaries(): Promise<StoredBrowserRunSummary
       unreadableCount: r.result.unreadable_files.length,
       storageBytes: r.items.reduce((acc, it) => acc + (it.blob?.size ?? it.sizeBytes ?? 0), 0),
       thumbnails: r.thumbnails ?? [],
+      runStatus: r.runStatus ?? 'completed',
     }))
     .sort((a, b) => b.createdAt - a.createdAt);
 }

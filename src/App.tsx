@@ -97,6 +97,7 @@ export default function App() {
   const [reopenStudioEntry, setReopenStudioEntry] = useState<MediaHistoryRecord | null>(null);
   const [reopenFindEntry, setReopenFindEntry] = useState<MediaHistoryRecord | null>(null);
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [pullDistance, setPullDistance] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const touchStartYRef = useRef<number | null>(null);
@@ -136,10 +137,14 @@ export default function App() {
     setActiveResult(updated.result);
     setActiveRunId(updated.id);
     setUndoDepth(updated.undoStack.length);
+    setStorageError(null);
     try {
       await saveBrowserRun(updated);
-    } catch {
-      // quota error surfaced by callers if needed
+      setHistoryRefreshToken((n) => n + 1);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not save changes to History.';
+      console.error('[FaceNest] saveBrowserRun failed:', err);
+      setStorageError(msg);
     }
   }, []);
 
@@ -150,11 +155,23 @@ export default function App() {
     setUndoDepth(0);
     setReopenVideoEntry(null);
     setReopenStudioEntry(null);
+    setStorageError(null);
+    try {
+      localStorage.removeItem('facenest_run');
+    } catch {
+      // ignore
+    }
     setHistoryRefreshToken((n) => n + 1);
   }, []);
 
   const bumpHistory = useCallback(() => {
     setHistoryRefreshToken((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    const onHistoryChanged = () => setHistoryRefreshToken((n) => n + 1);
+    window.addEventListener('facenest:history-changed', onHistoryChanged);
+    return () => window.removeEventListener('facenest:history-changed', onHistoryChanged);
   }, []);
 
   const toggleTheme = () => {
@@ -323,6 +340,18 @@ export default function App() {
 
       {/* All tabs stay mounted so switching tabs NEVER stops work or resets inputs */}
       <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-8 py-5 sm:py-12">
+        {storageError && (
+          <div className="mb-4 border border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)] px-4 py-3 text-sm flex items-center justify-between gap-3">
+            <span>{storageError}</span>
+            <button
+              type="button"
+              onClick={() => setStorageError(null)}
+              className="text-xs underline cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         <div className={activeTab === 'sort' ? '' : 'hidden'} aria-hidden={activeTab !== 'sort'}>
           <SortView
             health={health}

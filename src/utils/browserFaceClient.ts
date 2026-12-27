@@ -2021,6 +2021,46 @@ export async function runBrowserFaceSort(
   const elapsedSeconds = (baseElapsedMs + (performance.now() - startMs)) / 1000;
   if (cancelled) {
     await flushCheckpoint(true);
+    if (doneCount > 0) {
+      try {
+        const partialProviderLabel = `${activeProvider === 'WebGPU' ? 'Fast graphics mode' : 'On-device'} · cancelled`;
+        const partialResult = buildResultFromObservations(
+          runId,
+          options.sourceLabel,
+          allFaces,
+          noFacePaths,
+          unreadableFiles,
+          doneCount,
+          options.matchThreshold,
+          partialProviderLabel,
+          cacheHits,
+          elapsedSeconds
+        );
+        await saveBrowserRun({
+          id: runId,
+          name: `${options.runName || options.sourceLabel} (Cancelled)`,
+          runType: options.runType ?? 'photos',
+          sourceLabel: options.sourceLabel,
+          createdAt: Date.now(),
+          matchThreshold: options.matchThreshold,
+          provider: partialProviderLabel,
+          elapsedSeconds: Number(elapsedSeconds.toFixed(2)),
+          imagesPerSec: doneCount && elapsedSeconds > 0 ? Number((doneCount / elapsedSeconds).toFixed(2)) : 0,
+          cacheHits,
+          videoFps: options.videoFps,
+          result: partialResult,
+          undoStack: [],
+          items: [...storedItems],
+          thumbnails: [...thumbnails],
+          runStatus: 'cancelled',
+        });
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('facenest:history-changed'));
+        }
+      } catch (saveErr) {
+        console.error('[FaceNest] Could not save cancelled run to History:', saveErr);
+      }
+    }
     options.onProgress({
       status: 'cancelled',
       provider: activeProvider,
@@ -2100,6 +2140,7 @@ export async function runBrowserFaceSort(
     items: storedItems,
     thumbnails: finalThumbnails,
     personThumbs,
+    runStatus: 'completed',
   };
 
   await saveBrowserRun(runRecord);

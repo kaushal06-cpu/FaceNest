@@ -741,6 +741,14 @@ export function HistoryView({
                   <div className="flex-1 min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)]">
                       <span className="text-[var(--fn-accent)] font-medium">{run.runType}</span>
+                      {run.runStatus && run.runStatus !== 'completed' && (
+                        <>
+                          <span>·</span>
+                          <span className="text-amber-700 dark:text-amber-400 font-medium">
+                            {run.runStatus === 'cancelled' ? 'Cancelled (partial)' : 'Interrupted (partial)'}
+                          </span>
+                        </>
+                      )}
                       <span>·</span>
                       <span className="tabular-nums">{dateStr}</span>
                       <span>·</span>

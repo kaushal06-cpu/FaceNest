@@ -1199,6 +1199,7 @@ export function FindPeopleView({
       const extraCount = readyPeople.length > 3 ? ` +${readyPeople.length - 3}` : '';
       const historyThumbMemo = new Map<string, string>();
       const completedSourceIds: string[] = [];
+      const failedFiles: Array<{ name: string; reason: string }> = [];
       let lastHistorySaveMs = 0;
       let lastHistorySaveCount = 0;
       let maxScanPct = 0;
@@ -1418,8 +1419,11 @@ export function FindPeopleView({
               doneUnits === 0 || hasMatch
             );
             if (hasMatch) flushLiveResults(true);
-          } catch {
-            // Skip unreadable image without aborting batch
+          } catch (itemErr) {
+            failedFiles.push({
+              name: item.file.name,
+              reason: itemErr instanceof Error ? itemErr.message : 'Unreadable image.',
+            });
           } finally {
             doneUnits += 1;
             setMonotonicProgress({
@@ -1534,7 +1538,11 @@ export function FindPeopleView({
             }
           };
           await Promise.all(slots.map((s) => runPdfWorker(s)));
-        } catch {
+        } catch (pdfErr) {
+          failedFiles.push({
+            name: pdfItem.file.name,
+            reason: pdfErr instanceof Error ? pdfErr.message : 'Could not read PDF.',
+          });
           doneUnits += 1;
         }
       }
@@ -1631,8 +1639,11 @@ export function FindPeopleView({
               rec.sourceItem.durationSeconds = durationSec;
             }
           }
-        } catch {
-          // continue to next video
+        } catch (vidErr) {
+          failedFiles.push({
+            name: vidItem.file.name,
+            reason: vidErr instanceof Error ? vidErr.message : 'Could not decode video.',
+          });
         } finally {
           doneUnits += 1;
         }
@@ -1652,10 +1663,22 @@ export function FindPeopleView({
         totalThreads: pool.totalThreads,
         crossOriginIsolated: pool.crossOriginIsolated,
       });
+      if (failedFiles.length > 0) {
+        const preview = failedFiles
+          .slice(0, 4)
+          .map((f) => `${f.name} (${f.reason})`)
+          .join('; ');
+        setError(
+          `Could not scan ${failedFiles.length} file${failedFiles.length === 1 ? '' : 's'}: ${preview}${failedFiles.length > 4 ? '...' : ''}. Other files completed normally.`
+        );
+      }
+
       setNotice(
         cancelScanRef.current
           ? `Stopped after ${collectedSources.length} item(s). Saved to History so you can reopen or continue.`
-          : `Finished searching ${collectedSources.length} item(s) across ${totalFacesFound} detected faces in ${elapsedSec.toFixed(1)}s on-device.`
+          : `Finished searching ${collectedSources.length} item(s) across ${totalFacesFound} detected faces in ${elapsedSec.toFixed(1)}s on-device${
+              failedFiles.length > 0 ? ` (${failedFiles.length} unreadable skipped)` : ''
+            }.`
       );
 
       // Finalize the History record created at scan start (keeps saved previews on both stopped & finished runs).
