@@ -341,6 +341,52 @@ async function runGpuVsCpuSelfTest(
   return { ok: true, reason: null };
 }
 
+async function runCpuModelSelfTest(
+  detCpu: ort.InferenceSession,
+  recCpu: ort.InferenceSession
+): Promise<{ ok: boolean; reason: string | null }> {
+  try {
+    const detProbe = makeProbeTensor(320);
+    const detOut = await detCpu.run({ [detCpu.inputNames[0]]: detProbe });
+    if (!detCpu.outputNames || detCpu.outputNames.length < 9) {
+      return { ok: false, reason: `detector returned ${detCpu.outputNames?.length ?? 0} outputs (expected 9)` };
+    }
+    for (const name of detCpu.outputNames) {
+      const data = detOut[name]?.data as Float32Array | undefined;
+      if (!data || data.length === 0) {
+        return { ok: false, reason: `detector output "${name}" was empty` };
+      }
+      for (let i = 0; i < data.length; i++) {
+        if (!Number.isFinite(data[i])) {
+          return { ok: false, reason: `detector output "${name}" contained non-finite values` };
+        }
+      }
+    }
+
+    const recProbe = makeProbeTensor(112);
+    const recOut = await recCpu.run({ [recCpu.inputNames[0]]: recProbe });
+    const recName = recCpu.outputNames[0];
+    const recData = recOut[recName]?.data as Float32Array | undefined;
+    if (!recData || recData.length === 0) {
+      return { ok: false, reason: 'recognizer returned an empty embedding' };
+    }
+    let normSq = 0;
+    for (let i = 0; i < recData.length; i++) {
+      const v = recData[i];
+      if (!Number.isFinite(v)) {
+        return { ok: false, reason: 'recognizer embedding contained non-finite values' };
+      }
+      normSq += v * v;
+    }
+    if (normSq < 1e-6) {
+      return { ok: false, reason: 'recognizer embedding collapsed to zero' };
+    }
+    return { ok: true, reason: null };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 function targetWasmThreads(speedProfile: 'fast' | 'responsive', explicitThreads?: number): number {
   if (!isCrossOrigin) return 1;
   if (typeof explicitThreads === 'number' && Number.isFinite(explicitThreads) && explicitThreads >= 1) {
@@ -474,6 +520,13 @@ async function ensureInitialized(
       } else {
         throw recErr;
       }
+    }
+
+    const selfTest = await runCpuModelSelfTest(detCpu, recCpu);
+    if (!selfTest.ok) {
+      await releaseSessionSafe(detCpu);
+      await releaseSessionSafe(recCpu);
+      throw new Error(`Model startup self-test failed: ${selfTest.reason || 'invalid model output'}`);
     }
 
     let gpuStatus: GpuStatus = effectivePreferWebGpu ? 'unavailable' : 'off';

@@ -775,3 +775,56 @@ test('matchResumedItems skips finished items after reload by id, relPath, or nam
   );
   assert.equal(res.matchedCompletedIds.size, 3);
 });
+
+test('shouldTrustCachedFaceEntry blocks empty results from legacy or lower-resolution cache keys', async () => {
+  const { sharedFaceCacheKey, shouldTrustCachedFaceEntry } = await import('../utils/browserFaceClient');
+  const hash = 'deadbeef01';
+  const req640 = sharedFaceCacheKey(hash, 640, 'mbf', false);
+  const req480 = sharedFaceCacheKey(hash, 480, 'mbf', false);
+  const validFace = [{ det_score: 0.92, embedding: [0.6, 0.8] }];
+
+  // Empty [] from exact key is trusted
+  assert.equal(shouldTrustCachedFaceEntry(req640, req640, []), true);
+  // Empty [] from legacy keys must NEVER be trusted
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:cpu3`, []), false);
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:fp1`, []), false);
+  // Empty [] from lower-resolution pass (320 or 480 for 640) must NEVER be trusted
+  assert.equal(shouldTrustCachedFaceEntry(req640, sharedFaceCacheKey(hash, 320, 'mbf', false), []), false);
+  assert.equal(shouldTrustCachedFaceEntry(req640, req480, []), false);
+  // Empty [] from higher-res or crowd v4 pass IS safe
+  assert.equal(shouldTrustCachedFaceEntry(req480, req640, []), true);
+  assert.equal(shouldTrustCachedFaceEntry(req640, sharedFaceCacheKey(hash, 640, 'mbf', true), []), true);
+  // Crowd mode must not accept empty result from standard mode
+  assert.equal(shouldTrustCachedFaceEntry(sharedFaceCacheKey(hash, 640, 'mbf', true), req640, []), false);
+  // Valid non-empty face hit can still be reused from legacy or other keys
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:cpu3`, validFace), true);
+  // Invalid embeddings are always rejected
+  assert.equal(shouldTrustCachedFaceEntry(req640, req640, [{ det_score: 0.9, embedding: [0, 0] }]), false);
+});
+
+test('splitFaceToNewCluster assigns the smallest unused consecutive Person N label', () => {
+  const base = {
+    run_id: 'r1',
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.45,
+    match_threshold: 0.45,
+    total_images_scanned: 3,
+    model_name: 'test',
+    provider: 'WASM',
+    cache_hits: 0,
+    images_per_sec: 1,
+    elapsed_seconds: 1,
+    clusters: [
+      { cluster_id: 'p1', name: 'Person 1', is_named: false, face_ids: ['f1', 'f2'], centroid: [1, 0] },
+      { cluster_id: 'p3', name: 'Person 3', is_named: false, face_ids: ['f3'], centroid: [0, 1] },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+  const next = splitFaceToNewCluster(base, 'p1', 'f2');
+  const created = next.clusters.find((c) => c.face_ids.includes('f2'));
+  assert.equal(created?.name, 'Person 2');
+});

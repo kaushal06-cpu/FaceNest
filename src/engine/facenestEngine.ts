@@ -930,7 +930,13 @@ export function splitFaceToNewCluster(
   if (!cluster || !cluster.face_ids.includes(faceId)) return result;
 
   const remaining = cluster.face_ids.filter((id) => id !== faceId);
-  const nextNumber = result.clusters.length + 1;
+  const usedNums = new Set<number>();
+  for (const c of result.clusters) {
+    const m = /^Person\s+(\d+)$/i.exec(c.name.trim());
+    if (m) usedNums.add(Number(m[1]));
+  }
+  let nextNumber = 1;
+  while (usedNums.has(nextNumber)) nextNumber += 1;
   const newName = `Person ${nextNumber}`;
 
   const updatedClusters =

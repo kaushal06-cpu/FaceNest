@@ -82,6 +82,34 @@ export function getCandidateCacheKeys(
   return keys;
 }
 
+/**
+ * Decides whether a cached face entry is safe to reuse.
+ * - Non-empty valid entries can be reused from exact, higher-res, crowd, or legacy keys.
+ * - Empty ([]) entries MUST come from the exact requested key (never a legacy :cpu3/:fp1
+ *   key or a lower-resolution detector pass), preventing stale/failed zero-face runs from
+ *   silently turning every photo into "No Face".
+ */
+export function shouldTrustCachedFaceEntry(
+  requestedKey: string,
+  candidateKey: string,
+  faces: Array<{ det_score: number; embedding?: number[] }>
+): boolean {
+  if (!isValidFaceCacheEntry(faces)) return false;
+  if (faces.length > 0) return true;
+  if (candidateKey === requestedKey) return true;
+  const reqParts = requestedKey.split(':');
+  const candParts = candidateKey.split(':');
+  const reqSize = Number(reqParts[1] ?? 0);
+  const candSize = Number(candParts[1] ?? 0);
+  const reqCrowd = reqParts[3] === 'crowd';
+  const candCrowd = candParts[3] === 'crowd';
+  const candVer = candParts[4] ?? '';
+  // Reject legacy versions for empty results.
+  if (candVer !== 'v4') return false;
+  // Accept empty result only if candidate scan had >= resolution and >= recall mode.
+  return candSize >= reqSize && (!reqCrowd || candCrowd);
+}
+
 async function lookupSharedFaceCache(
   sha256: string,
   inputSize: number,
@@ -89,11 +117,12 @@ async function lookupSharedFaceCache(
   crowdMode: boolean
 ) {
   const candidates = getCandidateCacheKeys(sha256, inputSize, recModel, crowdMode);
+  const requestedKey = candidates[0];
   for (const key of candidates) {
     const cached = await getCachedFaces(key);
     if (
       cached &&
-      isValidFaceCacheEntry(cached.faces) &&
+      shouldTrustCachedFaceEntry(requestedKey, key, cached.faces) &&
       hasValidNormalizedBoxes(cached.faces, cached.width, cached.height)
     ) {
       return cached;
