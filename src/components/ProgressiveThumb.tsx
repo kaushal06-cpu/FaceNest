@@ -203,7 +203,7 @@ export function ProgressiveThumb({
         <img
           src={resolvedUrl}
           alt={alt ?? name}
-          loading={eager ? 'eager' : 'lazy'}
+          loading="eager"
           decoding="async"
           onError={handleImgError}
           className={className}

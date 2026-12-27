@@ -10,8 +10,11 @@ import {
   l2NormalizeFloat32,
   mergeTiledDetections,
   remapDetectionToImage,
+  remapRotatedDetectionToOriginal,
+  rotateRgbaQuarterTurn,
   shouldRunDetailedPass,
   warpAlignedFace112,
+  type QuarterTurnDegrees,
   type ScrfdDetection,
   type ScrfdStrideOutput,
 } from '../utils/scrfdMath';
@@ -843,6 +846,7 @@ self.onmessage = async (event: MessageEvent) => {
 
         let padOffX = 0;
         let padOffY = 0;
+        let appliedRotation: QuarterTurnDegrees | 0 = 0;
         if (dets.length === 0 && msg.retryCloseup) {
           const p = padRgbaImage(rgba, msg.width, msg.height, 0.5);
           const retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
@@ -853,6 +857,31 @@ self.onmessage = async (event: MessageEvent) => {
             padOffX = p.offX;
             padOffY = p.offY;
             dets = retryDets;
+          } else {
+            // Sideways fallback (e.g. phone videos rotated 90° mid-clip):
+            // keep workRgba rotated so ArcFace alignment sees upright faces, then
+            // remap final boxes/landmarks back to original image coordinates.
+            const rot270 = rotateRgbaQuarterTurn(rgba, msg.width, msg.height, 270);
+            const dets270 = (await detectOnRgba(rot270.rgba, rot270.width, rot270.height, inputSize, scoreThresh)).filter(
+              (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
+            );
+            const rot90 = rotateRgbaQuarterTurn(rgba, msg.width, msg.height, 90);
+            const dets90 = (await detectOnRgba(rot90.rgba, rot90.width, rot90.height, inputSize, scoreThresh)).filter(
+              (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
+            );
+            if (dets270.length >= dets90.length && dets270.length > 0) {
+              workRgba = rot270.rgba;
+              workW = rot270.width;
+              workH = rot270.height;
+              appliedRotation = 270;
+              dets = dets270;
+            } else if (dets90.length > 0) {
+              workRgba = rot90.rgba;
+              workW = rot90.width;
+              workH = rot90.height;
+              appliedRotation = 90;
+              dets = dets90;
+            }
           }
         }
 
@@ -920,10 +949,13 @@ self.onmessage = async (event: MessageEvent) => {
         const origW = Math.max(1, msg.width);
         const origH = Math.max(1, msg.height);
         const faces = alignedList.map(({ det, blurScore }, i) => {
-          const x1 = Math.max(0, Math.min(origW, det.bbox[0] - padOffX));
-          const y1 = Math.max(0, Math.min(origH, det.bbox[1] - padOffY));
-          const x2 = Math.max(0, Math.min(origW, det.bbox[2] - padOffX));
-          const y2 = Math.max(0, Math.min(origH, det.bbox[3] - padOffY));
+          const mappedDet = appliedRotation
+            ? remapRotatedDetectionToOriginal(det, origW, origH, appliedRotation)
+            : det;
+          const x1 = Math.max(0, Math.min(origW, mappedDet.bbox[0] - padOffX));
+          const y1 = Math.max(0, Math.min(origH, mappedDet.bbox[1] - padOffY));
+          const x2 = Math.max(0, Math.min(origW, mappedDet.bbox[2] - padOffX));
+          const y2 = Math.max(0, Math.min(origH, mappedDet.bbox[3] - padOffY));
           const faceW = Math.max(0, x2 - x1);
           const faceH = Math.max(0, y2 - y1);
           const bboxNorm: [number, number, number, number] = [
@@ -935,7 +967,7 @@ self.onmessage = async (event: MessageEvent) => {
           return {
             bbox: [x1, y1, x2, y2].map((v) => Number(v.toFixed(1))),
             bbox_norm: bboxNorm,
-            landmarks_5: det.landmarks5.map(([x, y]) => [
+            landmarks_5: mappedDet.landmarks5.map(([x, y]) => [
               Number(Math.max(0, Math.min(origW, x - padOffX)).toFixed(1)),
               Number(Math.max(0, Math.min(origH, y - padOffY)).toFixed(1)),
             ]),

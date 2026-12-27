@@ -49,7 +49,7 @@ function meanNormalized(vectors: number[][]): number[] {
  */
 export function findSuspiciousMatches(
   result: EngineImportResult,
-  matchThreshold = 0.45
+  matchThreshold = 0.34
 ): SuspiciousMatchFlag[] {
   const faces = result.all_faces ?? [];
   if (faces.length === 0 || result.clusters.length === 0) return [];
@@ -392,7 +392,7 @@ export function getReviewTopSuggestions(
  */
 export function findSuggestedClusterMerges(
   result: EngineImportResult,
-  matchThreshold = 0.45,
+  matchThreshold = 0.34,
   limit = Infinity,
   constraints?: ClusteringConstraints
 ): SuggestedClusterMerge[] {
@@ -512,7 +512,7 @@ export interface MergeAllFixedPointResult {
  */
 export function runMergeAllFixedPoint(
   initialResult: EngineImportResult,
-  matchThreshold = 0.45,
+  matchThreshold = 0.34,
   options?: {
     excludedPairIds?: Set<string>;
     constraints?: ClusteringConstraints;

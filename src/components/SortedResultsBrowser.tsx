@@ -322,10 +322,12 @@ export function SortedResultsBrowser({
 
   const getReviewReasonText = (face: { blur_score: number; det_score: number; face_size_px: number; landmarks_5?: number[][] }) => {
     const tags: string[] = [];
-    if (face.blur_score < 45) tags.push('Blurry');
-    if (face.face_size_px < 40) tags.push('Small face');
+    if (face.blur_score < 15) tags.push('Very blurry');
+    else if (face.blur_score < 45) tags.push('Blurry');
+    if (face.face_size_px < 36) tags.push('Tiny face');
+    else if (face.face_size_px < 40) tags.push('Small face');
     if (isSideOrProfileFace(face as Parameters<typeof isSideOrProfileFace>[0], 0.35)) tags.push('Side angle');
-    if (face.det_score < 0.58) tags.push('Low confidence');
+    if (face.det_score < 0.60) tags.push('Low confidence');
     if (tags.length === 0) return 'Uncertain match — kept in Review';
     return `${tags.join(' · ')} — kept in Review`;
   };

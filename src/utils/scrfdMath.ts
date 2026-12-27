@@ -1124,5 +1124,74 @@ export function groupUnreadableFiles(
     .sort((a, b) => (b.count !== a.count ? b.count - a.count : a.reason.localeCompare(b.reason)));
 }
 
+export type QuarterTurnDegrees = 90 | 270;
 
+/**
+ * Rotates an RGBA buffer by 90° clockwise (deg=90) or 270° clockwise / 90° CCW (deg=270).
+ * Used as a fallback when upright face detection finds 0 faces in sideways video frames or photos.
+ */
+export function rotateRgbaQuarterTurn(
+  src: Uint8ClampedArray<ArrayBufferLike>,
+  srcW: number,
+  srcH: number,
+  deg: QuarterTurnDegrees
+): { rgba: Uint8ClampedArray; width: number; height: number } {
+  const width = srcH;
+  const height = srcW;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < srcH; y++) {
+    const srcRow = y * srcW;
+    for (let x = 0; x < srcW; x++) {
+      const s = (srcRow + x) << 2;
+      const nx = deg === 90 ? srcH - 1 - y : y;
+      const ny = deg === 90 ? x : srcW - 1 - x;
+      const d = (ny * width + nx) << 2;
+      rgba[d] = src[s];
+      rgba[d + 1] = src[s + 1];
+      rgba[d + 2] = src[s + 2];
+      rgba[d + 3] = src[s + 3];
+    }
+  }
+  return { rgba, width, height };
+}
 
+/**
+ * Maps a point from a quarter-turn rotated image back to original image coordinates.
+ */
+export function remapRotatedPointToOriginal(
+  rx: number,
+  ry: number,
+  origW: number,
+  origH: number,
+  deg: QuarterTurnDegrees
+): [number, number] {
+  if (deg === 90) {
+    return [ry, origH - 1 - rx];
+  }
+  return [origW - 1 - ry, rx];
+}
+
+/**
+ * Maps a detection's bbox and 5 landmarks from a quarter-turn rotated image back to original coordinates.
+ */
+export function remapRotatedDetectionToOriginal(
+  det: ScrfdDetection,
+  origW: number,
+  origH: number,
+  deg: QuarterTurnDegrees
+): ScrfdDetection {
+  const p1 = remapRotatedPointToOriginal(det.bbox[0], det.bbox[1], origW, origH, deg);
+  const p2 = remapRotatedPointToOriginal(det.bbox[2], det.bbox[3], origW, origH, deg);
+  return {
+    bbox: [
+      Math.min(p1[0], p2[0]),
+      Math.min(p1[1], p2[1]),
+      Math.max(p1[0], p2[0]),
+      Math.max(p1[1], p2[1]),
+    ],
+    score: det.score,
+    landmarks5: det.landmarks5.map(([x, y]) =>
+      remapRotatedPointToOriginal(x, y, origW, origH, deg)
+    ),
+  };
+}

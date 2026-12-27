@@ -1097,9 +1097,9 @@ export function buildResultFromObservations(
   const { clusters: baseClusters, review } = clusterByAverageLink(
     allFaces,
     matchThreshold,
-    0.58,
-    45.0,
-    40.0,
+    0.60,
+    15.0,
+    36.0,
     effectiveConstraints
   );
   const rawClusters = options?.exactThreshold
@@ -1277,16 +1277,19 @@ export async function runBrowserFaceSort(
     }
   };
 
+  const speedProfile: SpeedProfile = options.speedProfile ?? (options.fastMode ? 'fast' : 'responsive');
   const cp = options.resumeCheckpoint ?? null;
   const completedSet = new Set<string>(cp?.completedIds ?? []);
   const requestedModel: RecModelKind = 'mbf';
-  const inputSize = options.fastMode ? 320 : 640;
+  // Ensure "Fast" speed profile is measurably faster than "Responsive" on every device
+  // by using a lighter detector resolution and decode cap when not in crowd mode.
+  const inputSize = options.fastMode ? 320 : speedProfile === 'fast' && !options.crowdMode ? 480 : 640;
   const navMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4;
   const isLowRamDevice = navMem <= 4 || (navigator.hardwareConcurrency ?? 2) <= 4;
   // Shrink oversized phone photos before worker transfer while preserving detail for crowd shots
   const decodeMaxSide = options.crowdMode
     ? (isLowRamDevice ? 1600 : 2200)
-    : options.fastMode
+    : options.fastMode || speedProfile === 'fast'
       ? 640
       : 960;
   const startMs = performance.now();
@@ -1319,7 +1322,6 @@ export async function runBrowserFaceSort(
     ...runtimeMeta(),
   });
 
-  const speedProfile: SpeedProfile = options.speedProfile ?? (options.fastMode ? 'fast' : 'responsive');
   const preferWebGpu = Boolean(options.preferWebGpu);
   const poolInfo = await ensureWorkerPool(requestedModel, preferWebGpu, speedProfile);
   const { slots, recModelUsed: recModel, fallbackReason } = poolInfo;

@@ -57,6 +57,7 @@ import {
   type BrowserTogetherAlbum,
   type SelfieSearchMatch,
 } from '../utils/scrfdMath';
+import { loadRoyaltyFreeTrackAsFile, ROYALTY_FREE_TRACKS } from '../data/royaltyFreeTracks';
 import { FindBlurPanel } from './FindBlurPanel';
 
 interface ExtrasViewProps {
@@ -119,6 +120,7 @@ export function ExtrasView({
   const [selectedPersonId, setSelectedPersonId] = useState('');
   const [renameText, setRenameText] = useState('');
   const [exportingReel, setExportingReel] = useState(false);
+  const [reelMusicId, setReelMusicId] = useState<string>('');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -286,7 +288,9 @@ export function ExtrasView({
     }
     const map = new Map<string, string>();
     for (const it of runItemsRef.current) {
-      map.set(it.id, URL.createObjectURL(it.blob));
+      if (it.isPreviewable !== false && it.blob && it.blob.size > 0) {
+        map.set(it.id, URL.createObjectURL(it.blob));
+      }
     }
     setItemUrlMap(map);
     setBrokenThumbs(new Set());
@@ -726,6 +730,11 @@ export function ExtrasView({
       }
       setExportingReel(true);
       try {
+        const selectedTrack = reelMusicId
+          ? ROYALTY_FREE_TRACKS.find((t) => t.id === reelMusicId) ?? null
+          : null;
+        const musicFile = selectedTrack ? await loadRoyaltyFreeTrackAsFile(selectedTrack) : null;
+        const musicVolume = musicFile ? 0.75 : 0;
         const renderStart = performance.now();
         let out: { blob: Blob; durationSeconds: number; mimeType: string; cancelled?: boolean };
         let encoderLabel = 'Hardware MP4 (WebCodecs)';
@@ -735,6 +744,8 @@ export function ExtrasView({
             secondsPerImage: 1.6,
             fadeSeconds: 0.35,
             resolution: '720p',
+            musicFile,
+            musicVolume,
           });
           out = hwOut;
           renderSec = hwOut.renderSeconds;
@@ -745,6 +756,8 @@ export function ExtrasView({
               secondsPerImage: 1.6,
               fadeSeconds: 0.35,
               resolution: '720p',
+              musicFile,
+              musicVolume,
             });
             renderSec = Number(((performance.now() - renderStart) / 1000).toFixed(1));
           } catch {
@@ -753,6 +766,8 @@ export function ExtrasView({
               secondsPerImage: 1.6,
               fadeSeconds: 0.35,
               resolution: '720p',
+              musicFile,
+              musicVolume,
             });
             renderSec = Number(((performance.now() - renderStart) / 1000).toFixed(1));
           }
@@ -761,7 +776,7 @@ export function ExtrasView({
         const fname = `${sanitizeFilename(cluster.name)}_highlight.${ext}`;
         triggerBlobDownload(out.blob, fname);
         setNotice(
-          `Exported highlight reel: ${fname} (${out.durationSeconds}s video · rendered in ${renderSec}s via ${encoderLabel}).`
+          `Exported highlight reel: ${fname} (${out.durationSeconds}s video${selectedTrack ? ` with "${selectedTrack.title}"` : ''} · rendered in ${renderSec}s via ${encoderLabel}).`
         );
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Highlight reel export failed.');
@@ -1677,6 +1692,24 @@ export function ExtrasView({
                       : 'Merge disabled: pick two different people.'}
                 </p>
               )}
+
+              <label className="block space-y-1 text-[11px] text-[var(--fn-muted)]">
+                <span>Highlight reel music (optional)</span>
+                <select
+                  value={reelMusicId}
+                  onChange={(e) => setReelMusicId(e.target.value)}
+                  disabled={exportingReel}
+                  aria-label="Highlight reel music"
+                  className="w-full min-h-[40px] bg-[var(--fn-bg)] border border-[var(--fn-border)] text-[var(--fn-ink)] px-2.5 py-2 text-xs"
+                >
+                  <option value="">No music</option>
+                  {ROYALTY_FREE_TRACKS.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title} ({t.category})
+                    </option>
+                  ))}
+                </select>
+              </label>
 
               <button
                 type="button"

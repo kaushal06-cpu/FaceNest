@@ -652,3 +652,47 @@ test('mergeEngineClusters recomputes weighted centroid from all_faces embeddings
   assert.ok(Math.abs(c.centroid[1] - 1 / expectedNorm) < 1e-6);
 });
 
+test('clusterByAverageLink accepts softer faces into existing groups and sends lone blurry/tiny faces to Review', async () => {
+  const { clusterByAverageLink } = await import('./facenestEngine');
+  const faces: EngineFaceObservation[] = [
+    // Clear anchor face for Person 1
+    { face_id: 'sharp1', photo_path: '/p1.jpg', bbox: [0, 0, 120, 120], det_score: 0.95, blur_score: 180, face_size_px: 120, embedding: basis(0) },
+    // Soft/small face matching Person 1 -> allowed into Stage 1 & grouped with Person 1
+    { face_id: 'soft_match', photo_path: '/p2.jpg', bbox: [0, 0, 38, 38], det_score: 0.62, blur_score: 20, face_size_px: 38, embedding: basis(0) },
+    // Lone blurry face -> must go to Review, NOT a new person folder
+    { face_id: 'lone_blur', photo_path: '/p3.jpg', bbox: [0, 0, 90, 90], det_score: 0.72, blur_score: 25, face_size_px: 90, embedding: basis(1) },
+    // Lone tiny face -> must go to Review, NOT a new person folder
+    { face_id: 'lone_tiny', photo_path: '/p4.jpg', bbox: [0, 0, 38, 38], det_score: 0.72, blur_score: 120, face_size_px: 38, embedding: basis(2) },
+    // Sharp solo portrait -> must keep its own person folder
+    { face_id: 'sharp_solo', photo_path: '/p5.jpg', bbox: [0, 0, 100, 100], det_score: 0.90, blur_score: 120, face_size_px: 100, embedding: basis(3) },
+  ];
+  const res = clusterByAverageLink(faces, 0.34, 0.60, 15.0, 36.0);
+  assert.equal(res.clusters.length, 2);
+  const p1 = res.clusters.find((c) => c.face_ids.includes('sharp1'));
+  const solo = res.clusters.find((c) => c.face_ids.includes('sharp_solo'));
+  assert.ok(p1, 'Anchor cluster must exist');
+  assert.ok(p1.face_ids.includes('soft_match'), 'Soft/small matching face should join Person 1');
+  assert.ok(solo, 'Sharp solo portrait should keep its own cluster');
+  assert.deepEqual(
+    res.review.map((f) => f.face_id).sort(),
+    ['lone_blur', 'lone_tiny']
+  );
+});
+
+test('clusterByAverageLink Stage 2 keeps very blurry borderline faces in Review to avoid mixing people', async () => {
+  const { clusterByAverageLink } = await import('./facenestEngine');
+  const borderline = [0.32, Math.sqrt(1 - 0.32 * 0.32), ...Array(510).fill(0)];
+  const strong = [0.42, Math.sqrt(1 - 0.42 * 0.42), ...Array(510).fill(0)];
+  const faces: EngineFaceObservation[] = [
+    { face_id: 'a1', photo_path: '/a1.jpg', bbox: [0, 0, 120, 120], det_score: 0.95, blur_score: 180, face_size_px: 120, embedding: basis(0) },
+    { face_id: 'a2', photo_path: '/a2.jpg', bbox: [0, 0, 120, 120], det_score: 0.94, blur_score: 170, face_size_px: 118, embedding: basis(0) },
+    { face_id: 'vblur_border', photo_path: '/b.jpg', bbox: [0, 0, 60, 60], det_score: 0.78, blur_score: 8, face_size_px: 60, embedding: borderline },
+    { face_id: 'vblur_strong', photo_path: '/c.jpg', bbox: [0, 0, 60, 60], det_score: 0.78, blur_score: 8, face_size_px: 60, embedding: strong },
+  ];
+  const res = clusterByAverageLink(faces, 0.34, 0.60, 15.0, 36.0);
+  const p1 = res.clusters.find((c) => c.face_ids.includes('a1'));
+  assert.ok(p1);
+  assert.ok(!p1.face_ids.includes('vblur_border'), 'Very blurry face at 0.32 should stay in Review');
+  assert.ok(p1.face_ids.includes('vblur_strong'), 'Very blurry face at 0.42 should join Person 1');
+  assert.ok(res.review.some((f) => f.face_id === 'vblur_border'));
+});

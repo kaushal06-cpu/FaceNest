@@ -15,6 +15,7 @@ import type { EngineImportResult } from '../types/facenest';
 import type { StoredBrowserRun } from '../utils/facenestDb';
 import { isImageFile, measureWholePhotoBlurScore } from '../utils/browserMedia';
 import { findBlurryPhotosWithWholeScores, type BlurryPhotoItem } from '../utils/scrfdMath';
+import { ProgressiveThumb } from './ProgressiveThumb';
 
 interface FindBlurPanelProps {
   activeResult: EngineImportResult | null;
@@ -130,6 +131,25 @@ export function FindBlurPanel({
     for (const p of activeResult?.no_face_paths ?? []) set.add(p);
     return Array.from(set);
   }, [sourceMode, standaloneItems, activeBrowserRun, activeResult]);
+
+  const itemBlobMap = useMemo(() => {
+    const map = new Map<string, { blob: Blob; mimeType?: string; isPreviewable?: boolean; previewError?: string }>();
+    if (sourceMode === 'files') {
+      for (const it of standaloneItems) {
+        map.set(it.id, { blob: it.blob, mimeType: it.blob.type, isPreviewable: true });
+      }
+    } else if (activeBrowserRun) {
+      for (const it of activeBrowserRun.items) {
+        map.set(it.id, {
+          blob: it.blob,
+          mimeType: it.mimeType,
+          isPreviewable: it.isPreviewable,
+          previewError: it.previewError,
+        });
+      }
+    }
+    return map;
+  }, [sourceMode, standaloneItems, activeBrowserRun]);
 
   const getPreviewUrl = (photoPath: string): string => {
     if (sourceMode === 'files') return standaloneUrlMap.get(photoPath) ?? '';
@@ -522,26 +542,21 @@ export function FindBlurPanel({
                     className="w-full h-full block cursor-pointer focus:outline-none"
                     aria-label={`Open ${name} full screen (blur score ${item.blur_score.toFixed(1)})`}
                   >
-                    {url && !brokenThumbs.has(url) ? (
-                      <img
-                        src={url}
-                        alt={name}
-                        decoding="async"
-                        loading="lazy"
-                        onError={() =>
-                          setBrokenThumbs((prev) => {
-                            const next = new Set(prev);
-                            next.add(url);
-                            return next;
-                          })
-                        }
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center p-2 text-[10px] text-[var(--fn-muted)] text-center break-all">
-                        No preview
-                      </div>
-                    )}
+                    {(() => {
+                      const meta = itemBlobMap.get(item.photo_path);
+                      const validUrl = url && !brokenThumbs.has(url) ? url : null;
+                      return (
+                        <ProgressiveThumb
+                          src={meta?.isPreviewable === false ? null : validUrl}
+                          blob={meta?.blob ?? null}
+                          name={name}
+                          mimeType={meta?.mimeType}
+                          knownError={meta?.isPreviewable === false ? meta.previewError : null}
+                          compact
+                          eager={idx < 12}
+                        />
+                      );
+                    })()}
                   </button>
 
                   {/* Select checkbox overlay */}

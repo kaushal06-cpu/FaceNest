@@ -826,6 +826,37 @@ test('findBlurryPhotosWithWholeScores includes photos with no detected face and 
   assert.equal(strict[0].photo_path, 'landscape_blur.jpg');
 });
 
+test('rotateRgbaQuarterTurn and remapRotatedDetectionToOriginal preserve exact pixel mapping', async () => {
+  const { rotateRgbaQuarterTurn, remapRotatedDetectionToOriginal } = await import('./scrfdMath');
+  const w = 3;
+  const h = 2;
+  const src = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    src[i * 4] = i + 1;
+    src[i * 4 + 3] = 255;
+  }
+
+  for (const deg of [90, 270] as const) {
+    const rot: { rgba: Uint8ClampedArray; width: number; height: number } =
+      rotateRgbaQuarterTurn(src, w, h, deg);
+    assert.equal(rot.width, h);
+    assert.equal(rot.height, w);
+    for (let ry = 0; ry < rot.height; ry++) {
+      for (let rx = 0; rx < rot.width; rx++) {
+        const val: number = rot.rgba[(ry * rot.width + rx) * 4];
+        const mapped = remapRotatedDetectionToOriginal(
+          { bbox: [rx, ry, rx, ry], score: 0.9, landmarks5: [[rx, ry], [rx, ry], [rx, ry], [rx, ry], [rx, ry]] },
+          w,
+          h,
+          deg
+        );
+        const [ox, oy] = mapped.landmarks5[0];
+        assert.equal(src[(oy * w + ox) * 4], val, `deg=${deg} (${rx},${ry}) -> (${ox},${oy})`);
+      }
+    }
+  }
+});
+
 
 
 

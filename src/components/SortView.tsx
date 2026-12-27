@@ -172,15 +172,24 @@ async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
 }
 
 const MATCH_THRESHOLD_STORAGE_KEY = 'facenest_match_threshold_v1';
+const MATCH_THRESHOLD_MIGRATION_KEY = 'facenest_match_threshold_migrated_034';
+const DEFAULT_MATCH_THRESHOLD = 0.34;
 
 function clampThreshold(v: number): number {
-  if (!Number.isFinite(v)) return 0.45;
+  if (!Number.isFinite(v)) return DEFAULT_MATCH_THRESHOLD;
   return Math.max(0.25, Math.min(0.85, Math.round(v * 100) / 100));
 }
 
 function loadSavedMatchThreshold(): number | null {
   if (typeof window === 'undefined' || !window.localStorage) return null;
   try {
+    // One-time migration: replace any older saved default (e.g. 0.45) with 0.34 once.
+    // After this flag is set, user changes always stay exactly as chosen.
+    if (window.localStorage.getItem(MATCH_THRESHOLD_MIGRATION_KEY) !== '1') {
+      window.localStorage.setItem(MATCH_THRESHOLD_STORAGE_KEY, DEFAULT_MATCH_THRESHOLD.toFixed(2));
+      window.localStorage.setItem(MATCH_THRESHOLD_MIGRATION_KEY, '1');
+      return DEFAULT_MATCH_THRESHOLD;
+    }
     const raw = window.localStorage.getItem(MATCH_THRESHOLD_STORAGE_KEY);
     if (raw === null || raw.trim() === '') return null;
     const parsed = Number(raw);
@@ -195,6 +204,7 @@ function saveMatchThresholdSync(val: number): number {
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
       window.localStorage.setItem(MATCH_THRESHOLD_STORAGE_KEY, clean.toFixed(2));
+      window.localStorage.setItem(MATCH_THRESHOLD_MIGRATION_KEY, '1');
     } catch {
       // ignore
     }
@@ -220,7 +230,7 @@ export function SortView({
   const [showUnsupported, setShowUnsupported] = useState(false);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   // Match strictness persists synchronously in localStorage and NEVER changes by itself.
-  const [matchThreshold, setMatchThreshold] = useState<number>(() => loadSavedMatchThreshold() ?? 0.45);
+  const [matchThreshold, setMatchThreshold] = useState<number>(() => loadSavedMatchThreshold() ?? DEFAULT_MATCH_THRESHOLD);
   const [fastMode, setFastMode] = useState(false);
   const [crowdMode, setCrowdMode] = useState(false);
   const [retryCloseup, setRetryCloseup] = useState(true);
@@ -767,7 +777,7 @@ export function SortView({
       setSelectedClusterId(savedRun.result.clusters[0]?.cluster_id ?? null);
       void refreshStorage();
       setNotice(
-        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · saved to History).`
+        `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · ${savedRun.elapsedSeconds.toFixed(1)}s total · saved to History).`
       );
     } catch (err) {
       wasRunningRef.current = false;
@@ -807,7 +817,8 @@ export function SortView({
   const applyBrowserMutation = (
     action: string,
     nextResult: EngineImportResult,
-    constraintsSnapshot?: ClusteringConstraints
+    constraintsSnapshot?: ClusteringConstraints,
+    clearPersonThumbs = false
   ) => {
     if (!activeBrowserRun) return;
     const hydrated: EngineImportResult = {
@@ -818,6 +829,7 @@ export function SortView({
       ...activeBrowserRun,
       matchThreshold: hydrated.match_threshold ?? activeBrowserRun.matchThreshold,
       result: hydrated,
+      ...(clearPersonThumbs ? { personThumbs: {} } : {}),
       undoStack: [
         ...activeBrowserRun.undoStack.slice(-29),
         {
@@ -873,7 +885,7 @@ export function SortView({
           groupsBefore,
           groupsAfter,
         });
-        applyBrowserMutation(`Apply strictness ${newThreshold.toFixed(2)}`, rebuilt);
+        applyBrowserMutation(`Apply strictness ${newThreshold.toFixed(2)}`, rebuilt, undefined, true);
         setNotice(
           `Applied ${newThreshold.toFixed(2)}: People ${peopleBefore} → ${peopleAfter}, Review ${reviewBefore} → ${reviewAfter}, Group photos ${groupsBefore} → ${groupsAfter}.`
         );
@@ -2261,7 +2273,7 @@ export function SortView({
 
             <div className="flex justify-between text-[11px] uppercase tracking-[0.12em] text-[var(--fn-muted)]">
               <span>0.25 looser</span>
-              <span>0.45 default</span>
+              <span>0.34 default</span>
               <span>0.85 strict</span>
             </div>
 

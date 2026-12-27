@@ -416,10 +416,23 @@ export function clusterByAverageLink(
     }
   }
 
+  const softBlurFloor = Math.max(45.0, minBlurScore);
+  const softSizeFloor = Math.max(40.0, minFaceSizePx);
   const buckets: EngineFaceObservation[][] = [];
   for (let i = 0; i < n; i++) {
     if (!active[i]) continue;
-    buckets.push(members[i].map((idx) => good[idx]));
+    const bucket = members[i].map((idx) => good[idx]);
+    // Keep sharp solo portraits as their own person, but route a lone blurry or tiny face
+    // back to Review (Stage 2 can still attach it to a matching multi-face person; otherwise
+    // it stays in Review instead of creating a new single-photo person folder).
+    if (
+      bucket.length === 1 &&
+      (bucket[0].blur_score < softBlurFloor || bucket[0].face_size_px < softSizeFloor)
+    ) {
+      review.push(bucket[0]);
+      continue;
+    }
+    buckets.push(bucket);
   }
 
   const paired = buckets
@@ -525,8 +538,14 @@ export function clusterByAverageLink(
       }
     }
 
-    const minAcceptSim = similarityThreshold - 0.05;
-    const isBlurryOrWeak = f.blur_score < minBlurScore || f.det_score < 0.7;
+    const softBlurGuard = Math.max(45.0, minBlurScore);
+    const isVeryBlurry = f.blur_score < 15.0;
+    const isBlurryOrWeak = f.blur_score < softBlurGuard || f.det_score < 0.7;
+    const minAcceptSim = isVeryBlurry
+      ? Math.max(similarityThreshold + 0.04, 0.38)
+      : isBlurryOrWeak
+        ? Math.max(similarityThreshold, 0.34)
+        : similarityThreshold - 0.05;
     const margin = secondBestSim >= 0 ? bestSim - secondBestSim : 1;
     const ambiguous = isBlurryOrWeak && secondBestSim >= minAcceptSim - 0.06 && margin < 0.07;
 
