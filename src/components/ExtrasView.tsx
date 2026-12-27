@@ -59,6 +59,9 @@ import {
   type SelfieSearchMatch,
 } from '../utils/scrfdMath';
 import { loadRoyaltyFreeTrackAsFile, ROYALTY_FREE_TRACKS } from '../data/royaltyFreeTracks';
+import { CUSTOM_AUDIO_CHANGED_EVENT } from '../utils/customAudioLibrary';
+import { listCustomAudioTracks, type CustomAudioTrackRecord } from '../utils/facenestDb';
+import { CustomAudioLibraryPanel } from './CustomAudioLibraryPanel';
 import { FindBlurPanel } from './FindBlurPanel';
 
 interface ExtrasViewProps {
@@ -122,6 +125,7 @@ export function ExtrasView({
   const [renameText, setRenameText] = useState('');
   const [exportingReel, setExportingReel] = useState(false);
   const [reelMusicId, setReelMusicId] = useState<string>('');
+  const [customAudioTracks, setCustomAudioTracks] = useState<CustomAudioTrackRecord[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -138,6 +142,25 @@ export function ExtrasView({
   const backendOnline = Boolean(health?.ok);
   const clusters = activeResult?.clusters ?? [];
   const indexedFaceCount = activeResult?.all_faces?.length ?? 0;
+
+  useEffect(() => {
+    let active = true;
+    const loadCustom = async () => {
+      try {
+        const list = await listCustomAudioTracks();
+        if (active) setCustomAudioTracks(list);
+      } catch {
+        // ignore IndexedDB error for optional reel dropdown
+      }
+    };
+    void loadCustom();
+    const onSync = () => void loadCustom();
+    window.addEventListener(CUSTOM_AUDIO_CHANGED_EVENT, onSync);
+    return () => {
+      active = false;
+      window.removeEventListener(CUSTOM_AUDIO_CHANGED_EVENT, onSync);
+    };
+  }, []);
   const hasActiveFaces = Boolean(activeResult && indexedFaceCount > 0);
   const canSearchSelfie = Boolean(
     activeResult && (indexedFaceCount > 0 || clusters.some((c) => (c.centroid?.length ?? 0) > 0))
@@ -763,10 +786,22 @@ export function ExtrasView({
       }
       setExportingReel(true);
       try {
-        const selectedTrack = reelMusicId
-          ? ROYALTY_FREE_TRACKS.find((t) => t.id === reelMusicId) ?? null
-          : null;
-        const musicFile = selectedTrack ? await loadRoyaltyFreeTrackAsFile(selectedTrack) : null;
+        let musicFile: File | null = null;
+        let musicLabel: string | null = null;
+        if (reelMusicId.startsWith('custom:')) {
+          const cid = reelMusicId.slice('custom:'.length);
+          const customTrack = customAudioTracks.find((t) => t.id === cid) ?? null;
+          if (customTrack) {
+            musicFile = new File([customTrack.blob], customTrack.name, {
+              type: customTrack.mimeType || customTrack.blob.type || 'audio/mpeg',
+            });
+            musicLabel = customTrack.name;
+          }
+        } else if (reelMusicId) {
+          const selectedTrack = ROYALTY_FREE_TRACKS.find((t) => t.id === reelMusicId) ?? null;
+          musicFile = selectedTrack ? await loadRoyaltyFreeTrackAsFile(selectedTrack) : null;
+          musicLabel = selectedTrack?.title ?? null;
+        }
         const musicVolume = musicFile ? 0.75 : 0;
         const renderStart = performance.now();
         let out: { blob: Blob; durationSeconds: number; mimeType: string; cancelled?: boolean };
@@ -809,7 +844,7 @@ export function ExtrasView({
         const fname = `${sanitizeFilename(cluster.name)}_highlight.${ext}`;
         triggerBlobDownload(out.blob, fname);
         setNotice(
-          `Exported highlight reel: ${fname} (${out.durationSeconds}s video${selectedTrack ? ` with "${selectedTrack.title}"` : ''} · rendered in ${renderSec}s via ${encoderLabel}).`
+          `Exported highlight reel: ${fname} (${out.durationSeconds}s video${musicLabel ? ` with "${musicLabel}"` : ''} · rendered in ${renderSec}s via ${encoderLabel}).`
         );
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Highlight reel export failed.');
@@ -1736,11 +1771,22 @@ export function ExtrasView({
                   className="w-full min-h-[40px] bg-[var(--fn-bg)] border border-[var(--fn-border)] text-[var(--fn-ink)] px-2.5 py-2 text-xs"
                 >
                   <option value="">No music</option>
-                  {ROYALTY_FREE_TRACKS.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.title} ({t.category})
-                    </option>
-                  ))}
+                  {customAudioTracks.length > 0 && (
+                    <optgroup label="My saved audio">
+                      {customAudioTracks.map((t) => (
+                        <option key={`custom:${t.id}`} value={`custom:${t.id}`}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="Built-in CC0 tracks">
+                    {ROYALTY_FREE_TRACKS.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title} ({t.category})
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
               </label>
 
@@ -1761,6 +1807,9 @@ export function ExtrasView({
             </div>
           </div>
         </section>
+
+        {/* Custom Audio Library (up to 100 tracks saved on device) */}
+        <CustomAudioLibraryPanel />
       </div>
     </div>
   );

@@ -554,28 +554,46 @@ async function loadModelBytesOnce(url: string, bypassCache = false): Promise<Arr
       const hit = await cache.match(url);
       if (hit) {
         const buf = await hit.arrayBuffer();
-        if (isValidAssetBuffer(url, buf).ok) return buf;
+        const check = isValidAssetBuffer(url, buf);
+        if (check.ok) return buf;
+        console.warn('[FaceNest model cache invalid, deleting]', url, check.reason);
         await cache.delete(url);
       }
       const resp = await fetch(url);
-      if (!(await isValidAssetResponse(url, resp)).ok) return undefined;
+      const respCheck = await isValidAssetResponse(url, resp);
+      if (!respCheck.ok) {
+        console.error('[FaceNest model fetch invalid]', url, respCheck.reason);
+        return undefined;
+      }
       const buf = await resp.arrayBuffer();
-      if (!isValidAssetBuffer(url, buf).ok) return undefined;
+      const bufCheck = isValidAssetBuffer(url, buf);
+      if (!bufCheck.ok) {
+        console.error('[FaceNest model buffer invalid]', url, bufCheck.reason);
+        return undefined;
+      }
       await cache.put(
         url,
         new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
       );
       return buf;
-    } catch {
-      // fall back to direct fetch
+    } catch (err) {
+      console.warn('[FaceNest model cache read failed, falling back to direct fetch]', url, err);
     }
   }
   try {
     const fetchUrl = bypassCache ? `${url}${url.includes('?') ? '&' : '?'}fnretry=${Date.now()}` : url;
     const resp = await fetch(fetchUrl, bypassCache ? { cache: 'reload' } : undefined);
-    if (!(await isValidAssetResponse(url, resp)).ok) return undefined;
+    const respCheck = await isValidAssetResponse(url, resp);
+    if (!respCheck.ok) {
+      console.error('[FaceNest model direct fetch invalid]', fetchUrl, respCheck.reason);
+      return undefined;
+    }
     const buf = await resp.arrayBuffer();
-    if (!isValidAssetBuffer(url, buf).ok) return undefined;
+    const bufCheck = isValidAssetBuffer(url, buf);
+    if (!bufCheck.ok) {
+      console.error('[FaceNest model direct buffer invalid]', fetchUrl, bufCheck.reason);
+      return undefined;
+    }
     if (typeof caches !== 'undefined') {
       try {
         const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
@@ -588,7 +606,8 @@ async function loadModelBytesOnce(url: string, bypassCache = false): Promise<Arr
       }
     }
     return buf;
-  } catch {
+  } catch (err) {
+    console.error('[FaceNest model fetch error]', url, err);
     return undefined;
   }
 }
@@ -690,16 +709,28 @@ async function initSlot(
 
 export async function ensureBrowserFaceEngine(
   preferWebGpu = false,
-  recModel: RecModelKind = 'mbf'
+  recModel: RecModelKind = 'mbf',
+  forceFreshEngine = false
 ): Promise<'WebGPU' | 'WASM'> {
-  if (sharedSlots.length > 0 && sharedProvider && sharedRecModel === recModel) {
+  if (!forceFreshEngine && sharedSlots.length > 0 && sharedProvider && sharedRecModel === recModel) {
     return sharedProvider;
+  }
+  if (forceFreshEngine) {
+    terminatePoolSlots();
+    await deleteCachedEngineUrls([
+      publicAssetUrl('models/det_500m.onnx'),
+      publicAssetUrl('models/w600k_mbf.onnx'),
+      publicAssetUrl('ort/ort-wasm-simd-threaded.wasm'),
+      publicAssetUrl('ort/ort-wasm-simd-threaded.mjs'),
+    ]);
   }
   if (sharedSlots.length === 0) {
     sharedSlots.push(createWorkerSlot());
   }
   try {
-    const info = await initSlot(sharedSlots[0], preferWebGpu, recModel, 'responsive');
+    const preDet = recModel === 'mbf' ? await loadModelBytesOnce(publicAssetUrl('models/det_500m.onnx'), forceFreshEngine) : undefined;
+    const preRec = recModel === 'mbf' ? await loadModelBytesOnce(publicAssetUrl('models/w600k_mbf.onnx'), forceFreshEngine) : undefined;
+    const info = await initSlot(sharedSlots[0], preferWebGpu, recModel, 'responsive', 1, preDet, preRec);
     return info.provider;
   } catch (err) {
     terminatePoolSlots();
@@ -710,7 +741,8 @@ export async function ensureBrowserFaceEngine(
 async function ensureWorkerPool(
   recModel: RecModelKind,
   preferWebGpu = false,
-  speedProfile: SpeedProfile = 'responsive'
+  speedProfile: SpeedProfile = 'responsive',
+  forceFreshEngine = false
 ): Promise<{
   slots: WorkerSlot[];
   provider: 'WebGPU' | 'WASM';
@@ -732,18 +764,27 @@ async function ensureWorkerPool(
     publicAssetUrl('ort/ort-wasm-simd-threaded.mjs'),
   ];
 
+  if (forceFreshEngine) {
+    terminatePoolSlots();
+    await deleteCachedEngineUrls(requiredUrls);
+  }
+
   const primaryAlreadyReady =
+    !forceFreshEngine &&
     sharedSlots.length > 0 &&
     Boolean(sharedSlots[0].provider) &&
     sharedSlots[0].recModel === recModel &&
     sharedSlots[0].speedProfile === speedProfile &&
     sharedSlots[0].preferWebGpu === preferWebGpu;
 
-  let bypassCacheForLoad = false;
+  let bypassCacheForLoad = forceFreshEngine;
   if (!primaryAlreadyReady) {
     // 1. Pre-flight check before starting workers so bad cached text/404 replies are cleared early.
-    const preflight = await preflightVerifyEngineAssets(requiredUrls, { bypassCache: false });
+    const preflight = await preflightVerifyEngineAssets(requiredUrls, { bypassCache: forceFreshEngine });
     if (!preflight.ok) {
+      if (forceFreshEngine) {
+        throw new Error(formatFriendlyEngineError('Missing or invalid engine asset', preflight.failed));
+      }
       await deleteCachedEngineUrls(preflight.failed.map((f) => f.url));
       const retryPreflight = await preflightVerifyEngineAssets(
         preflight.failed.map((f) => f.url),
@@ -1097,12 +1138,13 @@ async function fastSha256Blob(blob: Blob): Promise<string> {
 export async function analyzeSingleImageInBrowser(
   blob: Blob,
   inputSize = 640,
-  recModel: RecModelKind = 'mbf'
+  recModel: RecModelKind = 'mbf',
+  forceFreshEngine = false
 ): Promise<{
   provider: 'WebGPU' | 'WASM';
   faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
 }> {
-  const provider = await ensureBrowserFaceEngine(false, recModel);
+  const provider = await ensureBrowserFaceEngine(false, recModel, forceFreshEngine);
   const slot = sharedSlots[0];
   const decoded = await decodeBlobToRgba(blob, Math.max(640, inputSize));
   const id = `single_${++reqSeq}`;
@@ -1148,9 +1190,10 @@ export interface FindPeopleAnalyzeResult {
  */
 export async function ensureFindPeopleWorkerPool(
   speedProfile: SpeedProfile = 'responsive',
-  recModel: RecModelKind = 'mbf'
+  recModel: RecModelKind = 'mbf',
+  forceFreshEngine = false
 ) {
-  return ensureWorkerPool(recModel, false, speedProfile);
+  return ensureWorkerPool(recModel, false, speedProfile, forceFreshEngine);
 }
 
 /**
@@ -1448,6 +1491,7 @@ export async function runBrowserFaceSort(
     onFallbackNotice?: (reason: string) => void;
     onProgress: (p: BrowserSortProgress) => void;
     controllerRef?: { current: BrowserSortController | null };
+    forceFreshEngine?: boolean;
   }
 ): Promise<StoredBrowserRun> {
   let paused = false;
@@ -1582,7 +1626,12 @@ export async function runBrowserFaceSort(
   });
 
   const preferWebGpu = Boolean(options.preferWebGpu);
-  const poolInfo = await ensureWorkerPool(requestedModel, preferWebGpu, speedProfile);
+  const poolInfo = await ensureWorkerPool(
+    requestedModel,
+    preferWebGpu,
+    speedProfile,
+    Boolean(options.forceFreshEngine)
+  );
   const { slots, recModelUsed: recModel, fallbackReason } = poolInfo;
   activeProvider = poolInfo.provider;
   activeGpuStatus = poolInfo.gpuStatus;

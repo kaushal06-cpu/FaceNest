@@ -795,7 +795,10 @@ export function SortView({
     setNotice(`Showing ${rebuilt.clusters.length} people from ${doneCount} saved photo(s). Reselect the folder anytime to finish the rest.`);
   };
 
-  const runSortWithOptionalResume = async (checkpoint: SortCheckpointState | null) => {
+  const runSortWithOptionalResume = async (
+    checkpoint: SortCheckpointState | null,
+    forceFreshEngine = false
+  ) => {
     if (checkedItems.length === 0) {
       if (checkpoint) {
         setError(
@@ -893,6 +896,7 @@ export function SortView({
         retryCloseup,
         keepLocalCopy,
         resumeCheckpoint: checkpoint,
+        forceFreshEngine,
         onPartialResult: (partial) => {
           setPartialRun(partial);
         },
@@ -2496,7 +2500,7 @@ export function SortView({
                   type="button"
                   onClick={() => {
                     setError(null);
-                    void runSortWithOptionalResume(null);
+                    void runSortWithOptionalResume(null, true);
                   }}
                   className="px-3 py-1.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer shrink-0"
                 >

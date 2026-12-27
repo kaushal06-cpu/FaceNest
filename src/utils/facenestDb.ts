@@ -14,13 +14,14 @@ import {
 } from './previewUtils';
 
 const DB_NAME = 'facenest_browser_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 const STORE_RUNS = 'runs';
 const STORE_CACHE = 'face_cache';
 const STORE_VIDEO_FRAMES = 'video_frames';
 const STORE_DRAFTS = 'drafts';
 const STORE_MEDIA_HISTORY = 'media_history';
+const STORE_CUSTOM_AUDIO = 'custom_audio';
 
 export interface StoredRunItem {
   id: string;
@@ -365,6 +366,9 @@ function ensureStores(db: IDBDatabase): void {
   }
   if (!db.objectStoreNames.contains(STORE_MEDIA_HISTORY)) {
     db.createObjectStore(STORE_MEDIA_HISTORY, { keyPath: 'id' });
+  }
+  if (!db.objectStoreNames.contains(STORE_CUSTOM_AUDIO)) {
+    db.createObjectStore(STORE_CUSTOM_AUDIO, { keyPath: 'id' });
   }
 }
 
@@ -860,3 +864,72 @@ export async function sha256Blob(blob: Blob): Promise<string> {
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 }
+
+export interface CustomAudioTrackRecord {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  durationSeconds: number;
+  order: number;
+  addedAt: number;
+  blob: Blob;
+}
+
+export async function listCustomAudioTracks(): Promise<CustomAudioTrackRecord[]> {
+  const db = await openDb();
+  if (!db.objectStoreNames.contains(STORE_CUSTOM_AUDIO)) return [];
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CUSTOM_AUDIO, 'readonly');
+    const req = tx.objectStore(STORE_CUSTOM_AUDIO).getAll();
+    req.onsuccess = () => {
+      const rows = (req.result as CustomAudioTrackRecord[]) ?? [];
+      rows.sort((a, b) => (a.order !== b.order ? a.order - b.order : a.addedAt - b.addedAt));
+      resolve(rows);
+    };
+    req.onerror = () => reject(req.error ?? new Error('Could not read saved audio tracks.'));
+  });
+}
+
+export async function saveCustomAudioTrack(track: CustomAudioTrackRecord): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CUSTOM_AUDIO, 'readwrite');
+    tx.objectStore(STORE_CUSTOM_AUDIO).put(track);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not save audio file to device storage.'));
+    tx.onabort = () => reject(tx.error ?? new Error('Could not save audio file (storage limit may be reached).'));
+  });
+}
+
+export async function saveCustomAudioOrder(orderedIds: string[]): Promise<void> {
+  const db = await openDb();
+  if (!db.objectStoreNames.contains(STORE_CUSTOM_AUDIO)) return;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CUSTOM_AUDIO, 'readwrite');
+    const store = tx.objectStore(STORE_CUSTOM_AUDIO);
+    orderedIds.forEach((id, idx) => {
+      const getReq = store.get(id);
+      getReq.onsuccess = () => {
+        const rec = getReq.result as CustomAudioTrackRecord | undefined;
+        if (rec && rec.order !== idx) {
+          store.put({ ...rec, order: idx });
+        }
+      };
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not update audio track order.'));
+  });
+}
+
+export async function deleteCustomAudioTrack(id: string): Promise<void> {
+  const db = await openDb();
+  if (!db.objectStoreNames.contains(STORE_CUSTOM_AUDIO)) return;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_CUSTOM_AUDIO, 'readwrite');
+    tx.objectStore(STORE_CUSTOM_AUDIO).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Could not remove audio track.'));
+  });
+}
+

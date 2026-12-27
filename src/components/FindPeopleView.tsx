@@ -1065,7 +1065,7 @@ export function FindPeopleView({
     setLightboxMatch(null);
   };
 
-  const handleStartSearch = async () => {
+  const handleStartSearch = async (forceFreshEngine = false) => {
     const readyPeople = people.filter(
       (p) => p.references.length > 0 || p.confirmedEmbeddings.length > 0
     );
@@ -1350,7 +1350,7 @@ export function FindPeopleView({
         crossOriginIsolated: Boolean(self.crossOriginIsolated),
       });
 
-      const pool = await ensureFindPeopleWorkerPool(speedProfile, 'mbf');
+      const pool = await ensureFindPeopleWorkerPool(speedProfile, 'mbf', forceFreshEngine);
       const { slots } = pool;
 
       // Expand PDFs & prepare work list (keeping videos streamed one-by-one for flat RAM)
@@ -2324,7 +2324,7 @@ export function FindPeopleView({
               type="button"
               onClick={() => {
                 setError(null);
-                void handleStartSearch();
+                void handleStartSearch(true);
               }}
               className="px-3 py-1.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer shrink-0"
             >

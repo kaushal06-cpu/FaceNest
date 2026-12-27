@@ -32,13 +32,21 @@ import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient
 import type { BackendHealth } from '../types/facenest';
 import {
   getDraftRecord,
+  listCustomAudioTracks,
   makeThumbnailDataUrl,
   saveDraftRecord,
   saveMediaHistoryEntry,
+  type CustomAudioTrackRecord,
   type MediaHistoryRecord,
   type StoredBrowserRun,
   type StudioDraftRecord,
 } from '../utils/facenestDb';
+import {
+  CUSTOM_AUDIO_CHANGED_EVENT,
+  MAX_CUSTOM_AUDIO_TRACKS,
+  SELECTED_CUSTOM_AUDIO_KEY,
+  formatAudioCountLabel,
+} from '../utils/customAudioLibrary';
 import { ProgressPanel } from './ProgressPanel';
 import {
   formatBytes,
@@ -98,7 +106,10 @@ export function StudioView({
   const [trackSearch, setTrackSearch] = useState('');
   const [trackCategory, setTrackCategory] = useState<'All' | TrackCategory>('All');
   const [previewingTrackId, setPreviewingTrackId] = useState<string | null>(null);
+  const [customTracks, setCustomTracks] = useState<CustomAudioTrackRecord[]>([]);
   const catalogPreviewRef = useRef<HTMLAudioElement | null>(null);
+  const catalogPreviewUrlRef = useRef<string | null>(null);
+  const appliedCustomIdRef = useRef<string | null>(null);
 
   // Live slideshow preview player state
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
@@ -254,6 +265,48 @@ export function StudioView({
     return () => {
       active = false;
     };
+  }, []);
+
+  // Load saved custom audio library and stay synced with Extras selections
+  useEffect(() => {
+    let active = true;
+    const syncCustomAudio = async (forceApplySelected = false) => {
+      try {
+        const list = await listCustomAudioTracks();
+        if (!active) return;
+        setCustomTracks(list);
+        let selId: string | null = null;
+        try {
+          selId = window.localStorage.getItem(SELECTED_CUSTOM_AUDIO_KEY);
+        } catch {
+          selId = null;
+        }
+        if (selId) {
+          const match = list.find((t) => t.id === selId);
+          if (match && (forceApplySelected || appliedCustomIdRef.current !== match.id)) {
+            appliedCustomIdRef.current = match.id;
+            const file = new File([match.blob], match.name, {
+              type: match.mimeType || match.blob.type || 'audio/mpeg',
+            });
+            await applyMusicFile(file, `${match.name} (Saved)`, `custom:${match.id}`);
+          }
+        }
+      } catch {
+        // ignore IndexedDB read errors
+      }
+    };
+    void syncCustomAudio(false);
+    const onCustomChanged = () => {
+      void syncCustomAudio(true);
+    };
+    window.addEventListener(CUSTOM_AUDIO_CHANGED_EVENT, onCustomChanged);
+    window.addEventListener('storage', onCustomChanged);
+    return () => {
+      active = false;
+      window.removeEventListener(CUSTOM_AUDIO_CHANGED_EVENT, onCustomChanged);
+      window.removeEventListener('storage', onCustomChanged);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Persist Studio draft (debounced) so refreshing keeps photos, audio, order, and settings
@@ -562,6 +615,10 @@ export function StudioView({
       catalogPreviewRef.current.src = '';
       catalogPreviewRef.current = null;
     }
+    if (catalogPreviewUrlRef.current) {
+      URL.revokeObjectURL(catalogPreviewUrlRef.current);
+      catalogPreviewUrlRef.current = null;
+    }
     setPreviewingTrackId(null);
   };
 
@@ -586,11 +643,58 @@ export function StudioView({
     });
   };
 
+  const toggleCustomTrackPreview = (track: CustomAudioTrackRecord) => {
+    const previewKey = `custom:${track.id}`;
+    if (previewingTrackId === previewKey) {
+      stopCatalogPreview();
+      return;
+    }
+    stopAudioPreview();
+    stopCatalogPreview();
+    const url = URL.createObjectURL(track.blob);
+    catalogPreviewUrlRef.current = url;
+    const audio = new Audio(url);
+    audio.volume = Math.max(0.2, Math.min(1, musicVolume));
+    audio.onended = () => stopCatalogPreview();
+    audio.onerror = () => {
+      stopCatalogPreview();
+      setError(`Could not preview "${track.name}".`);
+    };
+    catalogPreviewRef.current = audio;
+    setPreviewingTrackId(previewKey);
+    void audio.play().catch(() => {
+      stopCatalogPreview();
+    });
+  };
+
+  const handleSelectCustomTrack = async (track: CustomAudioTrackRecord) => {
+    stopCatalogPreview();
+    setError(null);
+    const file = new File([track.blob], track.name, {
+      type: track.mimeType || track.blob.type || 'audio/mpeg',
+    });
+    appliedCustomIdRef.current = track.id;
+    try {
+      window.localStorage.setItem(SELECTED_CUSTOM_AUDIO_KEY, track.id);
+      window.dispatchEvent(new Event(CUSTOM_AUDIO_CHANGED_EVENT));
+    } catch {
+      // ignore storage errors
+    }
+    await applyMusicFile(file, `${track.name} (Saved)`, `custom:${track.id}`);
+    setNotice(`Selected saved audio "${track.name}". Trim, adjust volume, or preview below.`);
+  };
+
   const handleSelectBuiltInTrack = async (track: RoyaltyFreeTrack) => {
     stopCatalogPreview();
     setError(null);
     setLoadingAudio(true);
     try {
+      appliedCustomIdRef.current = null;
+      try {
+        window.localStorage.removeItem(SELECTED_CUSTOM_AUDIO_KEY);
+      } catch {
+        // ignore
+      }
       const file = await loadRoyaltyFreeTrackAsFile(track);
       await applyMusicFile(file, `${track.title} (CC0)`, track.id);
       setNotice(`Loaded built-in track "${track.title}". Trim, adjust volume, or preview below.`);
@@ -624,6 +728,15 @@ export function StudioView({
 
   const removeMusic = () => {
     clearMusicAudioElement();
+    if (selectedTrackId?.startsWith('custom:')) {
+      appliedCustomIdRef.current = null;
+      try {
+        window.localStorage.removeItem(SELECTED_CUSTOM_AUDIO_KEY);
+        window.dispatchEvent(new Event(CUSTOM_AUDIO_CHANGED_EVENT));
+      } catch {
+        // ignore
+      }
+    }
     setMusicFile(null);
     setSelectedTrackId(null);
     setAudioSourceLabel(null);
@@ -1251,6 +1364,59 @@ export function StudioView({
                 CC0 1.0 Licence
               </a>
             </div>
+
+            {customTracks.length > 0 && (
+              <div className="space-y-1.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-medium">
+                    My saved audio ({formatAudioCountLabel(customTracks.length, MAX_CUSTOM_AUDIO_TRACKS)})
+                  </span>
+                  <span className="text-[10px] text-[var(--fn-muted)]">Manage in Extras</span>
+                </div>
+                <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">
+                  {customTracks.map((track) => {
+                    const key = `custom:${track.id}`;
+                    const active = selectedTrackId === key;
+                    const isPreviewing = previewingTrackId === key;
+                    return (
+                      <div
+                        key={track.id}
+                        className={`border text-xs flex items-center gap-2 px-2 py-1.5 bg-[var(--fn-bg)] ${
+                          active
+                            ? 'border-[var(--fn-accent)]'
+                            : 'border-[var(--fn-border)] hover:border-[var(--fn-ink)]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleCustomTrackPreview(track)}
+                          aria-label={isPreviewing ? `Stop preview of ${track.name}` : `Preview ${track.name}`}
+                          className="w-8 h-8 border border-[var(--fn-border)] flex items-center justify-center shrink-0 cursor-pointer hover:border-[var(--fn-accent)]"
+                        >
+                          {isPreviewing ? (
+                            <Square className="w-3 h-3 text-[var(--fn-accent)]" />
+                          ) : (
+                            <Play className="w-3 h-3" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSelectCustomTrack(track)}
+                          className="flex-1 min-w-0 text-left cursor-pointer"
+                        >
+                          <span className="font-medium block truncate">{track.name}</span>
+                          <span className="text-[10px] text-[var(--fn-muted)] block tabular-nums">
+                            {track.durationSeconds > 0 ? `${track.durationSeconds.toFixed(1)}s · ` : ''}
+                            {formatBytes(track.sizeBytes)}
+                            {active ? ' · Selected' : ''}
+                          </span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-[var(--fn-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />

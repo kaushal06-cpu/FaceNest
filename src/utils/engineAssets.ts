@@ -163,33 +163,41 @@ export async function isValidAssetResponse(
   urlOrPath: string,
   resp: Response
 ): Promise<{ ok: boolean; reason?: string }> {
+  const ct = (resp?.headers?.get('content-type') || '').toLowerCase();
+  const lenHeader = resp?.headers?.get('content-length');
+  const parsedLen = lenHeader ? Number(lenHeader) : undefined;
+  const totalLength = parsedLen && Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
+  const meta = `HTTP ${resp?.status ?? 'none'}, type=${ct || 'unknown'}, bytes=${totalLength ?? 'unknown'}`;
+
   if (!resp || resp.status !== 200 || resp.type === 'opaque' || resp.type === 'error') {
     return {
       ok: false,
-      reason: `Unexpected HTTP status ${resp?.status ?? 'none'} (${resp?.type ?? 'unknown'}).`,
+      reason: `${meta} (${resp?.type ?? 'unknown'} response)`,
     };
   }
   const kind = getExpectedAssetKind(urlOrPath);
-  const ct = (resp.headers.get('content-type') || '').toLowerCase();
   if (kind === 'wasm' || kind === 'onnx') {
     if (ct.includes('text/html') || ct.includes('text/plain') || ct.includes('application/json')) {
-      return { ok: false, reason: `Unexpected content-type "${ct}" for ${kind} file.` };
+      return { ok: false, reason: `unexpected content-type for ${kind} (${meta})` };
     }
   } else if (kind === 'script') {
     if (ct.includes('text/html') || ct.includes('text/plain')) {
-      return { ok: false, reason: `Unexpected content-type "${ct}" for script file.` };
+      return { ok: false, reason: `unexpected content-type for script (${meta})` };
     }
   }
 
-  const lenHeader = resp.headers.get('content-length');
-  const parsedLen = lenHeader ? Number(lenHeader) : undefined;
-  const totalLength = parsedLen && Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
-
   try {
     const head = await readHeadBytes(resp, 64);
-    return isValidAssetHead(urlOrPath, head, totalLength);
-  } catch {
-    return { ok: false, reason: 'Could not read engine file header.' };
+    const headCheck = isValidAssetHead(urlOrPath, head, totalLength);
+    if (!headCheck.ok) {
+      return { ok: false, reason: `${headCheck.reason} (${meta})` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Could not read engine file header: ${err instanceof Error ? err.message : String(err)} (${meta})`,
+    };
   }
 }
 
@@ -268,7 +276,9 @@ export async function preflightVerifyEngineAssets(
   failed: Array<{ url: string; reason: string }>;
   clearedCount: number;
 }> {
-  const clearedCount = await scrubPoisonedEngineCaches(urls);
+  const clearedCount = options?.bypassCache
+    ? await deleteCachedEngineUrls(urls)
+    : await scrubPoisonedEngineCaches(urls);
   const failed: Array<{ url: string; reason: string }> = [];
 
   for (const url of urls) {
@@ -287,38 +297,44 @@ export async function preflightVerifyEngineAssets(
         // ignore
       }
       if (!check.ok) {
-        failed.push({ url, reason: check.reason || 'Invalid engine file.' });
+        const reason = check.reason || 'Invalid engine file.';
+        console.error('[FaceNest engine preflight failed]', url, reason);
+        failed.push({ url, reason });
       }
     } catch (err) {
-      failed.push({
-        url,
-        reason: err instanceof Error ? err.message : 'Network error loading engine file.',
-      });
+      const reason = err instanceof Error ? err.message : 'Network error loading engine file.';
+      console.error('[FaceNest engine preflight error]', url, reason);
+      failed.push({ url, reason });
     }
   }
 
   return { ok: failed.length === 0, failed, clearedCount };
 }
 
-export function formatFriendlyEngineError(rawMessage: string, failedAssets?: Array<{ url: string; reason: string }>): string {
+export function formatFriendlyEngineError(
+  rawMessage: string,
+  failedAssets?: Array<{ url: string; reason: string }>
+): string {
   const lower = (rawMessage || '').toLowerCase();
+  if (failedAssets && failedAssets.length > 0) {
+    console.error('[FaceNest engine load error]', rawMessage, failedAssets);
+    const details = failedAssets
+      .slice(0, 3)
+      .map((f) => `${f.url.split('/').pop() || f.url}: ${f.reason}`)
+      .join('; ');
+    return `The face engine files could not load properly (${details}). Your saved results are safe. Tap Retry to download a fresh copy.`;
+  }
+  console.error('[FaceNest engine load error]', rawMessage);
   if (
     lower.includes('magic word') ||
     lower.includes('4d 69 73 73') ||
     lower.includes('missing ort') ||
-    lower.includes('wasm') && lower.includes('expected') ||
-    (failedAssets && failedAssets.length > 0)
+    (lower.includes('wasm') && lower.includes('expected'))
   ) {
-    const names = failedAssets
-      ?.map((f) => f.url.split('/').pop() || f.url)
-      .slice(0, 3)
-      .join(', ');
-    return names
-      ? `The face engine files could not load properly (${names}). Your saved results are safe. Check your connection and tap Retry.`
-      : 'The face engine files did not load properly (a bad or incomplete file was received). Your saved results are safe. Check your connection and tap Retry.';
+    return `The face engine files could not load properly (${rawMessage}). Your saved results are safe. Tap Retry to download a fresh copy.`;
   }
   if (lower.includes('failed to fetch') || lower.includes('network')) {
-    return 'Could not download the on-device face engine. Your saved results are safe. Check your connection and tap Retry.';
+    return `Could not download the on-device face engine (${rawMessage}). Your saved results are safe. Check your connection and tap Retry.`;
   }
   return `${rawMessage} Your saved results are safe — tap Retry to try again.`;
 }
