@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Cloud, CloudOff, Download, Film, HardDrive, LogIn, LogOut, Pencil, RefreshCw, Search, Trash2, UploadCloud, Video } from 'lucide-react';
+import { Cloud, CloudOff, Download, FileSpreadsheet, Film, HardDrive, LogIn, LogOut, Pencil, RefreshCw, Search, Trash2, UploadCloud, Video } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
 import {
   backupRunToCloud,
@@ -44,8 +44,13 @@ import {
   triggerBlobDownload,
   triggerUrlDownload,
 } from '../utils/browserMedia';
+import {
+  buildExportItemsFromHistory,
+  buildStandaloneCsvFromItems,
+} from '../utils/findPeopleExport';
 import { formatDuration } from '../utils/scrfdMath';
 import type { BackendHealth, BackendRunSummary, EngineImportResult } from '../types/facenest';
+import { FindPeopleExportModal } from './FindPeopleExportModal';
 import { ProgressiveThumb } from './ProgressiveThumb';
 
 interface HistoryViewProps {
@@ -95,6 +100,7 @@ export function HistoryView({
   const [cloudBackups, setCloudBackups] = useState<CloudBackupSummary[]>([]);
   const [cloudBusy, setCloudBusy] = useState(false);
   const [confirmDeleteAllCloud, setConfirmDeleteAllCloud] = useState(false);
+  const [findExportEntry, setFindExportEntry] = useState<MediaHistoryRecord | null>(null);
 
   const backendOnline = Boolean(health?.ok);
 
@@ -426,17 +432,17 @@ export function HistoryView({
     }
 
     if (entry.kind === 'find-people' && entry.findPayload) {
-      const lines = ['Person,File,Source,Label,Tier,Score'];
-      const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
-      for (const m of entry.findPayload.matches) {
-        lines.push(
-          [esc(m.personName), esc(m.fileName), esc(m.kind), esc(m.label), esc(m.tier), m.score.toFixed(4)].join(',')
-        );
-      }
-      const csvBlob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+      const exportItems = buildExportItemsFromHistory(entry.findPayload);
+      const csvText = buildStandaloneCsvFromItems(exportItems, true);
+      const includedCount = exportItems.filter((i) => i.status !== 'rejected').length;
+      const excludedRejected = exportItems.length - includedCount;
+      const csvBlob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
       const base = sanitizeFilename(entry.title, 'find_people');
       triggerBlobDownload(csvBlob, `${base}_matches.csv`);
-      setNotice(`Downloaded ${entry.findPayload.matches.length} Find People match row(s) as CSV.`);
+      setNotice(
+        `Downloaded ${includedCount} match row(s) as ${base}_matches.csv` +
+          (excludedRejected > 0 ? ` (${excludedRejected} rejected excluded).` : '.')
+      );
     }
   };
 
@@ -924,7 +930,12 @@ export function HistoryView({
 
                     <p className="text-xs text-[var(--fn-muted)] tabular-nums">
                       {isFindPeople && item.findPayload
-                        ? `${item.findPayload.people.length} people · ${item.findPayload.matchedCount} confident · ${item.findPayload.possibleCount} possible · ${item.findPayload.totalSources} items scanned`
+                        ? `${item.findPayload.people.length} people · ${item.findPayload.matchedCount} confident · ${item.findPayload.possibleCount} possible · ${item.findPayload.totalSources} items scanned` +
+                          (item.findPayload.originalsSaved
+                            ? ' · Originals saved'
+                            : item.findPayload.originalsSavedCount
+                              ? ` · ${item.findPayload.originalsSavedCount}/${item.findPayload.originalsTotalCount ?? '?'} originals saved`
+                              : ' · Reselect to ZIP')
                         : `${item.resolution} · ${formatDuration(item.durationSeconds)}${isVideoExtract && item.frameCount ? ` · ${item.frameCount.toLocaleString()} frames` : ''}`}
                     </p>
                   </div>
@@ -950,15 +961,38 @@ export function HistoryView({
                     >
                       <Pencil className="w-3.5 h-3.5" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDownloadMedia(item)}
-                      className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] cursor-pointer"
-                      aria-label={`Download ${item.title}`}
-                      title={isFindPeople ? 'Download matches CSV' : isVideoExtract ? 'Download frames ZIP' : 'Download video'}
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                    </button>
+                    {isFindPeople && item.findPayload ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setFindExportEntry(item)}
+                          className="px-3 py-2 bg-[var(--fn-surface)] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          title="Download matched images as ZIP (with CSV inside)"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Download images (ZIP)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadMedia(item)}
+                          className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                          title="Download matches CSV (rejected excluded)"
+                        >
+                          <FileSpreadsheet className="w-3.5 h-3.5" />
+                          Download CSV
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadMedia(item)}
+                        className="p-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] cursor-pointer"
+                        aria-label={`Download ${item.title}`}
+                        title={isVideoExtract ? 'Download frames ZIP' : 'Download video'}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => void handleDeleteMedia(item.id)}
@@ -1029,6 +1063,16 @@ export function HistoryView({
             ))}
           </div>
         </section>
+      )}
+      {findExportEntry?.findPayload && (
+        <FindPeopleExportModal
+          title={findExportEntry.title}
+          historyId={findExportEntry.id}
+          items={buildExportItemsFromHistory(findExportEntry.findPayload)}
+          defaultIncludePossible={false}
+          onClose={() => setFindExportEntry(null)}
+          onNotice={(msg) => setNotice(msg)}
+        />
       )}
     </div>
   );

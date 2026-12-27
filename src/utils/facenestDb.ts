@@ -14,13 +14,14 @@ import {
 } from './previewUtils';
 
 const DB_NAME = 'facenest_browser_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const STORE_RUNS = 'runs';
 const STORE_CACHE = 'face_cache';
 const STORE_VIDEO_FRAMES = 'video_frames';
 const STORE_DRAFTS = 'drafts';
 const STORE_MEDIA_HISTORY = 'media_history';
+const STORE_FIND_SOURCES = 'find_sources';
 
 export interface StoredRunItem {
   id: string;
@@ -102,6 +103,28 @@ export interface StoredVideoFrameRecord {
   blob: Blob;
 }
 
+export interface StoredFindSourceRecord {
+  key: string; // `${historyId}::${sourceId}`
+  historyId: string;
+  sourceId: string;
+  fileName: string;
+  relPath: string;
+  sourceKind: 'image' | 'pdf-page' | 'video-frame';
+  pageNumber?: number;
+  totalPages?: number;
+  timestampSeconds?: number;
+  durationSeconds?: number;
+  videoFileName?: string;
+  containerFileName?: string;
+  sizeBytes: number;
+  mimeType: string;
+  isOriginal: boolean;
+  sha256?: string;
+  lastModified?: number;
+  blob: Blob;
+  savedAt: number;
+}
+
 export interface DraftSortItem {
   id: string;
   name: string;
@@ -132,6 +155,8 @@ export interface SortDraftRecord {
 export interface FindPeopleDraftRecord {
   id: 'find_draft';
   updatedAt: number;
+  activeHistoryId?: string;
+  keepLocalCopy?: boolean;
   crowdTilesEnabled: boolean;
   videoFps: number;
   speedProfile: 'responsive' | 'fast';
@@ -157,7 +182,19 @@ export interface FindPeopleDraftRecord {
     fileName: string;
     kind: 'image' | 'pdf' | 'video';
     pageNumber?: number;
+    totalPages?: number;
     timestampSeconds?: number;
+    durationSeconds?: number;
+    videoId?: string;
+    videoFileName?: string;
+    sourceSizeBytes?: number;
+    sourceSha256?: string;
+    sourceLastModified?: number;
+    containerFileName?: string;
+    containerSizeBytes?: number;
+    containerSha256?: string;
+    containerLastModified?: number;
+    mimeType?: string;
     label: string;
     width: number;
     height: number;
@@ -295,13 +332,34 @@ export interface FindPeopleHistoryPayload {
   confidentThreshold: number;
   status?: 'running' | 'paused' | 'stopped' | 'completed';
   completedIds?: string[];
+  keepLocalCopy?: boolean;
+  originalsSaved?: boolean;
+  originalsSavedCount?: number;
+  originalsTotalCount?: number;
+  originalsBytes?: number;
   matches: Array<{
     matchId?: string;
     faceIndex?: number;
     sourceId: string;
     label: string;
     fileName: string;
+    relPath?: string;
     kind: 'image' | 'pdf' | 'video';
+    pageNumber?: number;
+    totalPages?: number;
+    timestampSeconds?: number;
+    durationSeconds?: number;
+    videoId?: string;
+    videoFileName?: string;
+    sourceSizeBytes?: number;
+    sourceSha256?: string;
+    sourceLastModified?: number;
+    containerFileName?: string;
+    containerSizeBytes?: number;
+    containerSha256?: string;
+    containerLastModified?: number;
+    mimeType?: string;
+    hasSavedOriginal?: boolean;
     personId: string;
     personName: string;
     score: number;
@@ -370,6 +428,10 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_MEDIA_HISTORY)) {
         db.createObjectStore(STORE_MEDIA_HISTORY, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_FIND_SOURCES)) {
+        const fs = db.createObjectStore(STORE_FIND_SOURCES, { keyPath: 'key' });
+        fs.createIndex('by_history', 'historyId', { unique: false });
       }
     };
     req.onsuccess = () => {
@@ -519,6 +581,82 @@ export async function clearVideoRunFrames(videoRunId: string): Promise<void> {
   });
 }
 
+export async function saveFindSourceBlob(record: StoredFindSourceRecord): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_FIND_SOURCES, 'readwrite');
+  tx.objectStore(STORE_FIND_SOURCES).put(record);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to save matched file in browser storage.'));
+  });
+}
+
+export async function getFindSourceBlob(
+  historyId: string,
+  sourceId: string
+): Promise<StoredFindSourceRecord | null> {
+  if (!historyId || !sourceId) return null;
+  const db = await openDb();
+  const tx = db.transaction(STORE_FIND_SOURCES, 'readonly');
+  const val = await reqToPromise(tx.objectStore(STORE_FIND_SOURCES).get(`${historyId}::${sourceId}`));
+  return (val as StoredFindSourceRecord | undefined) ?? null;
+}
+
+export async function getFindSourceMetasForHistory(
+  historyId: string
+): Promise<Map<string, Omit<StoredFindSourceRecord, 'blob'> & { blobSize: number }>> {
+  const out = new Map<string, Omit<StoredFindSourceRecord, 'blob'> & { blobSize: number }>();
+  if (!historyId) return out;
+  const db = await openDb();
+  const tx = db.transaction(STORE_FIND_SOURCES, 'readonly');
+  const idx = tx.objectStore(STORE_FIND_SOURCES).index('by_history');
+  await new Promise<void>((resolve, reject) => {
+    const req = idx.openCursor(IDBKeyRange.only(historyId));
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve();
+        return;
+      }
+      const val = cursor.value as StoredFindSourceRecord;
+      const { blob, ...rest } = val;
+      out.set(val.sourceId, { ...rest, blobSize: blob?.size ?? val.sizeBytes ?? 0 });
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error ?? new Error('Failed to read saved Find People files.'));
+  });
+  return out;
+}
+
+export async function getFindSourceStatsForHistory(
+  historyId: string
+): Promise<{ count: number; totalBytes: number }> {
+  if (!historyId) return { count: 0, totalBytes: 0 };
+  const metas = await getFindSourceMetasForHistory(historyId);
+  let count = 0;
+  let totalBytes = 0;
+  for (const m of metas.values()) {
+    if (m.isOriginal && m.blobSize > 0) {
+      count += 1;
+      totalBytes += m.blobSize;
+    }
+  }
+  return { count, totalBytes };
+}
+
+export async function deleteFindSourcesForHistory(historyId: string): Promise<void> {
+  if (!historyId) return;
+  const db = await openDb();
+  const tx = db.transaction(STORE_FIND_SOURCES, 'readwrite');
+  const idx = tx.objectStore(STORE_FIND_SOURCES).index('by_history');
+  const keys = await reqToPromise(idx.getAllKeys(historyId));
+  for (const k of keys) tx.objectStore(STORE_FIND_SOURCES).delete(k);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to clear saved Find People files.'));
+  });
+}
+
 export type AnyDraftRecord =
   | SortDraftRecord
   | VideoDraftRecord
@@ -596,6 +734,9 @@ export async function deleteMediaHistoryEntry(id: string): Promise<void> {
   if (entry?.videoRunId) {
     await clearVideoRunFrames(entry.videoRunId).catch(() => {});
   }
+  if (entry?.kind === 'find-people') {
+    await deleteFindSourcesForHistory(id).catch(() => {});
+  }
   const db = await openDb();
   const tx = db.transaction(STORE_MEDIA_HISTORY, 'readwrite');
   tx.objectStore(STORE_MEDIA_HISTORY).delete(id);
@@ -642,7 +783,7 @@ export async function getStorageEstimateInfo(): Promise<StorageEstimateInfo> {
 export async function clearAllBrowserData(): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(
-    [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_DRAFTS, STORE_MEDIA_HISTORY],
+    [STORE_RUNS, STORE_CACHE, STORE_VIDEO_FRAMES, STORE_DRAFTS, STORE_MEDIA_HISTORY, STORE_FIND_SOURCES],
     'readwrite'
   );
   tx.objectStore(STORE_RUNS).clear();
@@ -650,6 +791,7 @@ export async function clearAllBrowserData(): Promise<void> {
   tx.objectStore(STORE_VIDEO_FRAMES).clear();
   tx.objectStore(STORE_DRAFTS).clear();
   tx.objectStore(STORE_MEDIA_HISTORY).clear();
+  tx.objectStore(STORE_FIND_SOURCES).clear();
   await new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('Failed to clear saved browser data.'));

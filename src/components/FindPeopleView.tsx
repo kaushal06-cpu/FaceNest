@@ -5,6 +5,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   Film,
   FileText,
   FolderOpen,
@@ -70,12 +71,22 @@ import { renderPdfToPages } from '../utils/pdfRender';
 import { makeFaceCropDataUrl, normalizeBbox } from '../utils/previewUtils';
 import {
   getDraftRecord,
+  getFindSourceBlob,
   makeThumbnailDataUrl,
   saveDraftRecord,
+  saveFindSourceBlob,
   saveMediaHistoryEntry,
+  sha256Blob,
   type FindPeopleDraftRecord,
   type MediaHistoryRecord,
 } from '../utils/facenestDb';
+import {
+  buildExportItemsFromHistory,
+  buildExportItemsFromLive,
+  buildStandaloneCsvFromItems,
+  type FindExportSourceMeta,
+} from '../utils/findPeopleExport';
+import { FindPeopleExportModal } from './FindPeopleExportModal';
 import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
 import {
   recordBulkUserLearningFeedback,
@@ -265,6 +276,13 @@ export function FindPeopleView({
     DEFAULT_FIND_CONFIDENT_THRESHOLD
   );
   const [includePossibleInExport, setIncludePossibleInExport] = useState(false);
+  const [keepLocalCopy, setKeepLocalCopy] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('facenest_find_keep_copy') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const [isScanning, setIsScanning] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -305,6 +323,8 @@ export function FindPeopleView({
     () => new Map()
   );
   const sourceBlobsRef = useRef<Map<string, Blob>>(new Map());
+  const sourceMetasRef = useRef<Map<string, Partial<FindExportSourceMeta>>>(new Map());
+  const activeHistoryIdRef = useRef<string | null>(null);
   const videoFilesRef = useRef<Map<string, File>>(new Map());
   const previewUrlsToRevokeRef = useRef<string[]>([]);
 
@@ -325,6 +345,11 @@ export function FindPeopleView({
   } | null>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportModalTarget, setExportModalTarget] = useState<
+    | { mode: 'live' }
+    | { mode: 'history'; entry: MediaHistoryRecord }
+    | null
+  >(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -343,6 +368,14 @@ export function FindPeopleView({
     saveFindPeople(people);
   }, [people]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('facenest_find_keep_copy', keepLocalCopy ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [keepLocalCopy]);
+
   // Restore saved Find My People draft after reload (settings, scanned metadata, overrides).
   useEffect(() => {
     if (draftRestoredRef.current) return;
@@ -359,6 +392,12 @@ export function FindPeopleView({
           setConfidentThreshold(draft.confidentThreshold);
         }
         setIncludePossibleInExport(Boolean(draft.includePossibleInExport));
+        if (typeof draft.keepLocalCopy === 'boolean') {
+          setKeepLocalCopy(draft.keepLocalCopy);
+        }
+        if (draft.activeHistoryId) {
+          activeHistoryIdRef.current = draft.activeHistoryId;
+        }
         if (draft.people.length > 0 && people.length === 0) {
           setPeople(
             draft.people.map((p) => ({
@@ -385,29 +424,47 @@ export function FindPeopleView({
           );
         }
         if (draft.scannedSources.length > 0) {
-          const restoredSources: ScannedSourceRecord[] = draft.scannedSources.map((s) => ({
-            sourceItem: {
-              id: s.id,
-              sourceKind:
-                s.kind === 'pdf'
-                  ? 'pdf-page'
-                  : s.kind === 'video'
-                    ? 'video-frame'
-                    : 'image',
-              fileName: s.fileName,
-              relPath: s.label || s.fileName,
-              pageNumber: s.pageNumber,
-              timestampSeconds: s.timestampSeconds,
-            },
-            faces: s.faces.map((f, idx) => ({
-              faceIndex: idx,
-              bboxNorm: f.bboxNorm,
-              detScore: f.detScore,
-              blurScore: f.blurScore,
-              faceSizePx: f.faceSizePx,
-              embedding: f.embedding,
-            })),
-          }));
+          const restoredMetas = new Map<string, Partial<FindExportSourceMeta>>();
+          const restoredSources: ScannedSourceRecord[] = draft.scannedSources.map((s) => {
+            restoredMetas.set(s.id, {
+              sourceSizeBytes: s.sourceSizeBytes,
+              sourceSha256: s.sourceSha256,
+              sourceLastModified: s.sourceLastModified,
+              containerFileName: s.containerFileName,
+              containerSizeBytes: s.containerSizeBytes,
+              containerSha256: s.containerSha256,
+              containerLastModified: s.containerLastModified,
+              mimeType: s.mimeType,
+            });
+            return {
+              sourceItem: {
+                id: s.id,
+                sourceKind:
+                  s.kind === 'pdf'
+                    ? 'pdf-page'
+                    : s.kind === 'video'
+                      ? 'video-frame'
+                      : 'image',
+                fileName: s.fileName,
+                relPath: s.label || s.fileName,
+                pageNumber: s.pageNumber,
+                totalPages: s.totalPages,
+                timestampSeconds: s.timestampSeconds,
+                durationSeconds: s.durationSeconds,
+                videoId: s.videoId,
+                videoFileName: s.videoFileName,
+              },
+              faces: s.faces.map((f, idx) => ({
+                faceIndex: idx,
+                bboxNorm: f.bboxNorm,
+                detScore: f.detScore,
+                blurScore: f.blurScore,
+                faceSizePx: f.faceSizePx,
+                embedding: f.embedding,
+              })),
+            };
+          });
+          sourceMetasRef.current = restoredMetas;
           setScannedSources(restoredSources);
 
           const restoredOverrides = new Map<string, 'confirmed' | 'rejected'>(
@@ -522,6 +579,8 @@ export function FindPeopleView({
   ): FindPeopleDraftRecord => ({
     id: 'find_draft',
     updatedAt: Date.now(),
+    activeHistoryId: activeHistoryIdRef.current ?? undefined,
+    keepLocalCopy,
     crowdTilesEnabled,
     videoFps,
     speedProfile,
@@ -541,30 +600,45 @@ export function FindPeopleView({
       kind: f.kind,
       sizeBytes: f.file.size,
     })),
-    scannedSources: scannedSources.slice(0, 800).map((s) => ({
-      id: s.sourceItem.id,
-      fileKey: s.sourceItem.relPath || s.sourceItem.fileName,
-      fileName: s.sourceItem.fileName,
-      kind:
-        s.sourceItem.sourceKind === 'pdf-page'
-          ? 'pdf'
-          : s.sourceItem.sourceKind === 'video-frame'
-            ? 'video'
-            : 'image',
-      pageNumber: s.sourceItem.pageNumber,
-      timestampSeconds: s.sourceItem.timestampSeconds,
-      label: s.sourceItem.relPath || s.sourceItem.fileName,
-      width: 0,
-      height: 0,
-      faces: s.faces.map((f) => ({
-        faceId: `${s.sourceItem.id}_f${f.faceIndex}`,
-        bboxNorm: f.bboxNorm,
-        detScore: f.detScore,
-        blurScore: f.blurScore,
-        faceSizePx: f.faceSizePx,
-        embedding: f.embedding,
-      })),
-    })),
+    scannedSources: scannedSources.slice(0, 800).map((s) => {
+      const meta = sourceMetasRef.current.get(s.sourceItem.id);
+      return {
+        id: s.sourceItem.id,
+        fileKey: s.sourceItem.relPath || s.sourceItem.fileName,
+        fileName: s.sourceItem.fileName,
+        kind:
+          s.sourceItem.sourceKind === 'pdf-page'
+            ? 'pdf'
+            : s.sourceItem.sourceKind === 'video-frame'
+              ? 'video'
+              : 'image',
+        pageNumber: s.sourceItem.pageNumber,
+        totalPages: s.sourceItem.totalPages,
+        timestampSeconds: s.sourceItem.timestampSeconds,
+        durationSeconds: s.sourceItem.durationSeconds,
+        videoId: s.sourceItem.videoId,
+        videoFileName: s.sourceItem.videoFileName,
+        sourceSizeBytes: meta?.sourceSizeBytes,
+        sourceSha256: meta?.sourceSha256,
+        sourceLastModified: meta?.sourceLastModified,
+        containerFileName: meta?.containerFileName,
+        containerSizeBytes: meta?.containerSizeBytes,
+        containerSha256: meta?.containerSha256,
+        containerLastModified: meta?.containerLastModified,
+        mimeType: meta?.mimeType,
+        label: s.sourceItem.relPath || s.sourceItem.fileName,
+        width: 0,
+        height: 0,
+        faces: s.faces.map((f) => ({
+          faceId: `${s.sourceItem.id}_f${f.faceIndex}`,
+          bboxNorm: f.bboxNorm,
+          detScore: f.detScore,
+          blurScore: f.blurScore,
+          faceSizePx: f.faceSizePx,
+          embedding: f.embedding,
+        })),
+      };
+    }),
     matchOverrides: Array.from(overrideDecisions.entries()).map(([k, v]) => [
       k,
       { status: v, personId: k.split('::')[0] ?? '', autoMatched: true },
@@ -604,6 +678,7 @@ export function FindPeopleView({
     speedProfile,
     confidentThreshold,
     includePossibleInExport,
+    keepLocalCopy,
     people,
     queuedFiles,
     scannedSources,
@@ -1055,6 +1130,7 @@ export function FindPeopleView({
     }
     setSourcePreviewUrls(new Map());
     sourceBlobsRef.current = new Map();
+    sourceMetasRef.current = new Map();
     videoFilesRef.current = new Map();
     setScannedSources([]);
     setFrozenMatches([]);
@@ -1092,6 +1168,7 @@ export function FindPeopleView({
     const collectedSources: ScannedSourceRecord[] = [];
     const nextPreviewUrls = new Map<string, string>();
     const nextBlobs = new Map<string, Blob>();
+    const nextSourceMetas = new Map<string, Partial<FindExportSourceMeta>>();
     const nextVideoFiles = new Map<string, File>();
     const livePossibleThresh = Math.max(
       0.28,
@@ -1179,6 +1256,7 @@ export function FindPeopleView({
       if (!force && now - liveFlushAtRef.current < minGap) return;
       liveFlushAtRef.current = now;
       sourceBlobsRef.current = nextBlobs;
+      sourceMetasRef.current = nextSourceMetas;
       videoFilesRef.current = nextVideoFiles;
       setSourcePreviewUrls(new Map(nextPreviewUrls));
       setScannedSources([...collectedSources]);
@@ -1195,9 +1273,13 @@ export function FindPeopleView({
 
     try {
       const activeHistoryId = `find_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      activeHistoryIdRef.current = activeHistoryId;
       const titleNames = readyPeople.slice(0, 3).map((p) => p.name).join(', ');
       const extraCount = readyPeople.length > 3 ? ` +${readyPeople.length - 3}` : '';
       const historyThumbMemo = new Map<string, string>();
+      const savedOriginalSourceIds = new Set<string>();
+      let savedOriginalBytes = 0;
+      let originalSaveFailedCount = 0;
       const completedSourceIds: string[] = [];
       let lastHistorySaveMs = 0;
       let lastHistorySaveCount = 0;
@@ -1268,6 +1350,42 @@ export function FindPeopleView({
                 }
               }
             }
+            const meta = nextSourceMetas.get(m.sourceItem.id);
+            const srcBlob = nextBlobs.get(m.sourceItem.id);
+            if (
+              keepLocalCopy &&
+              srcBlob &&
+              srcBlob.size > 0 &&
+              !savedOriginalSourceIds.has(m.sourceItem.id)
+            ) {
+              try {
+                await saveFindSourceBlob({
+                  key: `${activeHistoryId}::${m.sourceItem.id}`,
+                  historyId: activeHistoryId,
+                  sourceId: m.sourceItem.id,
+                  fileName: m.sourceItem.fileName,
+                  relPath: m.sourceItem.relPath || m.sourceItem.fileName,
+                  sourceKind: m.sourceItem.sourceKind,
+                  pageNumber: m.sourceItem.pageNumber,
+                  totalPages: m.sourceItem.totalPages,
+                  timestampSeconds: m.sourceItem.timestampSeconds,
+                  durationSeconds: m.sourceItem.durationSeconds,
+                  videoFileName: m.sourceItem.videoFileName,
+                  containerFileName: meta?.containerFileName,
+                  sizeBytes: srcBlob.size,
+                  mimeType: meta?.mimeType || srcBlob.type || 'image/jpeg',
+                  isOriginal: true,
+                  sha256: meta?.sourceSha256,
+                  lastModified: meta?.sourceLastModified,
+                  blob: srcBlob,
+                  savedAt: Date.now(),
+                });
+                savedOriginalSourceIds.add(m.sourceItem.id);
+                savedOriginalBytes += srcBlob.size;
+              } catch {
+                originalSaveFailedCount += 1;
+              }
+            }
             const ov = matchOverrides.get(m.id);
             savedMatches.push({
               matchId: m.id,
@@ -1275,12 +1393,28 @@ export function FindPeopleView({
               sourceId: m.sourceItem.id,
               label: m.sourceItem.relPath || m.sourceItem.fileName,
               fileName: m.sourceItem.fileName,
+              relPath: m.sourceItem.relPath || m.sourceItem.fileName,
               kind:
                 m.sourceItem.sourceKind === 'pdf-page'
                   ? 'pdf'
                   : m.sourceItem.sourceKind === 'video-frame'
                     ? 'video'
                     : 'image',
+              pageNumber: m.sourceItem.pageNumber,
+              totalPages: m.sourceItem.totalPages,
+              timestampSeconds: m.sourceItem.timestampSeconds,
+              durationSeconds: m.sourceItem.durationSeconds,
+              videoId: m.sourceItem.videoId,
+              videoFileName: m.sourceItem.videoFileName,
+              sourceSizeBytes: meta?.sourceSizeBytes ?? srcBlob?.size,
+              sourceSha256: meta?.sourceSha256,
+              sourceLastModified: meta?.sourceLastModified,
+              containerFileName: meta?.containerFileName,
+              containerSizeBytes: meta?.containerSizeBytes,
+              containerSha256: meta?.containerSha256,
+              containerLastModified: meta?.containerLastModified,
+              mimeType: meta?.mimeType || srcBlob?.type,
+              hasSavedOriginal: savedOriginalSourceIds.has(m.sourceItem.id),
               personId: m.personId,
               personName: peopleById.get(m.personId)?.name ?? m.personId,
               score: m.score,
@@ -1297,12 +1431,18 @@ export function FindPeopleView({
             });
           }
 
+          const uniqueMatchedSourceIds = new Set(currentMatches.map((m) => m.sourceItem.id));
+          const allOriginalsSaved =
+            uniqueMatchedSourceIds.size === 0
+              ? keepLocalCopy
+              : savedOriginalSourceIds.size >= uniqueMatchedSourceIds.size;
+
           const historyEntry: MediaHistoryRecord = {
             id: activeHistoryId,
             kind: 'find-people',
             title: `Find: ${titleNames}${extraCount}`,
             createdAt: Date.now(),
-            sizeBytes: 0,
+            sizeBytes: savedOriginalBytes,
             durationSeconds: (performance.now() - startMs) / 1000,
             resolution:
               status === 'completed'
@@ -1328,6 +1468,11 @@ export function FindPeopleView({
               confidentThreshold,
               status,
               completedIds: [...completedSourceIds],
+              keepLocalCopy,
+              originalsSaved: keepLocalCopy && allOriginalsSaved && originalSaveFailedCount === 0,
+              originalsSavedCount: savedOriginalSourceIds.size,
+              originalsTotalCount: uniqueMatchedSourceIds.size,
+              originalsBytes: savedOriginalBytes,
               matches: savedMatches,
             },
           };
@@ -1395,6 +1540,20 @@ export function FindPeopleView({
             // Limit memory: only retain preview ObjectURL & Blob for photos that contain detected faces.
             if (detected.length > 0) {
               trackBlob(item.id, item.file, true);
+              let imgSha: string | undefined;
+              if (item.file.size <= 50 * 1024 * 1024) {
+                try {
+                  imgSha = await sha256Blob(item.file);
+                } catch {
+                  imgSha = undefined;
+                }
+              }
+              nextSourceMetas.set(item.id, {
+                sourceSizeBytes: item.file.size,
+                sourceSha256: imgSha,
+                sourceLastModified: item.file.lastModified,
+                mimeType: item.file.type || 'image/jpeg',
+              });
             }
             const recMatches =
               detected.length > 0
@@ -1455,6 +1614,14 @@ export function FindPeopleView({
           crossOriginIsolated: pool.crossOriginIsolated,
         });
         try {
+          let pdfSha: string | undefined;
+          if (pdfItem.file.size <= 100 * 1024 * 1024) {
+            try {
+              pdfSha = await sha256Blob(pdfItem.file);
+            } catch {
+              pdfSha = undefined;
+            }
+          }
           const pages = await renderPdfToPages(pdfItem.file, {
             scale: 1.5,
             maxDim: crowdTilesEnabled ? 1800 : 1400,
@@ -1496,6 +1663,14 @@ export function FindPeopleView({
               };
               collectedSources.push(rec);
               trackBlob(pageId, page.blob, true);
+              nextSourceMetas.set(pageId, {
+                sourceSizeBytes: page.blob.size,
+                mimeType: page.blob.type || 'image/jpeg',
+                containerFileName: pdfItem.file.name,
+                containerSizeBytes: pdfItem.file.size,
+                containerSha256: pdfSha,
+                containerLastModified: pdfItem.file.lastModified,
+              });
               const recMatches =
                 detected.length > 0
                   ? rematchAllSources([rec], readyPeople, {
@@ -1549,6 +1724,14 @@ export function FindPeopleView({
         let durationSec = 0;
 
         try {
+          let vidSha: string | undefined;
+          if (vidItem.file.size <= 100 * 1024 * 1024) {
+            try {
+              vidSha = await sha256Blob(vidItem.file);
+            } catch {
+              vidSha = undefined;
+            }
+          }
           const streamRes = await streamBrowserVideoFrames(vidItem.file, {
             mode: 'fps',
             fps: videoFps,
@@ -1589,6 +1772,14 @@ export function FindPeopleView({
               let recMatches: FindMatchEntry[] = [];
               if (detected.length > 0) {
                 trackBlob(frameId, frame.blob, true);
+                nextSourceMetas.set(frameId, {
+                  sourceSizeBytes: frame.blob.size,
+                  mimeType: frame.blob.type || 'image/jpeg',
+                  containerFileName: vidItem.file.name,
+                  containerSizeBytes: vidItem.file.size,
+                  containerSha256: vidSha,
+                  containerLastModified: vidItem.file.lastModified,
+                });
                 recMatches = rematchAllSources([rec], readyPeople, {
                   confidentThreshold,
                   possibleThreshold: livePossibleThresh,
@@ -1655,11 +1846,19 @@ export function FindPeopleView({
       setNotice(
         cancelScanRef.current
           ? `Stopped after ${collectedSources.length} item(s). Saved to History so you can reopen or continue.`
-          : `Finished searching ${collectedSources.length} item(s) across ${totalFacesFound} detected faces in ${elapsedSec.toFixed(1)}s on-device.`
+          : `Finished searching ${collectedSources.length} item(s) across ${totalFacesFound} detected faces in ${elapsedSec.toFixed(1)}s on-device.` +
+            (keepLocalCopy
+              ? ' Matched originals are saved privately in this browser for reload & History ZIP downloads.'
+              : ' Originals were not saved locally; turn on "Keep private local copy" next time or reselect files when downloading later.')
       );
 
-      // Finalize the History record created at scan start (keeps saved previews on both stopped & finished runs).
+      // Finalize the History record created at scan start (keeps saved previews & optional originals on both stopped & finished runs).
       await persistHistorySnapshot(cancelScanRef.current ? 'stopped' : 'completed', true);
+      if (keepLocalCopy && originalSaveFailedCount > 0) {
+        setError(
+          `Browser storage was full — ${originalSaveFailedCount} matched original(s) could not be saved locally. You can reselect them when downloading ZIP.`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Find People scan failed.');
     } finally {
@@ -2133,59 +2332,32 @@ export function FindPeopleView({
     setVideoPlayerState({ url, fileName: videoFileName, startSeconds, personName });
   };
 
-  const handleExportZip = async () => {
+  const handleExportZip = () => {
     if (matches.length === 0) return;
-    setIsExporting(true);
-    try {
-      const entries: Array<{ name: string; data: Uint8Array }> = [];
-      const usedPerFolder = new Map<string, Set<string>>();
+    setExportModalTarget({ mode: 'live' });
+  };
 
-      for (const person of people) {
-        const conf = confidentByPerson.get(person.id) ?? [];
-        const poss = includePossibleInExport ? possibleByPerson.get(person.id) ?? [] : [];
-        const allForPerson = [...conf, ...poss];
-        if (allForPerson.length === 0) continue;
+  const handleExportCsv = () => {
+    if (matches.length === 0) return;
+    const exportItems = buildExportItemsFromLive(matches, people, sourceMetasRef.current);
+    const csv = buildStandaloneCsvFromItems(exportItems, includePossibleInExport);
+    const rowCount = exportItems.filter(
+      (i) => i.status === 'confident' || i.status === 'confirmed' || (includePossibleInExport && i.status === 'possible')
+    ).length;
+    triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'FaceNest_Find_People_matches.csv');
+    setNotice(`Downloaded ${rowCount} match row(s) as FaceNest_Find_People_matches.csv (rejected excluded).`);
+  };
 
-        const baseFolder = sanitizeFolderName(person.name);
-        for (const m of allForPerson) {
-          const blob = sourceBlobsRef.current.get(m.sourceItem.id);
-          if (!blob || blob.size === 0) continue;
-          const folder = m.status === 'possible' ? `${baseFolder}/Possible` : baseFolder;
-          const used = usedPerFolder.get(folder) ?? new Set<string>();
-          usedPerFolder.set(folder, used);
-
-          let nm = m.sourceItem.fileName;
-          let counter = 1;
-          while (used.has(nm.toLowerCase())) {
-            const dot = m.sourceItem.fileName.lastIndexOf('.');
-            nm =
-              dot >= 0
-                ? `${m.sourceItem.fileName.slice(0, dot)}_${counter}${m.sourceItem.fileName.slice(dot)}`
-                : `${m.sourceItem.fileName}_${counter}`;
-            counter += 1;
-          }
-          used.add(nm.toLowerCase());
-          entries.push({
-            name: `${folder}/${nm}`,
-            data: new Uint8Array(await blob.arrayBuffer()),
-          });
-        }
-      }
-
-      const csvText = buildFindPeopleCsv(matches, people, includePossibleInExport);
-      entries.push({
-        name: 'matches.csv',
-        data: new TextEncoder().encode(csvText),
-      });
-
-      const zipBlob = createZipBlob(entries);
-      triggerBlobDownload(zipBlob, 'FaceNest_Find_People.zip');
-      setNotice(`Exported ${entries.length - 1} matched file(s) plus matches.csv.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'ZIP export failed.');
-    } finally {
-      setIsExporting(false);
-    }
+  const handleExportHistoryCsv = (entry: MediaHistoryRecord) => {
+    if (!entry.findPayload) return;
+    const exportItems = buildExportItemsFromHistory(entry.findPayload);
+    const csv = buildStandaloneCsvFromItems(exportItems, includePossibleInExport);
+    const rowCount = exportItems.filter(
+      (i) => i.status === 'confident' || i.status === 'confirmed' || (includePossibleInExport && i.status === 'possible')
+    ).length;
+    const base = sanitizeFilename(entry.title, 'find_people');
+    triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `${base}_matches.csv`);
+    setNotice(`Downloaded ${rowCount} match row(s) as ${base}_matches.csv (rejected excluded).`);
   };
 
   const handleRenamePerson = (personId: string, nextNameRaw: string) => {
@@ -2202,9 +2374,15 @@ export function FindPeopleView({
     entry: FindMatchEntry,
     withSquares: boolean
   ) => {
-    const blob = sourceBlobsRef.current.get(entry.sourceItem.id);
+    let blob: Blob | undefined | null = sourceBlobsRef.current.get(entry.sourceItem.id);
+    if ((!blob || blob.size === 0) && activeHistoryIdRef.current) {
+      const saved = await getFindSourceBlob(activeHistoryIdRef.current, entry.sourceItem.id).catch(() => null);
+      if (saved?.isOriginal && saved.blob && saved.blob.size > 0) {
+        blob = saved.blob;
+      }
+    }
     if (!blob || blob.size === 0) {
-      setError('Image data is no longer available in memory. Rescan to download.');
+      setError('Original file is not saved locally — use "Download images (ZIP)" to reselect safely.');
       return;
     }
     const baseName = entry.sourceItem.fileName.replace(/\.[^.]+$/, '');
@@ -2862,6 +3040,21 @@ export function FindPeopleView({
               </button>
             )}
           </div>
+
+          <div className="pt-2 border-t border-[var(--fn-border)]">
+            <label className="flex items-start justify-between gap-3 text-xs cursor-pointer">
+              <span className="text-[var(--fn-muted)]">
+                <span className="text-[var(--fn-ink)] font-medium block">Keep private local copy (optional)</span>
+                Saves matched original photos, PDF pages &amp; video frames privately in this browser so ZIP downloads work after reload and from History.
+              </span>
+              <input
+                type="checkbox"
+                checked={keepLocalCopy}
+                onChange={(e) => setKeepLocalCopy(e.target.checked)}
+                className="mt-0.5 accent-[var(--fn-accent)] shrink-0"
+              />
+            </label>
+          </div>
         </aside>
       </section>
 
@@ -2950,6 +3143,24 @@ export function FindPeopleView({
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                disabled={hRows.length === 0}
+                onClick={() => setExportModalTarget({ mode: 'history', entry: reopenedHistory })}
+                className="min-h-[40px] px-3 py-1.5 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download images (ZIP)
+              </button>
+              <button
+                type="button"
+                disabled={hRows.length === 0}
+                onClick={() => handleExportHistoryCsv(reopenedHistory)}
+                className="min-h-[40px] px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                Download CSV
+              </button>
               <button
                 type="button"
                 onClick={() => setReopenedHistory(null)}
@@ -3173,16 +3384,25 @@ export function FindPeopleView({
                   onChange={(e) => setIncludePossibleInExport(e.target.checked)}
                   className="accent-[var(--fn-accent)]"
                 />
-                <span>Include Maybe in export</span>
+                <span>Include Possible subfolder</span>
               </label>
               <button
                 type="button"
                 disabled={isExporting || (totalConfidentCount === 0 && (!includePossibleInExport || totalPossibleCount === 0))}
-                onClick={() => void handleExportZip()}
+                onClick={handleExportZip}
                 className="px-4 py-2.5 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
               >
                 {isExporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                Save ZIP + list
+                Download images (ZIP)
+              </button>
+              <button
+                type="button"
+                disabled={totalConfidentCount === 0 && (!includePossibleInExport || totalPossibleCount === 0)}
+                onClick={handleExportCsv}
+                className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                Download CSV
               </button>
             </div>
           </div>
@@ -4052,6 +4272,37 @@ export function FindPeopleView({
             </div>
           </div>
         </div>
+      )}
+
+      {exportModalTarget && (
+        exportModalTarget.mode === 'live' ? (
+          <FindPeopleExportModal
+            title={
+              lastHistoryEntry?.title ||
+              `Find_${people
+                .slice(0, 3)
+                .map((p) => p.name)
+                .join('_') || 'People'}`
+            }
+            historyId={activeHistoryIdRef.current}
+            items={buildExportItemsFromLive(matches, people, sourceMetasRef.current)}
+            memoryBlobs={sourceBlobsRef.current}
+            defaultIncludePossible={includePossibleInExport}
+            onIncludePossibleChange={setIncludePossibleInExport}
+            onClose={() => setExportModalTarget(null)}
+            onNotice={(msg) => setNotice(msg)}
+          />
+        ) : exportModalTarget.entry.findPayload ? (
+          <FindPeopleExportModal
+            title={exportModalTarget.entry.title}
+            historyId={exportModalTarget.entry.id}
+            items={buildExportItemsFromHistory(exportModalTarget.entry.findPayload)}
+            defaultIncludePossible={includePossibleInExport}
+            onIncludePossibleChange={setIncludePossibleInExport}
+            onClose={() => setExportModalTarget(null)}
+            onNotice={(msg) => setNotice(msg)}
+          />
+        ) : null
       )}
     </div>
   );
