@@ -135,23 +135,6 @@ export function getGroupPhotoIds(result: EngineImportResult): Set<string> {
 }
 
 /**
- * Estimates total IndexedDB bytes required to extract video frames at a given size limit.
- */
-export function estimateVideoStorageBytes(
-  expectedFrames: number,
-  maxEdge: number,
-  sourceWidth = 1280,
-  sourceHeight = 720
-): number {
-  const w = maxEdge > 0 ? Math.min(sourceWidth || 640, maxEdge) : sourceWidth || 1280;
-  const h = maxEdge > 0 ? Math.min(sourceHeight || 360, Math.round(maxEdge * 0.5625)) : sourceHeight || 720;
-  const pixels = Math.max(160 * 90, w * h);
-  // Empirically ~0.09–0.14 bytes/pixel at JPEG quality 0.80
-  const approxPerFrame = Math.max(8 * 1024, Math.min(350 * 1024, Math.round(pixels * 0.11)));
-  return Math.max(0, expectedFrames) * approxPerFrame;
-}
-
-/**
  * Moves a face from its current cluster into an existing target cluster.
  */
 export function moveFaceToCluster(

@@ -49,7 +49,10 @@ let detScratchSize = 0;
 let recScratchBuf: Float32Array | null = null;
 let recBatchScratchBuf: Float32Array | null = null;
 let recBatchScratchCap = 0;
-const sxLutCache = new Map<string, Int32Array>();
+const bilinearXLutCache = new Map<
+  string,
+  { x0: Int32Array; x1: Int32Array; fx: Float32Array; invFx: Float32Array }
+>();
 const MAX_REC_BATCH = 8;
 let recSupportsBatch = false;
 
@@ -89,19 +92,30 @@ function detectDynamicBatchSupport(sess: ort.InferenceSession): boolean {
   }
 }
 
-function getSxLut(srcW: number, newW: number, scale: number): Int32Array {
+function getBilinearXLut(srcW: number, newW: number, scale: number) {
   const key = `${srcW}:${newW}:${scale.toFixed(6)}`;
-  const hit = sxLutCache.get(key);
+  const hit = bilinearXLutCache.get(key);
   if (hit) return hit;
-  if (sxLutCache.size > 32) sxLutCache.clear();
-  const lut = new Int32Array(newW);
+  if (bilinearXLutCache.size > 32) bilinearXLutCache.clear();
+  const x0 = new Int32Array(newW);
+  const x1 = new Int32Array(newW);
+  const fx = new Float32Array(newW);
+  const invFx = new Float32Array(newW);
   const maxX = Math.max(0, srcW - 1);
   for (let dx = 0; dx < newW; dx++) {
-    const sx = Math.floor((dx + 0.5) / scale);
-    lut[dx] = sx < maxX ? sx : maxX;
+    const sx = (dx + 0.5) / scale - 0.5;
+    const clamped = sx < 0 ? 0 : sx > maxX ? maxX : sx;
+    const ix0 = Math.floor(clamped);
+    const ix1 = ix0 < maxX ? ix0 + 1 : maxX;
+    const f = clamped - ix0;
+    x0[dx] = ix0;
+    x1[dx] = ix1;
+    fx[dx] = f;
+    invFx[dx] = 1 - f;
   }
-  sxLutCache.set(key, lut);
-  return lut;
+  const entry = { x0, x1, fx, invFx };
+  bilinearXLutCache.set(key, entry);
+  return entry;
 }
 
 type GpuStatus = 'active' | 'off' | 'unavailable' | 'fallback';
@@ -572,20 +586,49 @@ function buildDetTensor(
   const plane = inputSize * inputSize;
   const chw = getDetScratch(inputSize);
   chw.fill(DET_PAD_VAL);
-  const sxLut = getSxLut(srcW, newW, scale);
-  const maxY = Math.max(0, srcH - 1);
-
-  for (let dy = 0; dy < newH; dy++) {
-    const syRaw = Math.floor((dy + 0.5) / scale);
-    const sy = syRaw < maxY ? syRaw : maxY;
-    const srcRowOff = sy * srcW;
-    const outRowBase = (dy + padY) * inputSize + padX;
-    for (let dx = 0; dx < newW; dx++) {
-      const sIdx = (srcRowOff + sxLut[dx]) << 2;
-      const pIdx = outRowBase + dx;
-      chw[pIdx] = (rgba[sIdx] - 127.5) * INV_128;
-      chw[plane + pIdx] = (rgba[sIdx + 1] - 127.5) * INV_128;
-      chw[2 * plane + pIdx] = (rgba[sIdx + 2] - 127.5) * INV_128;
+  if (newW === srcW && newH === srcH) {
+    for (let dy = 0; dy < newH; dy++) {
+      const srcRowOff = dy * srcW;
+      const outRowBase = (dy + padY) * inputSize + padX;
+      for (let dx = 0; dx < newW; dx++) {
+        const sIdx = (srcRowOff + dx) << 2;
+        const pIdx = outRowBase + dx;
+        chw[pIdx] = (rgba[sIdx] - 127.5) * INV_128;
+        chw[plane + pIdx] = (rgba[sIdx + 1] - 127.5) * INV_128;
+        chw[2 * plane + pIdx] = (rgba[sIdx + 2] - 127.5) * INV_128;
+      }
+    }
+  } else {
+    const { x0: x0Lut, x1: x1Lut, fx: fxLut, invFx: invFxLut } = getBilinearXLut(srcW, newW, scale);
+    const maxY = Math.max(0, srcH - 1);
+    for (let dy = 0; dy < newH; dy++) {
+      const syRaw = (dy + 0.5) / scale - 0.5;
+      const sy = syRaw < 0 ? 0 : syRaw > maxY ? maxY : syRaw;
+      const y0 = Math.floor(sy);
+      const y1 = y0 < maxY ? y0 + 1 : maxY;
+      const fy = sy - y0;
+      const invFy = 1 - fy;
+      const row0Off = y0 * srcW;
+      const row1Off = y1 * srcW;
+      const outRowBase = (dy + padY) * inputSize + padX;
+      for (let dx = 0; dx < newW; dx++) {
+        const ix0 = x0Lut[dx];
+        const ix1 = x1Lut[dx];
+        const fx = fxLut[dx];
+        const invFx = invFxLut[dx];
+        const w00 = invFx * invFy;
+        const w10 = fx * invFy;
+        const w01 = invFx * fy;
+        const w11 = fx * fy;
+        const i00 = (row0Off + ix0) << 2;
+        const i10 = (row0Off + ix1) << 2;
+        const i01 = (row1Off + ix0) << 2;
+        const i11 = (row1Off + ix1) << 2;
+        const pIdx = outRowBase + dx;
+        chw[pIdx] = (rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11 - 127.5) * INV_128;
+        chw[plane + pIdx] = (rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11 - 127.5) * INV_128;
+        chw[2 * plane + pIdx] = (rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11 - 127.5) * INV_128;
+      }
     }
   }
 
@@ -687,7 +730,7 @@ async function detectCrowdTiled(
   const maxGrid = Math.max(srcW, srcH) >= 1900 ? 4 : 3;
   const tiles = generateCrowdTiles(srcW, srcH, {
     maxGrid,
-    overlapRatio: 0.22,
+    overlapRatio: 0.25,
     includeFullFrame: !initialFullDets,
   });
   const collected: ScrfdDetection[] = initialFullDets ? [...initialFullDets] : [];
@@ -697,7 +740,7 @@ async function detectCrowdTiled(
       collected.push(...fullDets);
     } else {
       const crop = cropRgbaTile(rgba, srcW, tile.x, tile.y, tile.width, tile.height);
-      const tileDets = await detectOnRgba(crop, tile.width, tile.height, inputSize, Math.max(0.35, scoreThresh - 0.05));
+      const tileDets = await detectOnRgba(crop, tile.width, tile.height, inputSize, Math.max(0.32, scoreThresh - 0.08));
       for (const d of tileDets) {
         collected.push(remapDetectionToImage(d, tile.x, tile.y, srcW, srcH));
       }
@@ -839,7 +882,7 @@ self.onmessage = async (event: MessageEvent) => {
 
         const shouldTile =
           Math.max(msg.width, msg.height) >= 700 &&
-          (msg.crowdMode || (Math.max(msg.width, msg.height) >= 1100 && dets.length >= 8));
+          (msg.crowdMode || (Math.max(msg.width, msg.height) >= 900 && dets.length >= 4));
         if (shouldTile) {
           dets = await detectCrowdTiled(rgba, msg.width, msg.height, inputSize, scoreThresh, dets);
         }

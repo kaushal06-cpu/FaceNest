@@ -135,14 +135,3 @@ export async function decodeRgbaInWorker(
   });
 }
 
-export function disposeThumbWorker(): void {
-  if (!sharedWorker) return;
-  for (const [, entry] of pending) entry.resolve(null);
-  pending.clear();
-  try {
-    sharedWorker.terminate();
-  } catch {
-    // ignore
-  }
-  sharedWorker = null;
-}

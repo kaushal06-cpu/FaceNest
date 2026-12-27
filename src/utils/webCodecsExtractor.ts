@@ -17,10 +17,6 @@ export function isMp4File(file: File): boolean {
   return file.type === 'video/mp4' || /\.(mp4|m4v|mov)$/i.test(file.name);
 }
 
-export function isWebmFile(file: File): boolean {
-  return file.type === 'video/webm' || /\.webm$/i.test(file.name);
-}
-
 export function formatCodecLabel(codec: string): string {
   const c = codec.trim().toLowerCase();
   if (!c) return 'Unknown codec';

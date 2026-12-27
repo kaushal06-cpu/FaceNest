@@ -142,15 +142,6 @@ export function releaseBlobUrl(blob: Blob): void {
   evictIdleUrls();
 }
 
-export function releaseAllIdleBlobUrls(): void {
-  for (const [blob, entry] of Array.from(urlPool.entries())) {
-    if (entry.refs <= 0) {
-      URL.revokeObjectURL(entry.url);
-      urlPool.delete(blob);
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Face crop thumbnail helper using normalized bbox [x1, y1, x2, y2] in 0..1
 // ---------------------------------------------------------------------------

@@ -341,21 +341,23 @@ export function warpAlignedFace112(
   const forward = estimateSimilarityTransform(landmarks5, ARCFACE_TEMPLATE_112);
   const inv = invertAffine2x3(forward);
   const out = new Uint8ClampedArray(112 * 112 * 4);
+  const maxX = Math.max(0, srcW - 1);
+  const maxY = Math.max(0, srcH - 1);
+  let lumaSum = 0;
+  let maxPix = 0;
 
   for (let y = 0; y < 112; y++) {
     for (let x = 0; x < 112; x++) {
-      const sx = inv.a * x + inv.b * y + inv.tx;
-      const sy = inv.c * x + inv.d * y + inv.ty;
-      const oIdx = (y * 112 + x) * 4;
-      if (sx < 0 || sy < 0 || sx >= srcW - 1 || sy >= srcH - 1) {
-        out[oIdx] = 0;
-        out[oIdx + 1] = 0;
-        out[oIdx + 2] = 0;
-        out[oIdx + 3] = 255;
-        continue;
-      }
+      // Edge-replicate (BORDER_REPLICATE) instead of pure black borders so faces
+      // near frame edges or rotated faces do not lose alignment context.
+      const sxRaw = inv.a * x + inv.b * y + inv.tx;
+      const syRaw = inv.c * x + inv.d * y + inv.ty;
+      const sx = sxRaw < 0 ? 0 : sxRaw > maxX ? maxX : sxRaw;
+      const sy = syRaw < 0 ? 0 : syRaw > maxY ? maxY : syRaw;
       const x0 = Math.floor(sx);
       const y0 = Math.floor(sy);
+      const x1 = x0 < maxX ? x0 + 1 : maxX;
+      const y1 = y0 < maxY ? y0 + 1 : maxY;
       const fx = sx - x0;
       const fy = sy - y0;
       const w00 = (1 - fx) * (1 - fy);
@@ -363,14 +365,39 @@ export function warpAlignedFace112(
       const w01 = (1 - fx) * fy;
       const w11 = fx * fy;
       const i00 = (y0 * srcW + x0) * 4;
-      const i10 = i00 + 4;
-      const i01 = i00 + srcW * 4;
-      const i11 = i01 + 4;
+      const i10 = (y0 * srcW + x1) * 4;
+      const i01 = (y1 * srcW + x0) * 4;
+      const i11 = (y1 * srcW + x1) * 4;
 
-      out[oIdx] = Math.round(rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11);
-      out[oIdx + 1] = Math.round(rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11);
-      out[oIdx + 2] = Math.round(rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11);
+      const r = Math.round(rgba[i00] * w00 + rgba[i10] * w10 + rgba[i01] * w01 + rgba[i11] * w11);
+      const g = Math.round(rgba[i00 + 1] * w00 + rgba[i10 + 1] * w10 + rgba[i01 + 1] * w01 + rgba[i11 + 1] * w11);
+      const b = Math.round(rgba[i00 + 2] * w00 + rgba[i10 + 2] * w10 + rgba[i01 + 2] * w01 + rgba[i11 + 2] * w11);
+      const oIdx = (y * 112 + x) * 4;
+      out[oIdx] = r;
+      out[oIdx + 1] = g;
+      out[oIdx + 2] = b;
       out[oIdx + 3] = 255;
+
+      lumaSum += 0.299 * r + 0.587 * g + 0.114 * b;
+      if (r > maxPix) maxPix = r;
+      if (g > maxPix) maxPix = g;
+      if (b > maxPix) maxPix = b;
+    }
+  }
+
+  // Gentle gamma lift ONLY for severely underexposed faces (mean luma < 48 and no bright highlights),
+  // leaving well-lit faces byte-identical to standard InsightFace alignment.
+  const meanLuma = lumaSum / (112 * 112);
+  if (meanLuma > 1 && meanLuma < 48 && maxPix < 150) {
+    const gamma = Math.max(0.58, Math.min(0.85, Math.log(0.32) / Math.log(Math.max(0.02, meanLuma / 255))));
+    const lut = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) {
+      lut[v] = Math.min(255, Math.round(Math.pow(v / 255, gamma) * 255));
+    }
+    for (let i = 0; i < out.length; i += 4) {
+      out[i] = lut[out[i]];
+      out[i + 1] = lut[out[i + 1]];
+      out[i + 2] = lut[out[i + 2]];
     }
   }
   return out;

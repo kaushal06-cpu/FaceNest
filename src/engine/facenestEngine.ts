@@ -60,55 +60,6 @@ export function sanitizeFolderName(name: string): string {
   return cleaned || 'Unnamed Person';
 }
 
-/**
- * Reads real JPEG EXIF Orientation tag (1..8) directly from raw bytes.
- * Returns 1 when not a JPEG or when no orientation tag is present.
- */
-export function readJpegExifOrientation(buffer: ArrayBuffer): number {
-  const view = new DataView(buffer);
-  if (view.byteLength < 4 || view.getUint16(0, false) !== 0xffd8) {
-    return 1;
-  }
-  let offset = 2;
-  while (offset + 4 < view.byteLength) {
-    const marker = view.getUint16(offset, false);
-    offset += 2;
-    if (marker === 0xffe1) {
-      // APP1 Exif header
-      if (offset + 10 > view.byteLength) return 1;
-      const length = view.getUint16(offset, false);
-      const exifStart = offset + 2;
-      if (
-        view.getUint32(exifStart, false) !== 0x45786966 ||
-        view.getUint16(exifStart + 4, false) !== 0x0000
-      ) {
-        offset += length;
-        continue;
-      }
-      const tiff = exifStart + 6;
-      const little = view.getUint16(tiff, false) === 0x4949;
-      const ifdOffset = view.getUint32(tiff + 4, little);
-      const ifd = tiff + ifdOffset;
-      if (ifd + 2 > view.byteLength) return 1;
-      const count = view.getUint16(ifd, little);
-      for (let i = 0; i < count; i++) {
-        const entry = ifd + 2 + i * 12;
-        if (entry + 12 > view.byteLength) break;
-        const tag = view.getUint16(entry, little);
-        if (tag === 0x0112) {
-          const val = view.getUint16(entry + 8, little);
-          return val >= 1 && val <= 8 ? val : 1;
-        }
-      }
-      return 1;
-    }
-    if ((marker & 0xff00) !== 0xff00) break;
-    if (marker === 0xffda) break; // SOS reached
-    offset += view.getUint16(offset, false);
-  }
-  return 1;
-}
-
 /** Real discrete 2D Laplacian variance blur estimator (OpenCV cv2.Laplacian.var() equivalent). */
 export function computeLaplacianVariance(
   rgba: Uint8ClampedArray | number[],
@@ -418,11 +369,11 @@ export function clusterByAverageLink(
 
   const softBlurFloor = Math.max(45.0, minBlurScore);
   const softSizeFloor = Math.max(40.0, minFaceSizePx);
-  const buckets: EngineFaceObservation[][] = [];
+  const rawBuckets: EngineFaceObservation[][] = [];
   for (let i = 0; i < n; i++) {
     if (!active[i]) continue;
     const bucket = members[i].map((idx) => good[idx]);
-    // Keep sharp solo portraits as their own person, but route a lone blurry or tiny face
+    // Keep sharp solo portraits as candidates, but route a lone blurry or tiny face
     // back to Review (Stage 2 can still attach it to a matching multi-face person; otherwise
     // it stays in Review instead of creating a new single-photo person folder).
     if (
@@ -432,8 +383,130 @@ export function clusterByAverageLink(
       review.push(bucket[0]);
       continue;
     }
-    buckets.push(bucket);
+    rawBuckets.push(bucket);
   }
+
+  // Phase 2b (Stray-reduction + mutual-NN validation pass):
+  // Single-photo faces that fell slightly below Stage 1's pairwise threshold because of
+  // lighting, angle, glasses, or age drift are compared against each established multi-face
+  // person's averaged centroid + top clear exemplars. Ambiguous matches (within margin)
+  // are routed to Review instead of guessing or creating stray folders.
+  const established: Array<{
+    bucket: EngineFaceObservation[];
+    centroid: number[];
+    exemplars: number[][];
+    photos: Set<string>;
+    keys: Set<string>;
+  }> = [];
+  const straySingletons: EngineFaceObservation[] = [];
+
+  for (const b of rawBuckets) {
+    if (b.length >= 2) {
+      const photos = new Set<string>();
+      const keysSet = new Set<string>();
+      for (const f of b) {
+        if (f.photo_path) photos.add(f.photo_path);
+        keysSet.add(faceConstraintKey(f));
+      }
+      const ranked = [...b].sort((a, x) => faceQualityScore(x) - faceQualityScore(a));
+      established.push({
+        bucket: b,
+        centroid: meanEmbedding(b.map((x) => x.embedding)),
+        exemplars: ranked.slice(0, 5).map((mf) => l2Normalize(mf.embedding)),
+        photos,
+        keys: keysSet,
+      });
+    } else {
+      straySingletons.push(b[0]);
+    }
+  }
+
+  // Canonical order keeps rescue pass 100% deterministic and order-independent.
+  straySingletons.sort((a, b) => {
+    const qDiff = faceQualityScore(b) - faceQualityScore(a);
+    if (Math.abs(qDiff) > 1e-6) return qDiff;
+    const ka = faceConstraintKey(a);
+    const kb = faceConstraintKey(b);
+    return ka < kb ? -1 : ka > kb ? 1 : a.face_id < b.face_id ? -1 : a.face_id > b.face_id ? 1 : 0;
+  });
+
+  // Rescue uses the noise-reduced centroid of established multi-face clusters.
+  const rescueMinSim = Math.max(0.32, similarityThreshold - 0.12);
+  const rescueMinCentroid = Math.max(0.30, similarityThreshold - 0.13);
+  const rescueMargin = 0.06;
+  const keptSingletons: EngineFaceObservation[] = [];
+
+  for (const solo of straySingletons) {
+    if (established.length === 0) {
+      keptSingletons.push(solo);
+      continue;
+    }
+    const fKey = faceConstraintKey(solo);
+    const vec = l2Normalize(solo.embedding);
+    let bestIdx = -1;
+    let bestScore = -1;
+    let bestCentroidSim = -1;
+    let secondScore = -1;
+
+    for (let ci = 0; ci < established.length; ci++) {
+      const target = established[ci];
+      if (solo.photo_path && target.photos.has(solo.photo_path)) continue;
+      let blocked = false;
+      for (const mk of target.keys) {
+        if (cannotSet.has(pairKey(fKey, mk))) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) continue;
+
+      const cSim = cosineSimilarity(vec, target.centroid);
+      const exSims = target.exemplars.map((ex) => cosineSimilarity(vec, ex)).sort((a, b) => b - a);
+      const topK = Math.min(3, exSims.length);
+      let topSum = 0;
+      for (let k = 0; k < topK; k++) topSum += exSims[k];
+      const topMean = topK > 0 ? topSum / topK : cSim;
+      const blended = 0.7 * cSim + 0.3 * topMean;
+
+      if (blended > bestScore) {
+        secondScore = bestScore;
+        bestScore = blended;
+        bestCentroidSim = cSim;
+        bestIdx = ci;
+      } else if (blended > secondScore) {
+        secondScore = blended;
+      }
+    }
+
+    const margin = secondScore >= 0 ? bestScore - secondScore : 1;
+    if (
+      bestIdx >= 0 &&
+      bestScore >= rescueMinSim &&
+      bestCentroidSim >= rescueMinCentroid &&
+      margin >= rescueMargin
+    ) {
+      const target = established[bestIdx];
+      target.bucket.push(solo);
+      if (solo.photo_path) target.photos.add(solo.photo_path);
+      target.keys.add(fKey);
+      // Intentionally leave target.centroid frozen during this pass to avoid drift & order dependence.
+    } else if (
+      bestIdx >= 0 &&
+      bestScore >= rescueMinSim &&
+      bestCentroidSim >= rescueMinCentroid &&
+      margin < rescueMargin
+    ) {
+      // Genuinely uncertain between two established people -> send to Review instead of guessing.
+      review.push(solo);
+    } else {
+      keptSingletons.push(solo);
+    }
+  }
+
+  const buckets: EngineFaceObservation[][] = [
+    ...established.map((e) => e.bucket),
+    ...keptSingletons.map((s) => [s]),
+  ];
 
   const paired = buckets
     .map((bucket) => ({
@@ -542,12 +615,12 @@ export function clusterByAverageLink(
     const isVeryBlurry = f.blur_score < 15.0;
     const isBlurryOrWeak = f.blur_score < softBlurGuard || f.det_score < 0.7;
     const minAcceptSim = isVeryBlurry
-      ? Math.max(similarityThreshold + 0.04, 0.38)
+      ? Math.max(similarityThreshold + 0.05, 0.39)
       : isBlurryOrWeak
-        ? Math.max(similarityThreshold, 0.34)
-        : similarityThreshold - 0.05;
+        ? Math.max(similarityThreshold + 0.01, 0.36)
+        : Math.max(similarityThreshold - 0.02, 0.32);
     const margin = secondBestSim >= 0 ? bestSim - secondBestSim : 1;
-    const ambiguous = isBlurryOrWeak && secondBestSim >= minAcceptSim - 0.06 && margin < 0.07;
+    const ambiguous = secondBestSim >= minAcceptSim - 0.07 && margin < (isBlurryOrWeak ? 0.08 : 0.06);
 
     if (!best || bestSim < minAcceptSim || ambiguous) {
       return true;

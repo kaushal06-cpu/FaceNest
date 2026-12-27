@@ -1,5 +1,5 @@
 /**
- * Local browser storage (IndexedDB v3) for FaceNest:
+ * Local browser storage (IndexedDB v2) for FaceNest:
  * - runs: full sorted photo/PDF/video runs (reopen after restart)
  * - face_cache: content-hash cache so rescans stay fast
  * - video_frames: individual video frame Blobs for memory-safe long videos
@@ -349,7 +349,7 @@ export interface StorageEstimateInfo {
 
 let cachedDbPromise: Promise<IDBDatabase> | null = null;
 
-function ensureObjectStores(db: IDBDatabase): void {
+function ensureStores(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains(STORE_RUNS)) {
     db.createObjectStore(STORE_RUNS, { keyPath: 'id' });
   }
@@ -371,7 +371,7 @@ function ensureObjectStores(db: IDBDatabase): void {
 function openDb(): Promise<IDBDatabase> {
   if (cachedDbPromise) return cachedDbPromise;
   const p = new Promise<IDBDatabase>((resolve, reject) => {
-    const attachSuccess = (db: IDBDatabase) => {
+    const attachHandlers = (db: IDBDatabase) => {
       db.onversionchange = () => {
         db.close();
         if (cachedDbPromise === p) cachedDbPromise = null;
@@ -382,32 +382,28 @@ function openDb(): Promise<IDBDatabase> {
       resolve(db);
     };
 
-    const fail = (err: DOMException | Error | null) => {
-      if (cachedDbPromise === p) cachedDbPromise = null;
-      reject(err ?? new Error('Could not open local browser storage.'));
-    };
-
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
-      ensureObjectStores(req.result);
+      ensureStores(req.result);
     };
     req.onsuccess = () => {
-      attachSuccess(req.result);
+      attachHandlers(req.result);
     };
     req.onerror = () => {
-      // If this browser already created a higher schema version (e.g. after a snapshot rollback),
-      // reopen without forcing a downgrade so existing saved data remains accessible.
-      if (req.error?.name === 'VersionError') {
+      const err = req.error;
+      if (err?.name === 'VersionError') {
         const fallbackReq = indexedDB.open(DB_NAME);
         fallbackReq.onsuccess = () => {
-          attachSuccess(fallbackReq.result);
+          attachHandlers(fallbackReq.result);
         };
         fallbackReq.onerror = () => {
-          fail(fallbackReq.error);
+          if (cachedDbPromise === p) cachedDbPromise = null;
+          reject(fallbackReq.error ?? new Error('Could not open local browser storage.'));
         };
         return;
       }
-      fail(req.error);
+      if (cachedDbPromise === p) cachedDbPromise = null;
+      reject(err ?? new Error('Could not open local browser storage.'));
     };
   });
   cachedDbPromise = p;
@@ -829,15 +825,6 @@ export async function makePreviewThumbnailBlob(
     isPreviewable: false,
     previewError: getUnpreviewableReason(name, blob.type, false),
   };
-}
-
-export async function makeThumbnailBlob(
-  blob: Blob,
-  maxEdge = 360,
-  quality = 0.76
-): Promise<Blob> {
-  const res = await makePreviewThumbnailBlob(blob, 'photo.jpg', maxEdge, quality);
-  return res.isPreviewable ? res.blob : blob;
 }
 
 export async function makeThumbnailDataUrl(blob: Blob, maxEdge = 128): Promise<string> {
