@@ -1,6 +1,6 @@
 import {
-  extractSafeZipBuffer,
-  ZIP_LIMITS,
+  estimateAvailableStorageBytes,
+  extractSafeZipFromBlob,
   type ZipAllowedCategory,
 } from './zipSecurity';
 import type { ZipWorkerMessage } from '../workers/zipWorker';
@@ -12,6 +12,8 @@ export interface UnzipResult {
   skippedSystem: number;
   unsafeReasons: string[];
   unsupportedSample: string[];
+  isZip64: boolean;
+  totalUncompressedBytes: number;
 }
 
 export function isZipFile(file: File): boolean {
@@ -33,31 +35,45 @@ function attachRelPath(file: File, relPath: string): File {
 }
 
 /**
- * Unzips a single .zip File inside a dedicated Web Worker (with direct fallback if Worker unavailable).
- * Preserves subfolder paths, reports progress, skips unsupported files, and blocks unsafe paths/archives.
+ * Unzips a .zip / ZIP64 File (up to 100 GB) via streaming Blob.slice() inside a Web Worker.
+ * Checks free browser storage first, yields extracted files progressively, skips unsupported files,
+ * and blocks unsafe paths / symlinks / zip bombs.
  */
 export async function unzipFileInWorker(
   zipFile: File,
   allowedCategories: ZipAllowedCategory[],
-  onProgress?: (info: { done: number; total: number; currentName: string; zipName: string }) => void
+  onProgress?: (info: { done: number; total: number; currentName: string; zipName: string }) => void,
+  onFileStream?: (file: File) => Promise<void> | void
 ): Promise<UnzipResult> {
-  if (zipFile.size > ZIP_LIMITS.maxArchiveBytes) {
-    const mb = Math.round(ZIP_LIMITS.maxArchiveBytes / (1024 * 1024));
-    throw new Error(`"${zipFile.name}" is too large (${mb} MB limit). Split it into smaller ZIPs or choose the folder directly.`);
-  }
-  const buffer = await zipFile.arrayBuffer();
+  const availableStorageBytes = await estimateAvailableStorageBytes();
+  let maxDone = 0;
+
+  const reportProgress = (info: { done: number; total: number; currentName: string }) => {
+    // Keep progress monotonic even if worker emits rapid boundary updates.
+    maxDone = Math.max(maxDone, info.done);
+    onProgress?.({ done: maxDone, total: info.total, currentName: info.currentName, zipName: zipFile.name });
+  };
 
   if (typeof Worker === 'undefined') {
-    const res = await extractSafeZipBuffer(buffer, allowedCategories, {
-      onProgress: (p) => onProgress?.({ ...p, zipName: zipFile.name }),
+    const collected: File[] = [];
+    const res = await extractSafeZipFromBlob(zipFile, allowedCategories, {
+      availableStorageBytes,
+      onProgress: reportProgress,
+      onFile: async (f) => {
+        const fileObj = attachRelPath(new File([f.data.slice()], f.name, { type: f.mimeType }), f.relPath);
+        if (onFileStream) await onFileStream(fileObj);
+        else collected.push(fileObj);
+      },
     });
     return {
-      files: res.files.map((f) => attachRelPath(new File([f.data.slice()], f.name, { type: f.mimeType }), f.relPath)),
+      files: collected,
       skippedUnsupported: res.skippedUnsupported,
       skippedUnsafe: res.skippedUnsafe,
       skippedSystem: res.skippedSystem,
       unsafeReasons: res.unsafeReasons,
       unsupportedSample: res.unsupportedSample,
+      isZip64: res.isZip64,
+      totalUncompressedBytes: res.totalUncompressedBytes,
     };
   }
 
@@ -66,17 +82,26 @@ export async function unzipFileInWorker(
     try {
       worker = new Worker(new URL('../workers/zipWorker.ts', import.meta.url), { type: 'module' });
     } catch {
-      extractSafeZipBuffer(buffer, allowedCategories, {
-        onProgress: (p) => onProgress?.({ ...p, zipName: zipFile.name }),
+      const collected: File[] = [];
+      extractSafeZipFromBlob(zipFile, allowedCategories, {
+        availableStorageBytes,
+        onProgress: reportProgress,
+        onFile: async (f) => {
+          const fileObj = attachRelPath(new File([f.data.slice()], f.name, { type: f.mimeType }), f.relPath);
+          if (onFileStream) await onFileStream(fileObj);
+          else collected.push(fileObj);
+        },
       })
         .then((res) =>
           resolve({
-            files: res.files.map((f) => attachRelPath(new File([f.data.slice()], f.name, { type: f.mimeType }), f.relPath)),
+            files: collected,
             skippedUnsupported: res.skippedUnsupported,
             skippedUnsafe: res.skippedUnsafe,
             skippedSystem: res.skippedSystem,
             unsafeReasons: res.unsafeReasons,
             unsupportedSample: res.unsupportedSample,
+            isZip64: res.isZip64,
+            totalUncompressedBytes: res.totalUncompressedBytes,
           })
         )
         .catch(reject);
@@ -84,6 +109,9 @@ export async function unzipFileInWorker(
     }
 
     const id = `zip_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const collected: File[] = [];
+    const pendingCallbacks: Array<Promise<void>> = [];
+
     const cleanup = () => {
       try {
         worker.terminate();
@@ -96,18 +124,31 @@ export async function unzipFileInWorker(
       const msg = event.data;
       if (msg.id !== id) return;
       if (msg.type === 'progress') {
-        onProgress?.({ done: msg.done, total: msg.total, currentName: msg.currentName, zipName: zipFile.name });
+        reportProgress({ done: msg.done, total: msg.total, currentName: msg.currentName });
+      } else if (msg.type === 'file') {
+        const fileObj = attachRelPath(
+          new File([msg.buffer], msg.name, { type: msg.mimeType }),
+          msg.relPath
+        );
+        if (onFileStream) {
+          const p = Promise.resolve(onFileStream(fileObj));
+          pendingCallbacks.push(p);
+        } else {
+          collected.push(fileObj);
+        }
       } else if (msg.type === 'done') {
-        cleanup();
-        resolve({
-          files: msg.files.map((f) =>
-            attachRelPath(new File([f.buffer], f.name, { type: f.mimeType }), f.relPath)
-          ),
-          skippedUnsupported: msg.skippedUnsupported,
-          skippedUnsafe: msg.skippedUnsafe,
-          skippedSystem: msg.skippedSystem,
-          unsafeReasons: msg.unsafeReasons,
-          unsupportedSample: msg.unsupportedSample,
+        void Promise.all(pendingCallbacks).then(() => {
+          cleanup();
+          resolve({
+            files: collected,
+            skippedUnsupported: msg.skippedUnsupported,
+            skippedUnsafe: msg.skippedUnsafe,
+            skippedSystem: msg.skippedSystem,
+            unsafeReasons: msg.unsafeReasons,
+            unsupportedSample: msg.unsupportedSample,
+            isZip64: msg.isZip64,
+            totalUncompressedBytes: msg.totalUncompressedBytes,
+          });
         });
       } else if (msg.type === 'error') {
         cleanup();
@@ -120,46 +161,52 @@ export async function unzipFileInWorker(
       reject(new Error(`Could not unpack "${zipFile.name}".`));
     };
 
-    worker.postMessage({ id, buffer, allowedCategories }, [buffer]);
+    // Pass File/Blob directly via structured clone (zero full-file RAM allocation).
+    worker.postMessage({ id, file: zipFile, allowedCategories, availableStorageBytes });
   });
 }
 
 /**
- * Expands any .zip files in a mixed File[] list in-place while passing normal files through untouched.
+ * Expands any .zip / ZIP64 files in a mixed File[] list in-place while passing normal files through untouched.
  */
 export async function expandZipFiles(
   inputFiles: File[],
   allowedCategories: ZipAllowedCategory[],
-  onProgress?: (info: { done: number; total: number; currentName: string; zipName: string }) => void
+  onProgress?: (info: { done: number; total: number; currentName: string; zipName: string }) => void,
+  onFileStream?: (file: File) => Promise<void> | void
 ): Promise<{
   files: File[];
   zipCount: number;
   skippedUnsupported: number;
   skippedUnsafe: number;
   unsafeReasons: string[];
+  isZip64Count: number;
 }> {
   const out: File[] = [];
   let zipCount = 0;
   let skippedUnsupported = 0;
   let skippedUnsafe = 0;
+  let isZip64Count = 0;
   const unsafeReasons: string[] = [];
 
   for (const file of inputFiles) {
     if (!isZipFile(file)) {
-      out.push(file);
+      if (onFileStream) await onFileStream(file);
+      else out.push(file);
       continue;
     }
     zipCount += 1;
-    const res = await unzipFileInWorker(file, allowedCategories, onProgress);
-    out.push(...res.files);
+    const res = await unzipFileInWorker(file, allowedCategories, onProgress, onFileStream);
+    if (!onFileStream) out.push(...res.files);
     skippedUnsupported += res.skippedUnsupported;
     skippedUnsafe += res.skippedUnsafe;
+    if (res.isZip64) isZip64Count += 1;
     for (const r of res.unsafeReasons) {
       if (unsafeReasons.length < 5) unsafeReasons.push(r);
     }
   }
 
-  return { files: out, zipCount, skippedUnsupported, skippedUnsafe, unsafeReasons };
+  return { files: out, zipCount, skippedUnsupported, skippedUnsafe, unsafeReasons, isZip64Count };
 }
 
 export function formatZipExpandSummary(res: {
@@ -167,9 +214,13 @@ export function formatZipExpandSummary(res: {
   skippedUnsupported: number;
   skippedUnsafe: number;
   unsafeReasons: string[];
+  isZip64Count?: number;
 }): string | null {
   if (res.zipCount === 0) return null;
   const parts: string[] = [];
+  if (res.isZip64Count && res.isZip64Count > 0) {
+    parts.push('ZIP64 streamed');
+  }
   if (res.skippedUnsupported > 0) {
     parts.push(`${res.skippedUnsupported} unsupported file(s) skipped`);
   }

@@ -1842,33 +1842,38 @@ export function SortView({
             <p className="text-[var(--fn-muted)] tabular-nums">
               {pendingJob.completedIds.length} of {pendingJob.total} items finished before closing.{' '}
               {checkedItems.length === 0
-                ? 'Reselect the same photos/folder/ZIP to skip finished items and continue, or view finished results right now.'
-                : 'Ready to skip finished items and finish the rest.'}
+                ? 'Your browser lost access to the selected files after closing or reloading. Tap Reselect to pick them again, or tap Resume to check saved progress.'
+                : 'Tap Resume to continue where sorting stopped, or Reselect to change files.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {checkedItems.length === 0 ? (
-              <button
-                type="button"
-                onClick={() => folderInputRef.current?.click()}
-                className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <FolderOpen className="w-3.5 h-3.5" /> Reselect &amp; resume
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void runSortWithOptionalResume(pendingJob)}
-                className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5" /> Resume sort
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (checkedItems.length === 0) {
+                  setError(
+                    'Your browser lost access to the selected files after reloading. Tap "Reselect" to pick the same folder, photos, or ZIP — all finished items will be skipped automatically.'
+                  );
+                  return;
+                }
+                void runSortWithOptionalResume(pendingJob);
+              }}
+              className="min-h-[44px] px-4 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" /> Resume
+            </button>
+            <button
+              type="button"
+              onClick={() => folderInputRef.current?.click()}
+              className="min-h-[44px] px-4 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" /> Reselect
+            </button>
             {pendingJob.allFaces.length > 0 && (
               <button
                 type="button"
                 onClick={() => handleShowSavedCheckpointResults(pendingJob)}
-                className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium cursor-pointer"
+                className="min-h-[44px] px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium cursor-pointer"
               >
                 Show finished results
               </button>
@@ -1882,7 +1887,7 @@ export function SortView({
                   deleteDraftRecord('sort_job_checkpoint').catch(() => {}),
                 ]);
               }}
-              className="px-3 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
+              className="min-h-[44px] px-3 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
             >
               Discard
             </button>

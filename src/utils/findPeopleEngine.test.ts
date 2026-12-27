@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyDecisionToMatches,
   applyPersonFeedback,
   assessFaceQuality,
+  buildFindMatchId,
   buildFindPeopleCsv,
   categorizeFindResults,
+  computeFindMatchCounts,
+  computeRecheckPlan,
   computeVideoTimeRanges,
   formatTimecode,
   matchFacesInSourceToPeople,
@@ -14,6 +18,10 @@ import {
   type FindPerson,
   type FindSearchSourceItem,
 } from './findPeopleEngine';
+import {
+  createEmptyLearningState,
+  recordFeedbackInState,
+} from './localLearner';
 
 function unitVec(vals: number[]): number[] {
   const n = Math.hypot(...vals);
@@ -199,3 +207,160 @@ test('categorizeFindResults separates Confident, Possible, and Not found; CSV es
   assert.ok(csv.includes('Page 1'));
   assert.ok(csv.includes('00:05'));
 });
+
+test('3 people x 330 matches: Confirm/Reject only touch targeted IDs, counts always sum to total, and re-check keeps every decision', () => {
+  const p1 = makePerson('p1', 'Asha', [[1, 0, 0, 0]]);
+  const p2 = makePerson('p2', 'Ravi', [[0, 1, 0, 0]]);
+  const p3 = makePerson('p3', 'Meera', [[0, 0, 1, 0]]);
+  const people = [p1, p2, p3];
+
+  // Build 110 sources, each containing 3 faces matching p1, p2, and p3 (total = 330 matches).
+  const scanned = Array.from({ length: 110 }, (_, idx) => {
+    const isBorderline = idx % 3 === 0;
+    const simSure = [0.92, 0.39, 0, 0];
+    const simMaybe = [0.42, 0.9, 0, 0];
+    const sourceItem: FindSearchSourceItem = {
+      id: `src_${idx}`,
+      sourceKind: 'image',
+      fileName: `photo_${idx}.jpg`,
+      relPath: `album/photo_${idx}.jpg`,
+    };
+    const faces: FindDetectedFace[] = [
+      {
+        faceIndex: 0,
+        bboxNorm: [0.05, 0.1, 0.25, 0.45],
+        detScore: 0.95,
+        blurScore: 180,
+        faceSizePx: 120,
+        embedding: unitVec(isBorderline ? [0.42, 0, 0, 0.91] : [0.96, 0, 0, 0.28]),
+      },
+      {
+        faceIndex: 1,
+        bboxNorm: [0.35, 0.1, 0.55, 0.45],
+        detScore: 0.95,
+        blurScore: 180,
+        faceSizePx: 120,
+        embedding: unitVec(isBorderline ? [0, 0.41, 0, 0.91] : [0, 0.95, 0, 0.31]),
+      },
+      {
+        faceIndex: 2,
+        bboxNorm: [0.65, 0.1, 0.85, 0.45],
+        detScore: 0.95,
+        blurScore: 180,
+        faceSizePx: 120,
+        embedding: unitVec(isBorderline ? simMaybe.slice(1).concat([0]) : simSure.slice(2).concat([0.39, 0])),
+      },
+    ];
+    // Explicitly align face 2 to p3 (index 2) so all 3 people match every source.
+    faces[2].embedding = unitVec(isBorderline ? [0, 0, 0.41, 0.91] : [0, 0, 0.95, 0.31]);
+    return { sourceItem, faces };
+  });
+
+  const initial = rematchAllSources(scanned, people, {
+    confidentThreshold: 0.48,
+    possibleThreshold: 0.34,
+  });
+  assert.equal(initial.length, 330);
+
+  const c0 = computeFindMatchCounts(initial);
+  assert.equal(c0.total, 330);
+  assert.equal(c0.pending, 330);
+  assert.equal(c0.confirmed, 0);
+  assert.equal(c0.rejected, 0);
+  assert.equal(c0.pending + c0.confirmed + c0.rejected, c0.total);
+
+  // Confirm 1 match — ONLY that match changes; all 329 other matches keep exact id, score, and status.
+  const targetConfirm = initial[0];
+  const step1 = applyDecisionToMatches(initial, [targetConfirm.id], 'confirmed');
+  assert.equal(step1.changedCount, 1);
+  for (let i = 0; i < initial.length; i++) {
+    if (initial[i].id === targetConfirm.id) {
+      assert.equal(step1.matches[i].status, 'confirmed');
+      assert.equal(step1.matches[i].score, initial[i].score);
+    } else {
+      assert.deepEqual(step1.matches[i], initial[i], 'Non-targeted match must never change');
+    }
+  }
+  const c1 = computeFindMatchCounts(step1.matches);
+  assert.equal(c1.pending, 329);
+  assert.equal(c1.confirmed, 1);
+  assert.equal(c1.rejected, 0);
+  assert.equal(c1.pending + c1.confirmed + c1.rejected, 330);
+
+  // Double-click idempotence: confirming the same match again changes 0 items.
+  const doubleClick = applyDecisionToMatches(step1.matches, [targetConfirm.id], 'confirmed');
+  assert.equal(doubleClick.changedCount, 0);
+
+  // Reject 1 match — ONLY that match changes; snapshot learning state beforehand for Undo check.
+  const targetReject = step1.matches.find((m) => m.personId === 'p2' && m.status === 'confident')!;
+  const learningBefore = createEmptyLearningState();
+  const learningAfter = recordFeedbackInState(learningBefore, {
+    action: 'reject',
+    label: 0,
+    personId: targetReject.personId,
+    similarity: targetReject.score,
+    faceAKey: targetReject.sourceItem.id,
+    faceBKey: `${targetReject.personId}:${targetReject.faceIndex}`,
+  });
+  assert.equal(learningAfter.feedback.length, 1);
+
+  const step2 = applyDecisionToMatches(step1.matches, [targetReject.id], 'rejected');
+  assert.equal(step2.changedCount, 1);
+  const c2 = computeFindMatchCounts(step2.matches);
+  assert.equal(c2.pending, 328);
+  assert.equal(c2.confirmed, 1);
+  assert.equal(c2.rejected, 1);
+  assert.equal(c2.pending + c2.confirmed + c2.rejected, 330);
+
+  // Bulk confirm ALL remaining Maybe pending matches in one step (including ones beyond page limit of 24).
+  const maybeIds = step2.matches.filter((m) => m.status === 'possible').map((m) => m.id);
+  assert.ok(maybeIds.length > 60, `Expected >60 maybe matches across 3 people, got ${maybeIds.length}`);
+  const step3 = applyDecisionToMatches(step2.matches, maybeIds, 'confirmed');
+  assert.equal(step3.changedCount, maybeIds.length);
+  const c3 = computeFindMatchCounts(step3.matches);
+  assert.equal(c3.maybePending, 0);
+  assert.equal(c3.pending + c3.confirmed + c3.rejected, 330);
+  assert.equal(c3.confirmed, 1 + maybeIds.length);
+  assert.equal(c3.rejected, 1);
+
+  // Manual Re-check with MUCH looser strictness (0.35) AND feedback applied:
+  // rejected match MUST NEVER return as pending/confident/possible for p2; confirmed match stays confirmed!
+  const feedbackPeople = people.map((p) =>
+    p.id === targetReject.personId
+      ? applyPersonFeedback(p, targetReject.embedding, 'rejected')
+      : p
+  );
+  const overrides = new Map<string, 'confirmed' | 'rejected'>([
+    [targetConfirm.id, 'confirmed'],
+    [targetReject.id, 'rejected'],
+  ]);
+  for (const id of maybeIds) overrides.set(id, 'confirmed');
+
+  const plan = computeRecheckPlan(step3.matches, scanned, feedbackPeople, {
+    confidentThreshold: 0.35,
+    possibleThreshold: 0.28,
+    overrides,
+  });
+  assert.equal(plan.keptConfirmed, 1 + maybeIds.length);
+  assert.equal(plan.keptRejected, 1);
+  const recheckedReject = plan.proposedMatches.find((m) => m.id === targetReject.id);
+  assert.ok(recheckedReject, 'Rejected match record must remain preserved');
+  assert.equal(recheckedReject!.status, 'rejected', 'Rejected match must never return as pending for that person');
+  assert.equal(recheckedReject!.score, targetReject.score, 'Rejected match entry must remain immutable');
+  const stableIdCheck = buildFindMatchId(targetReject.personId, targetReject.sourceItem, targetReject.faceIndex);
+  assert.equal(stableIdCheck, targetReject.id);
+
+  // Also test ultra-strict Re-check (0.99): confirmed & rejected decisions MUST still be preserved!
+  const strictPlan = computeRecheckPlan(step3.matches, scanned, feedbackPeople, {
+    confidentThreshold: 0.99,
+    possibleThreshold: 0.95,
+    overrides,
+  });
+  assert.equal(strictPlan.keptConfirmed, 1 + maybeIds.length);
+  assert.equal(strictPlan.keptRejected, 1);
+  const cStrict = computeFindMatchCounts(strictPlan.proposedMatches);
+  assert.equal(cStrict.confirmed, 1 + maybeIds.length);
+  assert.equal(cStrict.rejected, 1);
+  assert.equal(cStrict.pending + cStrict.confirmed + cStrict.rejected, cStrict.total);
+});
+

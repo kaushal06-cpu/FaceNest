@@ -11,7 +11,6 @@ import { VideoExtractView } from './components/VideoExtractView';
 import { StudioView } from './components/StudioView';
 import { HistoryView } from './components/HistoryView';
 import { ExtrasView } from './components/ExtrasView';
-import { LearnedPanel } from './components/LearnedPanel';
 import {
   saveBrowserRun,
   type MediaHistoryRecord,
@@ -35,13 +34,15 @@ const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'studio', label: 'Studio' },
   { id: 'history', label: 'History' },
   { id: 'extras', label: 'Extras' },
-  { id: 'learned', label: 'Learned' },
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<AppTab>(
-    () => (localStorage.getItem('facenest_tab') as AppTab | null) ?? 'sort'
-  );
+  const [activeTab, setActiveTab] = useState<AppTab>(() => {
+    const saved = localStorage.getItem('facenest_tab');
+    return saved && ['sort', 'find', 'video', 'studio', 'history', 'extras'].includes(saved)
+      ? (saved as AppTab)
+      : 'sort';
+  });
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
       const saved = localStorage.getItem(THEME_KEY);
@@ -462,12 +463,6 @@ export default function App() {
             }}
           />
         </div>
-
-        {activeTab === 'learned' && (
-          <div>
-            <LearnedPanel />
-          </div>
-        )}
       </main>
 
       <footer className="border-t border-[var(--fn-border)] py-6 px-4 sm:px-8">

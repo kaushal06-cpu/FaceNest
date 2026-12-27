@@ -97,6 +97,105 @@ export const DEFAULT_FIND_POSSIBLE_THRESHOLD = 0.34;
 export const DEFAULT_FIND_BLUR_THRESHOLD = 55;
 export const DEFAULT_FIND_MIN_FACE_PX = 48;
 
+export interface FindMatchCounts {
+  pending: number;
+  confirmed: number;
+  rejected: number;
+  total: number;
+  surePending: number;
+  maybePending: number;
+}
+
+export interface FindRecheckDiffItem {
+  matchId: string;
+  personId: string;
+  fileName: string;
+  kind: 'added' | 'removed' | 'tier_changed' | 'score_changed';
+  prevStatus?: FindMatchStatus;
+  nextStatus?: FindMatchStatus;
+  prevScore?: number;
+  nextScore?: number;
+}
+
+export interface FindRecheckPlan {
+  proposedMatches: FindMatchEntry[];
+  added: FindRecheckDiffItem[];
+  removed: FindRecheckDiffItem[];
+  tierChanged: FindRecheckDiffItem[];
+  scoreChanged: FindRecheckDiffItem[];
+  keptConfirmed: number;
+  keptRejected: number;
+  unchangedCount: number;
+}
+
+/**
+ * Deterministic stable match ID keyed to person + source + face index.
+ * Stays identical across re-checks, reloads, and History reopen.
+ */
+export function buildFindMatchId(
+  personId: string,
+  sourceItem: Pick<FindSearchSourceItem, 'id' | 'sourceKind' | 'relPath' | 'fileName' | 'pageNumber' | 'timestampSeconds'>,
+  faceIndex: number
+): string {
+  const srcKey =
+    sourceItem.id ||
+    `${sourceItem.sourceKind}|${sourceItem.relPath || sourceItem.fileName}|p${sourceItem.pageNumber ?? ''}|t${sourceItem.timestampSeconds ?? ''}`;
+  return `${personId}::${srcKey}::${faceIndex}`;
+}
+
+/**
+ * Exact counts invariant: pending + confirmed + rejected === total.
+ */
+export function computeFindMatchCounts(matches: FindMatchEntry[]): FindMatchCounts {
+  let surePending = 0;
+  let maybePending = 0;
+  let confirmed = 0;
+  let rejected = 0;
+  for (const m of matches) {
+    if (m.status === 'confirmed') confirmed += 1;
+    else if (m.status === 'rejected') rejected += 1;
+    else if (m.status === 'confident') surePending += 1;
+    else maybePending += 1;
+  }
+  const pending = surePending + maybePending;
+  return {
+    pending,
+    confirmed,
+    rejected,
+    total: pending + confirmed + rejected,
+    surePending,
+    maybePending,
+  };
+}
+
+/**
+ * Updates ONLY the matches whose stable IDs are in targetIds.
+ * Never re-scores, moves, reorders, adds, or removes any other match.
+ */
+export function applyDecisionToMatches(
+  matches: FindMatchEntry[],
+  targetIds: Iterable<string>,
+  decision: 'confirmed' | 'rejected'
+): { matches: FindMatchEntry[]; changedCount: number; changedMatches: FindMatchEntry[] } {
+  const targets = new Set(targetIds);
+  if (targets.size === 0) {
+    return { matches, changedCount: 0, changedMatches: [] };
+  }
+  const changedMatches: FindMatchEntry[] = [];
+  const next = matches.map((m) => {
+    if (!targets.has(m.id)) return m;
+    if (m.status === decision) return m;
+    const updated: FindMatchEntry = { ...m, status: decision };
+    changedMatches.push(updated);
+    return updated;
+  });
+  return {
+    matches: next,
+    changedCount: changedMatches.length,
+    changedMatches,
+  };
+}
+
 export function assessFaceQuality(face: {
   blurScore: number;
   faceSizePx: number;
@@ -236,7 +335,8 @@ export function matchFacesInSourceToPeople(
       const isHard = quality.isBlurry || quality.isSmall || quality.isSide || quality.isLowDet;
       // Blurry/small/side faces get a tiny leeway ONLY into "Possible", never into "Confident".
       const minPossible = isHard ? Math.max(0.26, possibleThresh - 0.04) : possibleThresh;
-      if (score >= minPossible || overrides?.has(`${person.id}::${sourceItem.id}::${face.faceIndex}`)) {
+      const matchId = buildFindMatchId(person.id, sourceItem, face.faceIndex);
+      if (score >= minPossible || overrides?.has(matchId)) {
         candidates.push({ person, face, score, rawScore, rejectedSimilarity, quality });
       }
     }
@@ -250,10 +350,7 @@ export function matchFacesInSourceToPeople(
   const results: FindMatchEntry[] = [];
 
   for (const c of candidates) {
-    if (usedPersons.has(c.person.id)) continue;
-    if (usedFaces.has(c.face.faceIndex)) continue;
-
-    const matchId = `${c.person.id}::${sourceItem.id}::${c.face.faceIndex}`;
+    const matchId = buildFindMatchId(c.person.id, sourceItem, c.face.faceIndex);
     const override = overrides?.get(matchId);
     const isHard =
       c.quality.isBlurry || c.quality.isSmall || c.quality.isSide || c.quality.isLowDet;
@@ -263,8 +360,8 @@ export function matchFacesInSourceToPeople(
     const autoStatus: 'confident' | 'possible' =
       c.score >= confidentCut ? 'confident' : 'possible';
 
-    // If rejected by override, skip claiming the person slot? Keep it visible under rejected so user sees their choice
-    // and can undo if desired — do NOT let a rejected face take a slot away from another valid face if user rejected it.
+    // Always preserve explicit rejected decision so it never returns for that person.
+    // Do NOT let a rejected face take a slot away from another valid face in the same photo.
     if (override === 'rejected') {
       results.push({
         id: matchId,
@@ -284,6 +381,9 @@ export function matchFacesInSourceToPeople(
       });
       continue;
     }
+
+    if (usedPersons.has(c.person.id)) continue;
+    if (usedFaces.has(c.face.faceIndex)) continue;
 
     usedPersons.add(c.person.id);
     usedFaces.add(c.face.faceIndex);
@@ -323,6 +423,147 @@ export function rematchAllSources(
     all.push(...matchFacesInSourceToPeople(item.sourceItem, item.faces, people, options));
   }
   return all;
+}
+
+/**
+ * Computes a preview of what "Re-check matches" would change using current feedback/strictness,
+ * while strictly preserving every confirmed and rejected decision by stable match ID.
+ * A rejected match NEVER returns as pending/confident/possible for that person.
+ */
+export function computeRecheckPlan(
+  currentMatches: FindMatchEntry[],
+  scanned: Array<{ sourceItem: FindSearchSourceItem; faces: FindDetectedFace[] }>,
+  people: FindPerson[],
+  options: FindMatchOptions = {}
+): FindRecheckPlan {
+  const lockedDecisions = new Map<string, 'confirmed' | 'rejected'>(options.overrides);
+  const currentById = new Map<string, FindMatchEntry>();
+  for (const m of currentMatches) {
+    currentById.set(m.id, m);
+    if (m.status === 'confirmed' || m.status === 'rejected') {
+      lockedDecisions.set(m.id, m.status);
+    }
+  }
+
+  const rawProposed = rematchAllSources(scanned, people, {
+    ...options,
+    overrides: lockedDecisions,
+  });
+
+  const proposedById = new Map<string, FindMatchEntry>();
+  const proposedMatches: FindMatchEntry[] = [];
+  for (const p of rawProposed) {
+    const locked = lockedDecisions.get(p.id);
+    const prev = currentById.get(p.id);
+    const entry: FindMatchEntry =
+      locked && prev
+        ? { ...prev, status: locked }
+        : locked
+          ? { ...p, status: locked }
+          : p;
+    if (proposedById.has(entry.id)) continue;
+    proposedById.set(entry.id, entry);
+    proposedMatches.push(entry);
+  }
+
+  // Guarantee NO confirmed or rejected decision is ever lost even if score dipped below threshold.
+  for (const [id, decision] of lockedDecisions.entries()) {
+    if (!proposedById.has(id)) {
+      const prev = currentById.get(id);
+      if (prev) {
+        const preserved: FindMatchEntry = { ...prev, status: decision };
+        proposedById.set(id, preserved);
+        proposedMatches.push(preserved);
+      }
+    }
+  }
+
+  const added: FindRecheckDiffItem[] = [];
+  const removed: FindRecheckDiffItem[] = [];
+  const tierChanged: FindRecheckDiffItem[] = [];
+  const scoreChanged: FindRecheckDiffItem[] = [];
+  let keptConfirmed = 0;
+  let keptRejected = 0;
+  let unchangedCount = 0;
+
+  for (const next of proposedMatches) {
+    const prev = currentById.get(next.id);
+    if (!prev) {
+      if (next.status === 'confirmed') keptConfirmed += 1;
+      else if (next.status === 'rejected') keptRejected += 1;
+      else {
+        added.push({
+          matchId: next.id,
+          personId: next.personId,
+          fileName: next.sourceItem.fileName,
+          kind: 'added',
+          nextStatus: next.status,
+          nextScore: next.score,
+        });
+      }
+      continue;
+    }
+    if (next.status === 'confirmed') {
+      keptConfirmed += 1;
+      unchangedCount += 1;
+      continue;
+    }
+    if (next.status === 'rejected') {
+      keptRejected += 1;
+      unchangedCount += 1;
+      continue;
+    }
+    const scoreDelta = Math.abs(next.score - prev.score);
+    if (prev.status !== next.status) {
+      tierChanged.push({
+        matchId: next.id,
+        personId: next.personId,
+        fileName: next.sourceItem.fileName,
+        kind: 'tier_changed',
+        prevStatus: prev.status,
+        nextStatus: next.status,
+        prevScore: prev.score,
+        nextScore: next.score,
+      });
+    } else if (scoreDelta >= 0.005) {
+      scoreChanged.push({
+        matchId: next.id,
+        personId: next.personId,
+        fileName: next.sourceItem.fileName,
+        kind: 'score_changed',
+        prevStatus: prev.status,
+        nextStatus: next.status,
+        prevScore: prev.score,
+        nextScore: next.score,
+      });
+    } else {
+      unchangedCount += 1;
+    }
+  }
+
+  for (const prev of currentMatches) {
+    if (!proposedById.has(prev.id)) {
+      removed.push({
+        matchId: prev.id,
+        personId: prev.personId,
+        fileName: prev.sourceItem.fileName,
+        kind: 'removed',
+        prevStatus: prev.status,
+        prevScore: prev.score,
+      });
+    }
+  }
+
+  return {
+    proposedMatches,
+    added,
+    removed,
+    tierChanged,
+    scoreChanged,
+    keptConfirmed,
+    keptRejected,
+    unchangedCount,
+  };
 }
 
 /**

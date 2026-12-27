@@ -1,6 +1,7 @@
 import {
   loadLocalLearningState,
   recordFeedbackInState,
+  recordSafeUploadSignalsInState,
   saveLocalLearningState,
   trainMatchScorer,
   type FeedbackAction,
@@ -10,19 +11,40 @@ import {
 import type { TrainResponse } from '../workers/learnerWorker';
 
 let activeTimer: number | null = null;
+let activeIdleHandle: number | null = null;
 
 /**
- * Runs logistic scorer training inside an idle Web Worker (with direct fallback)
- * and persists the promoted or rolled-back model version back to localStorage.
+ * Schedules background training strictly when the browser is idle (requestIdleCallback,
+ * with setTimeout fallback) so there are zero user steps and zero UI stutters.
  */
-export function scheduleBackgroundTraining(delayMs = 800): void {
+export function scheduleBackgroundTraining(delayMs = 1200): void {
   if (typeof window === 'undefined') return;
   if (activeTimer !== null) window.clearTimeout(activeTimer);
-  activeTimer = window.setTimeout(() => {
-    activeTimer = null;
+  const idleCancel = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+  if (activeIdleHandle !== null && idleCancel) {
+    idleCancel(activeIdleHandle);
+    activeIdleHandle = null;
+  }
+  const runTraining = () => {
     void trainLearningStateInWorker(loadLocalLearningState()).then((next) => {
       saveLocalLearningState(next);
     });
+  };
+  activeTimer = window.setTimeout(() => {
+    activeTimer = null;
+    const reqIdle = (
+      window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      }
+    ).requestIdleCallback;
+    if (reqIdle) {
+      activeIdleHandle = reqIdle(() => {
+        activeIdleHandle = null;
+        runTraining();
+      }, { timeout: 3000 });
+    } else {
+      runTraining();
+    }
   }, delayMs);
 }
 
@@ -63,6 +85,33 @@ export async function trainLearningStateInWorker(
   });
 }
 
+export function cancelBackgroundTraining(): void {
+  if (typeof window === 'undefined') return;
+  if (activeTimer !== null) {
+    window.clearTimeout(activeTimer);
+    activeTimer = null;
+  }
+  const idleCancel = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+  if (activeIdleHandle !== null && idleCancel) {
+    idleCancel(activeIdleHandle);
+    activeIdleHandle = null;
+  }
+}
+
+export function snapshotLearningState(): LocalLearningState {
+  const current = loadLocalLearningState();
+  try {
+    return JSON.parse(JSON.stringify(current)) as LocalLearningState;
+  } catch {
+    return current;
+  }
+}
+
+export function restoreLearningState(snapshot: LocalLearningState): void {
+  cancelBackgroundTraining();
+  saveLocalLearningState(snapshot);
+}
+
 export function recordUserLearningFeedback(input: {
   action: FeedbackAction;
   label: 0 | 1;
@@ -83,4 +132,51 @@ export function recordUserLearningFeedback(input: {
   saveLocalLearningState(next);
   scheduleBackgroundTraining();
   return next;
+}
+
+export function recordBulkUserLearningFeedback(
+  inputs: Array<{
+    action: FeedbackAction;
+    label: 0 | 1;
+    bulk?: boolean;
+    reason?: RejectReason;
+    sourceRunId?: string;
+    personId?: string;
+    personName?: string;
+    faceAKey?: string;
+    faceBKey?: string;
+    similarity: number;
+    blurScore?: number;
+    faceSizePx?: number;
+    isSidePose?: boolean;
+    embedding?: number[];
+  }>
+): LocalLearningState {
+  let next = loadLocalLearningState();
+  for (const input of inputs) {
+    next = recordFeedbackInState(next, input);
+  }
+  saveLocalLearningState(next);
+  if (inputs.length > 0) scheduleBackgroundTraining();
+  return next;
+}
+
+/**
+ * Records safe passive signals from uploads (two faces in one photo cannot be the same person,
+ * and very high-confidence matches). Never blocks sorting and never leaves the device.
+ */
+export function recordSafeUploadSignals(input: {
+  samePhotoFaceKeys?: string[];
+  sourceRunId?: string;
+  confidentMatches?: Array<{
+    personId: string;
+    personName: string;
+    embedding: number[];
+    similarity: number;
+    blurScore?: number;
+    faceSizePx?: number;
+  }>;
+}): void {
+  const next = recordSafeUploadSignalsInState(loadLocalLearningState(), input);
+  saveLocalLearningState(next);
 }

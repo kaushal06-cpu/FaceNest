@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { Pause, Play, Square } from 'lucide-react';
 import { formatDuration } from '../utils/scrfdMath';
 
@@ -37,12 +38,20 @@ export function ProgressPanel({
   const safeTotal = Math.max(0, total);
   const safeDone = Math.min(safeTotal || done, Math.max(0, done));
   const remaining = Math.max(0, safeTotal - safeDone);
-  const computedPct =
+  const rawPct =
     percent !== undefined
       ? Math.max(0, Math.min(100, percent))
       : safeTotal > 0
       ? Math.min(100, (safeDone / safeTotal) * 100)
       : 0;
+  const maxPctRef = useRef(0);
+  const prevTotalRef = useRef(safeTotal);
+  if ((safeDone === 0 && rawPct === 0) || (safeTotal === 0 && prevTotalRef.current > 0)) {
+    maxPctRef.current = 0;
+  }
+  prevTotalRef.current = safeTotal;
+  const computedPct = Math.max(maxPctRef.current, rawPct);
+  maxPctRef.current = computedPct;
 
   return (
     <div className="fn-card p-4 space-y-2.5" role="status" aria-live="polite">

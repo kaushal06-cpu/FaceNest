@@ -172,6 +172,22 @@ export interface FindPeopleDraftRecord {
     }>;
   }>;
   matchOverrides: Array<[string, { status: 'confirmed' | 'rejected' | 'manual'; personId: string; autoMatched: boolean }]>;
+  frozenMatches?: Array<{
+    id: string;
+    personId: string;
+    sourceId: string;
+    faceIndex: number;
+    faceCountInSource: number;
+    bboxNorm: [number, number, number, number];
+    score: number;
+    rawScore: number;
+    status: 'confident' | 'possible' | 'confirmed' | 'rejected';
+    autoStatus: 'confident' | 'possible';
+    reasonTags: string[];
+    blurScore: number;
+    faceSizePx: number;
+  }>;
+  strictnessAtFreeze?: number;
   completedIds: string[];
   isComplete: boolean;
   totalFiles: number;
@@ -272,8 +288,16 @@ export interface FindPeopleHistoryPayload {
   totalFiles: number;
   matchedCount: number;
   possibleCount: number;
+  pendingCount?: number;
+  confirmedCount?: number;
+  rejectedCount?: number;
+  totalMatchCount?: number;
   confidentThreshold: number;
+  status?: 'running' | 'paused' | 'stopped' | 'completed';
+  completedIds?: string[];
   matches: Array<{
+    matchId?: string;
+    faceIndex?: number;
     sourceId: string;
     label: string;
     fileName: string;

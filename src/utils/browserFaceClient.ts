@@ -41,6 +41,7 @@ import {
   preflightVerifyEngineAssets,
 } from './engineAssets';
 import { decodeRgbaInWorker } from './thumbWorkerClient';
+import { recordSafeUploadSignals } from './learnerWorkerClient';
 
 /**
  * Shared cache key used by BOTH Sort and Find People so nothing is ever scanned twice.
@@ -185,7 +186,8 @@ export function computeWorkerAndThreadPlan(options: {
     const t = Math.min(4, Math.floor(threadBudget / w));
     if (t < 1) continue;
     const total = w * t;
-    if (total > bestTotal || (total === bestTotal && w > bestW)) {
+    const betterBalance = total === bestTotal && t === 2 && bestT !== 2 && w <= 3;
+    if (total > bestTotal || betterBalance) {
       bestW = w;
       bestT = t;
       bestTotal = total;
@@ -1524,6 +1526,12 @@ export async function runBrowserFaceSort(
   let lastPartialMs = performance.now();
   let lastPartialCount = doneCount;
   let partialBusy = false;
+  let maxPercentEmitted = 0;
+  const monotonicPercent = (done: number, total: number): number => {
+    const raw = total > 0 ? Math.max(0, Math.min(100, (done / total) * 100)) : 0;
+    maxPercentEmitted = Math.max(maxPercentEmitted, raw);
+    return maxPercentEmitted;
+  };
   const currentIps = () => {
     const s = (baseElapsedMs + (performance.now() - startMs)) / 1000;
     return s > 0.05 ? doneCount / s : 0;
@@ -1534,7 +1542,7 @@ export async function runBrowserFaceSort(
     provider: 'initializing',
     done: doneCount,
     total: items.length,
-    percent: items.length ? (doneCount / items.length) * 100 : 0,
+    percent: monotonicPercent(doneCount, items.length),
     imagesPerSec: 0,
     elapsedSeconds: baseElapsedMs / 1000,
     etaSeconds: null,
@@ -1667,8 +1675,8 @@ export async function runBrowserFaceSort(
     const shouldWrite =
       force ||
       doneCount >= items.length ||
-      doneCount - lastCheckpointCount >= 10 ||
-      now - lastCheckpointMs >= 2000;
+      doneCount - lastCheckpointCount >= 4 ||
+      now - lastCheckpointMs >= 1500;
     if (!shouldWrite) return;
     lastCheckpointMs = now;
     lastCheckpointCount = doneCount;
@@ -1862,6 +1870,16 @@ export async function runBrowserFaceSort(
             constraint_key: `${hash.slice(0, 16)}:${cx}_${cy}`,
           });
         }
+        // Safe upload signal: two distinct faces in the same photo are different people.
+        if (rawFaces.length >= 2) {
+          const keys = rawFaces.slice(0, 8).map((f) => {
+            const b = f.bbox;
+            const cx = b ? Math.round(((b[0] + b[2]) / 2) / 20) : 0;
+            const cy = b ? Math.round(((b[1] + b[3]) / 2) / 20) : 0;
+            return `${hash.slice(0, 16)}:${cx}_${cy}`;
+          });
+          recordSafeUploadSignals({ samePhotoFaceKeys: keys, sourceRunId: runId });
+        }
       }
       if (options.onLivePhoto && lastStored && lastStored.isPreviewable !== false && lastStored.blob?.size > 0) {
         const nowLive = performance.now();
@@ -1895,7 +1913,7 @@ export async function runBrowserFaceSort(
         provider: activeProvider,
         done: doneCount,
         total: items.length,
-        percent: items.length ? (doneCount / items.length) * 100 : 0,
+        percent: monotonicPercent(doneCount, items.length),
         imagesPerSec: ips,
         elapsedSeconds: (baseElapsedMs + (nowUi - startMs)) / 1000,
         etaSeconds: eta,

@@ -1,20 +1,24 @@
 /**
- * Safe ZIP archive parser and validator for client-side uploads.
+ * Safe streaming ZIP & ZIP64 archive parser and validator for client-side uploads.
  * Works inside Web Workers, browsers, and Node (tests) with zero external dependencies.
  *
- * Security limits:
- * - Blocks path traversal (`..`), leading `/`, Windows drive letters (`C:`), null bytes, and symlinks.
- * - Skips macOS resource metadata (`__MACOSX/`, `.DS_Store`).
- * - Blocks oversized archives, too many files, oversized single entries, and extreme compression ratios (zip bombs).
+ * Key capabilities:
+ * - Reads archives up to 100 GB via Blob.slice() streaming (never loads the whole ZIP into RAM).
+ * - Full ZIP64 support (ZIP64 EOCD Locator, ZIP64 EOCD Record, ZIP64 Extra Field 0x0001).
+ * - Checks free device storage (via navigator.storage.estimate or caller-supplied estimate).
+ * - Keeps strict security checks: blocks path traversal (`..`), leading `/`, Windows drive letters (`C:`),
+ *   null bytes, control chars, POSIX symlinks, oversized single entries, and zip bombs during streaming.
+ * - Skips macOS resource metadata (`__MACOSX/`, `.DS_Store`, `._*`).
  */
 
 export const ZIP_LIMITS = {
-  maxArchiveBytes: 500 * 1024 * 1024, // 500 MB archive
-  maxTotalUncompressedBytes: 1536 * 1024 * 1024, // 1.5 GB total extracted
-  maxSingleEntryBytes: 500 * 1024 * 1024, // 500 MB single file
-  maxEntries: 5000,
+  maxArchiveBytes: 100 * 1024 * 1024 * 1024, // 100 GB archive (streamed via slice)
+  maxTotalUncompressedBytes: 100 * 1024 * 1024 * 1024, // 100 GB total unpacked
+  maxSingleEntryBytes: 2 * 1024 * 1024 * 1024, // 2 GB single file in browser
+  maxEntries: 100000,
   maxCompressionRatio: 100, // reject > 100:1 ratio for entries > 64 KB
   ratioCheckMinBytes: 64 * 1024,
+  maxCentralDirectoryBytes: 256 * 1024 * 1024, // 256 MB CD safety cap
 } as const;
 
 export interface SafePathCheck {
@@ -23,10 +27,6 @@ export interface SafePathCheck {
   reason?: string;
 }
 
-/**
- * Validates and normalizes an archive entry path. Rejects traversal, absolute paths,
- * drive letters, null bytes, and macOS junk entries.
- */
 export function validateZipEntryPath(rawPath: string): SafePathCheck {
   if (!rawPath || typeof rawPath !== 'string') {
     return { ok: false, cleanPath: '', reason: 'empty path' };
@@ -34,11 +34,9 @@ export function validateZipEntryPath(rawPath: string): SafePathCheck {
   if (rawPath.includes('\0')) {
     return { ok: false, cleanPath: '', reason: 'null byte in path' };
   }
-  // Reject Windows drive letters like "C:/" or "C:\"
   if (/^[a-zA-Z]:/.test(rawPath)) {
     return { ok: false, cleanPath: '', reason: 'drive letter not allowed' };
   }
-  // Normalize backslashes for traversal checking, but reject leading slash
   const slashNorm = rawPath.replace(/\\/g, '/');
   if (slashNorm.startsWith('/')) {
     return { ok: false, cleanPath: '', reason: 'absolute path not allowed' };
@@ -71,6 +69,7 @@ export interface ZipEntryMeta {
   cleanPath: string;
   fileName: string;
   method: number;
+  flags: number;
   compressedSize: number;
   uncompressedSize: number;
   localHeaderOffset: number;
@@ -93,6 +92,14 @@ export interface ZipExtractSummary {
   skippedSystem: number;
   unsafeReasons: string[];
   unsupportedSample: string[];
+  isZip64: boolean;
+  totalUncompressedBytes: number;
+  archiveBytes: number;
+}
+
+export interface ZipBlobSource {
+  size: number;
+  slice(start: number, end: number): { arrayBuffer(): Promise<ArrayBuffer>; stream?: () => ReadableStream<Uint8Array> };
 }
 
 export function guessMimeType(fileName: string): string {
@@ -110,9 +117,8 @@ export function guessMimeType(fileName: string): string {
     case 'bmp':
       return 'image/bmp';
     case 'heic':
-      return 'image/heic';
     case 'heif':
-      return 'image/heif';
+      return ext === 'heic' ? 'image/heic' : 'image/heif';
     case 'avif':
       return 'image/avif';
     case 'pdf':
@@ -156,8 +162,13 @@ export function isExtensionAllowed(fileName: string, allowed: ReadonlySet<ZipAll
 }
 
 const EOCD_SIG = 0x06054b50;
+const ZIP64_EOCD_LOCATOR_SIG = 0x07064b50;
+const ZIP64_EOCD_SIG = 0x06064b50;
 const CD_SIG = 0x02014b50;
 const LOCAL_SIG = 0x04034b50;
+const ZIP64_EXTRA_ID = 0x0001;
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 
 function readUint16LE(view: DataView, off: number): number {
   return view.getUint16(off, true);
@@ -165,32 +176,141 @@ function readUint16LE(view: DataView, off: number): number {
 function readUint32LE(view: DataView, off: number): number {
   return view.getUint32(off, true);
 }
+function readUint64LE(view: DataView, off: number): number {
+  const lo = view.getUint32(off, true);
+  const hi = view.getUint32(off + 4, true);
+  if (hi > 0x001fffff) {
+    throw new Error('ZIP64 offset/size exceeds safe browser integer limit (9 PB).');
+  }
+  return hi * 0x100000000 + lo;
+}
 
-const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+export async function estimateAvailableStorageBytes(): Promise<number | null> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.estimate) {
+    return null;
+  }
+  try {
+    const est = await navigator.storage.estimate();
+    if (typeof est.quota === 'number' && typeof est.usage === 'number' && Number.isFinite(est.quota)) {
+      return Math.max(0, est.quota - est.usage);
+    }
+  } catch {
+    // ignore storage estimate errors in restricted contexts
+  }
+  return null;
+}
 
-async function inflateRawBytes(compressed: Uint8Array, maxBytes: number): Promise<Uint8Array> {
+function formatBytesHuman(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function parseZip64ExtraField(
+  bytes: Uint8Array,
+  extraStart: number,
+  extraLen: number,
+  needsUncomp: boolean,
+  needsComp: boolean,
+  needsOffset: boolean
+): { uncompressedSize?: number; compressedSize?: number; localHeaderOffset?: number } {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let pos = extraStart;
+  const end = Math.min(bytes.length, extraStart + extraLen);
+  while (pos + 4 <= end) {
+    const id = readUint16LE(view, pos);
+    const sz = readUint16LE(view, pos + 2);
+    pos += 4;
+    if (id === ZIP64_EXTRA_ID && pos + sz <= end) {
+      let cur = pos;
+      const out: { uncompressedSize?: number; compressedSize?: number; localHeaderOffset?: number } = {};
+      if (needsUncomp && cur + 8 <= pos + sz) {
+        out.uncompressedSize = readUint64LE(view, cur);
+        cur += 8;
+      }
+      if (needsComp && cur + 8 <= pos + sz) {
+        out.compressedSize = readUint64LE(view, cur);
+        cur += 8;
+      }
+      if (needsOffset && cur + 8 <= pos + sz) {
+        out.localHeaderOffset = readUint64LE(view, cur);
+      }
+      return out;
+    }
+    pos += sz;
+  }
+  return {};
+}
+
+async function inflateRawBytesStreaming(
+  compressedSource: Blob | Uint8Array,
+  maxBytes: number,
+  compressedSize: number,
+  maxRatio: number,
+  ratioCheckMinBytes: number
+): Promise<Uint8Array> {
   if (typeof DecompressionStream !== 'function') {
     throw new Error('This browser does not support compressed ZIP files yet. Try an uncompressed ZIP or pick the folder directly.');
   }
   const ds = new DecompressionStream('deflate-raw');
-  const writer = ds.writable.getWriter();
-  const copy = new Uint8Array(compressed.byteLength);
-  copy.set(compressed);
-  void writer.write(copy).then(() => writer.close()).catch(() => {});
+
+  // Stream in 256 KB chunks so memory stays flat during large entry decompression.
+  const writePromise = (async () => {
+    const writer = ds.writable.getWriter();
+    try {
+      if (compressedSource instanceof Uint8Array) {
+        const CHUNK = 256 * 1024;
+        for (let off = 0; off < compressedSource.byteLength; off += CHUNK) {
+          const slice = compressedSource.subarray(off, Math.min(compressedSource.byteLength, off + CHUNK));
+          const copy = new Uint8Array(slice.byteLength);
+          copy.set(slice);
+          await writer.write(copy);
+        }
+      } else if (typeof compressedSource.stream === 'function') {
+        const srcReader = compressedSource.stream().getReader();
+        while (true) {
+          const { done, value } = await srcReader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            await writer.write(value);
+          }
+        }
+      } else {
+        const ab = await compressedSource.arrayBuffer();
+        await writer.write(new Uint8Array(ab));
+      }
+      await writer.close();
+    } catch {
+      await writer.abort().catch(() => {});
+    }
+  })();
+
   const reader = ds.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error('A file inside the ZIP expanded beyond the safe size limit.');
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('A file inside the ZIP expanded beyond the safe size limit.');
+      }
+      if (
+        total > ratioCheckMinBytes &&
+        total > Math.max(1, compressedSize) * maxRatio
+      ) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Blocked unsafe ZIP entry (compression ratio expanded beyond safe limit).');
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+  } finally {
+    await writePromise;
   }
+
   const out = new Uint8Array(total);
   let pos = 0;
   for (const c of chunks) {
@@ -200,84 +320,151 @@ async function inflateRawBytes(compressed: Uint8Array, maxBytes: number): Promis
   return out;
 }
 
+export interface ExtractZipOptions {
+  limits?: Partial<Record<keyof typeof ZIP_LIMITS, number>>;
+  /** Optional free-space override (bytes) for testing or caller-cached storage estimates. */
+  availableStorageBytes?: number | null;
+  /** Skip checking navigator.storage.estimate when caller streams straight to memory without storing. */
+  skipStorageCheck?: boolean;
+  onProgress?: (info: { done: number; total: number; currentName: string; bytesDone?: number; bytesTotal?: number }) => void;
+  /** Streaming callback invoked per extracted file; when set, `summary.files` stays empty to cap RAM. */
+  onFile?: (file: ZipExtractedFile) => Promise<void> | void;
+  isCancelled?: () => boolean;
+}
+
 /**
- * Safely parses and extracts supported entries from a ZIP buffer.
- * Blocks unsafe paths, symlinks, oversized archives, and compression bombs.
+ * Safely parses and streams supported entries from a Blob/File ZIP or ZIP64 archive (up to 100 GB).
+ * Only the trailing directory tail and Central Directory are read into memory upfront.
  */
-export async function extractSafeZipBuffer(
-  buffer: ArrayBuffer,
+export async function extractSafeZipFromBlob(
+  source: ZipBlobSource,
   allowedCategories: ReadonlyArray<ZipAllowedCategory>,
-  options?: {
-    limits?: Partial<Record<keyof typeof ZIP_LIMITS, number>>;
-    onProgress?: (info: { done: number; total: number; currentName: string }) => void;
-    isCancelled?: () => boolean;
-  }
+  options?: ExtractZipOptions
 ): Promise<ZipExtractSummary> {
   const limits = { ...ZIP_LIMITS, ...(options?.limits ?? {}) };
-  if (buffer.byteLength > limits.maxArchiveBytes) {
-    const mb = Math.round(limits.maxArchiveBytes / (1024 * 1024));
-    throw new Error(`This ZIP file is too large (limit ${mb} MB). Split it into smaller ZIPs or choose the folder directly.`);
+  if (source.size > limits.maxArchiveBytes) {
+    throw new Error(
+      `This ZIP file is too large (${formatBytesHuman(source.size)}, limit ${formatBytesHuman(limits.maxArchiveBytes)}).`
+    );
   }
-  if (buffer.byteLength < 22) {
+  if (source.size < 22) {
     throw new Error('This file does not look like a valid ZIP archive.');
   }
 
-  const bytes = new Uint8Array(buffer);
-  const view = new DataView(buffer);
+  // Read only the trailing 65557 + 20 bytes to locate EOCD (and optional ZIP64 EOCD Locator).
+  const tailLen = Math.min(source.size, 65557 + 20);
+  const tailStart = source.size - tailLen;
+  const tailBuf = await source.slice(tailStart, source.size).arrayBuffer();
+  const tailBytes = new Uint8Array(tailBuf);
+  const tailView = new DataView(tailBuf);
 
-  // Locate End of Central Directory (last 65 KB + 22 bytes)
-  const searchStart = Math.max(0, bytes.length - 65557);
-  let eocdOff = -1;
-  for (let i = bytes.length - 22; i >= searchStart; i--) {
-    if (readUint32LE(view, i) === EOCD_SIG) {
-      eocdOff = i;
+  let eocdLocalOff = -1;
+  for (let i = tailBytes.length - 22; i >= 0; i--) {
+    if (readUint32LE(tailView, i) === EOCD_SIG) {
+      eocdLocalOff = i;
       break;
     }
   }
-  if (eocdOff < 0) {
+  if (eocdLocalOff < 0) {
     throw new Error('Could not read the ZIP directory. Make sure the file is a valid .zip archive.');
   }
 
-  const entryCount = readUint16LE(view, eocdOff + 10);
-  const cdSize = readUint32LE(view, eocdOff + 12);
-  const cdOffset = readUint32LE(view, eocdOff + 16);
+  let entryCount = readUint16LE(tailView, eocdLocalOff + 10);
+  let cdSize = readUint32LE(tailView, eocdLocalOff + 12);
+  let cdOffset = readUint32LE(tailView, eocdLocalOff + 16);
+  let isZip64 = false;
 
-  if (entryCount === 0xffff || cdOffset === 0xffffffff) {
-    throw new Error('Very large ZIP64 archives are not supported in the browser yet. Split the ZIP or pick the folder directly.');
+  // Check for ZIP64 EOCD Locator immediately preceding EOCD (20 bytes).
+  if (
+    entryCount === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff ||
+    (eocdLocalOff >= 20 && readUint32LE(tailView, eocdLocalOff - 20) === ZIP64_EOCD_LOCATOR_SIG)
+  ) {
+    const locOff = eocdLocalOff - 20;
+    if (locOff >= 0 && readUint32LE(tailView, locOff) === ZIP64_EOCD_LOCATOR_SIG) {
+      const z64EocdOffset = readUint64LE(tailView, locOff + 8);
+      if (z64EocdOffset + 56 > source.size) {
+        throw new Error('ZIP64 directory locator points past end of file.');
+      }
+      const z64Buf = await source.slice(z64EocdOffset, Math.min(source.size, z64EocdOffset + 56)).arrayBuffer();
+      const z64View = new DataView(z64Buf);
+      if (readUint32LE(z64View, 0) !== ZIP64_EOCD_SIG) {
+        throw new Error('ZIP64 directory header is damaged.');
+      }
+      entryCount = readUint64LE(z64View, 32);
+      cdSize = readUint64LE(z64View, 40);
+      cdOffset = readUint64LE(z64View, 48);
+      isZip64 = true;
+    } else if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      throw new Error('This ZIP64 archive is missing its directory locator or is incomplete.');
+    }
   }
+
   if (entryCount > limits.maxEntries) {
-    throw new Error(`This ZIP contains too many files (${entryCount}, limit ${limits.maxEntries}).`);
+    throw new Error(`This ZIP contains too many files (${entryCount.toLocaleString()}, limit ${limits.maxEntries.toLocaleString()}).`);
   }
-  if (cdOffset + cdSize > bytes.length) {
+  if (cdSize > limits.maxCentralDirectoryBytes) {
+    throw new Error('ZIP directory metadata is too large to open safely.');
+  }
+  if (cdOffset + cdSize > source.size) {
     throw new Error('ZIP directory is incomplete or damaged.');
   }
 
+  // Read only the Central Directory slice.
+  const cdBuf = await source.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
+  const cdBytes = new Uint8Array(cdBuf);
+  const cdView = new DataView(cdBuf);
+
   const allowedSet = new Set<ZipAllowedCategory>(allowedCategories);
   const entries: ZipEntryMeta[] = [];
-  let pos = cdOffset;
+  let pos = 0;
   let totalUncompressed = 0;
+  let totalSupportedUncompressed = 0;
   let skippedUnsafe = 0;
   let skippedSystem = 0;
+  let skippedUnsupported = 0;
   const unsafeReasons: string[] = [];
+  const unsupportedSample: string[] = [];
 
   for (let i = 0; i < entryCount; i++) {
-    if (pos + 46 > bytes.length) break;
-    if (readUint32LE(view, pos) !== CD_SIG) {
+    if (pos + 46 > cdBytes.length) break;
+    if (readUint32LE(cdView, pos) !== CD_SIG) {
       throw new Error('ZIP directory entry is damaged.');
     }
-    const method = readUint16LE(view, pos + 10);
-    const compressedSize = readUint32LE(view, pos + 20);
-    const uncompressedSize = readUint32LE(view, pos + 24);
-    const nameLen = readUint16LE(view, pos + 28);
-    const extraLen = readUint16LE(view, pos + 30);
-    const commentLen = readUint16LE(view, pos + 32);
-    const externalAttrs = readUint32LE(view, pos + 38);
-    const localHeaderOffset = readUint32LE(view, pos + 42);
+    const flags = readUint16LE(cdView, pos + 8);
+    const method = readUint16LE(cdView, pos + 10);
+    let compressedSize = readUint32LE(cdView, pos + 20);
+    let uncompressedSize = readUint32LE(cdView, pos + 24);
+    const nameLen = readUint16LE(cdView, pos + 28);
+    const extraLen = readUint16LE(cdView, pos + 30);
+    const commentLen = readUint16LE(cdView, pos + 32);
+    const externalAttrs = readUint32LE(cdView, pos + 38);
+    let localHeaderOffset = readUint32LE(cdView, pos + 42);
     const nameStart = pos + 46;
-    const rawName = utf8Decoder.decode(bytes.subarray(nameStart, nameStart + nameLen));
-    pos = nameStart + nameLen + extraLen + commentLen;
+    const extraStart = nameStart + nameLen;
+    if (extraStart + extraLen + commentLen > cdBytes.length) {
+      throw new Error('ZIP directory entry is truncated.');
+    }
+    const rawName = utf8Decoder.decode(cdBytes.subarray(nameStart, extraStart));
 
-    // Skip directories
+    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
+      const z64 = parseZip64ExtraField(
+        cdBytes,
+        extraStart,
+        extraLen,
+        uncompressedSize === 0xffffffff,
+        compressedSize === 0xffffffff,
+        localHeaderOffset === 0xffffffff
+      );
+      if (z64.uncompressedSize !== undefined) uncompressedSize = z64.uncompressedSize;
+      if (z64.compressedSize !== undefined) compressedSize = z64.compressedSize;
+      if (z64.localHeaderOffset !== undefined) localHeaderOffset = z64.localHeaderOffset;
+      isZip64 = true;
+    }
+
+    pos = extraStart + extraLen + commentLen;
+
     if (rawName.endsWith('/') || rawName.endsWith('\\')) continue;
 
     // Detect POSIX symlink (0o120000 in top 16 bits)
@@ -302,7 +489,9 @@ export async function extractSafeZipBuffer(
 
     if (uncompressedSize > limits.maxSingleEntryBytes) {
       skippedUnsafe += 1;
-      if (unsafeReasons.length < 5) unsafeReasons.push(`${pathCheck.cleanPath} (file too large)`);
+      if (unsafeReasons.length < 5) {
+        unsafeReasons.push(`${pathCheck.cleanPath} (single file exceeds ${formatBytesHuman(limits.maxSingleEntryBytes)})`);
+      }
       continue;
     }
 
@@ -316,16 +505,26 @@ export async function extractSafeZipBuffer(
 
     totalUncompressed += uncompressedSize;
     if (totalUncompressed > limits.maxTotalUncompressedBytes) {
-      const gb = (limits.maxTotalUncompressedBytes / (1024 * 1024 * 1024)).toFixed(1);
-      throw new Error(`The files inside this ZIP are too large when unpacked (limit ${gb} GB).`);
+      throw new Error(
+        `The files inside this ZIP are too large when unpacked (limit ${formatBytesHuman(limits.maxTotalUncompressedBytes)}).`
+      );
     }
 
     const parts = pathCheck.cleanPath.split('/');
+    const fileName = parts[parts.length - 1];
+    if (!isExtensionAllowed(fileName, allowedSet)) {
+      skippedUnsupported += 1;
+      if (unsupportedSample.length < 8) unsupportedSample.push(pathCheck.cleanPath);
+      continue;
+    }
+
+    totalSupportedUncompressed += uncompressedSize;
     entries.push({
       rawName,
       cleanPath: pathCheck.cleanPath,
-      fileName: parts[parts.length - 1],
+      fileName,
       method,
+      flags,
       compressedSize,
       uncompressedSize,
       localHeaderOffset,
@@ -333,73 +532,147 @@ export async function extractSafeZipBuffer(
     });
   }
 
+  // Check free storage before unpacking larger archives (> 50 MB of supported files).
+  if (!options?.skipStorageCheck && totalSupportedUncompressed > 50 * 1024 * 1024) {
+    const avail =
+      options?.availableStorageBytes !== undefined
+        ? options.availableStorageBytes
+        : await estimateAvailableStorageBytes();
+    if (avail !== null && totalSupportedUncompressed > avail * 0.9) {
+      throw new Error(
+        `Not enough free browser storage to unpack this ZIP (needs ~${formatBytesHuman(totalSupportedUncompressed)}, ~${formatBytesHuman(avail)} free).`
+      );
+    }
+  }
+
   const files: ZipExtractedFile[] = [];
-  let skippedUnsupported = 0;
-  const unsupportedSample: string[] = [];
+  let supportedCount = 0;
+  let bytesDone = 0;
 
   for (let i = 0; i < entries.length; i++) {
     if (options?.isCancelled?.()) {
       throw new Error('ZIP extraction cancelled.');
     }
     const entry = entries[i];
-    options?.onProgress?.({ done: i, total: entries.length, currentName: entry.fileName });
-
-    if (!isExtensionAllowed(entry.fileName, allowedSet)) {
-      skippedUnsupported += 1;
-      if (unsupportedSample.length < 8) unsupportedSample.push(entry.cleanPath);
-      continue;
-    }
+    options?.onProgress?.({
+      done: i,
+      total: entries.length,
+      currentName: entry.fileName,
+      bytesDone,
+      bytesTotal: totalSupportedUncompressed,
+    });
 
     const lOff = entry.localHeaderOffset;
-    if (lOff + 30 > bytes.length || readUint32LE(view, lOff) !== LOCAL_SIG) {
+    if (lOff + 30 > source.size) {
+      skippedUnsafe += 1;
+      if (unsafeReasons.length < 5) unsafeReasons.push(`${entry.cleanPath} (damaged header offset)`);
+      continue;
+    }
+    const lhBuf = await source.slice(lOff, lOff + 30).arrayBuffer();
+    const lhView = new DataView(lhBuf);
+    if (readUint32LE(lhView, 0) !== LOCAL_SIG) {
       skippedUnsafe += 1;
       if (unsafeReasons.length < 5) unsafeReasons.push(`${entry.cleanPath} (damaged header)`);
       continue;
     }
-    const localNameLen = readUint16LE(view, lOff + 26);
-    const localExtraLen = readUint16LE(view, lOff + 28);
+    const localNameLen = readUint16LE(lhView, 26);
+    const localExtraLen = readUint16LE(lhView, 28);
     const dataStart = lOff + 30 + localNameLen + localExtraLen;
     const dataEnd = dataStart + entry.compressedSize;
-    if (dataEnd > bytes.length) {
+    if (dataEnd > source.size) {
       skippedUnsafe += 1;
       if (unsafeReasons.length < 5) unsafeReasons.push(`${entry.cleanPath} (truncated entry)`);
       continue;
     }
 
-    const rawData = bytes.subarray(dataStart, dataEnd);
+    const entrySlice = source.slice(dataStart, dataEnd);
     let outBytes: Uint8Array;
     if (entry.method === 0) {
-      outBytes = rawData.slice();
+      const ab = await entrySlice.arrayBuffer();
+      outBytes = new Uint8Array(ab);
     } else if (entry.method === 8) {
       const cap = Math.min(
         limits.maxSingleEntryBytes,
-        Math.max(entry.uncompressedSize + 1024, Math.max(limits.ratioCheckMinBytes, entry.compressedSize * limits.maxCompressionRatio))
+        Math.max(
+          entry.uncompressedSize + 1024,
+          Math.max(limits.ratioCheckMinBytes, Math.max(1, entry.compressedSize) * limits.maxCompressionRatio)
+        )
       );
-      outBytes = await inflateRawBytes(rawData, cap);
+      const rawInput =
+        typeof Blob !== 'undefined' && entrySlice instanceof Blob
+          ? entrySlice
+          : new Uint8Array(await entrySlice.arrayBuffer());
+      outBytes = await inflateRawBytesStreaming(
+        rawInput,
+        cap,
+        entry.compressedSize,
+        limits.maxCompressionRatio,
+        limits.ratioCheckMinBytes
+      );
     } else {
       skippedUnsupported += 1;
       if (unsupportedSample.length < 8) unsupportedSample.push(`${entry.cleanPath} (unsupported ZIP method)`);
       continue;
     }
 
-    files.push({
+    bytesDone += outBytes.byteLength;
+    supportedCount += 1;
+    const extracted: ZipExtractedFile = {
       name: entry.fileName,
       relPath: entry.cleanPath,
       mimeType: guessMimeType(entry.fileName),
       data: outBytes,
-    });
+    };
+    if (options?.onFile) {
+      await options.onFile(extracted);
+    } else {
+      files.push(extracted);
+    }
   }
 
-  options?.onProgress?.({ done: entries.length, total: entries.length, currentName: '' });
+  options?.onProgress?.({
+    done: entries.length,
+    total: entries.length,
+    currentName: '',
+    bytesDone: totalSupportedUncompressed,
+    bytesTotal: totalSupportedUncompressed,
+  });
 
   return {
     files,
     totalEntries: entryCount,
-    supportedCount: files.length,
+    supportedCount,
     skippedUnsupported,
     skippedUnsafe,
     skippedSystem,
     unsafeReasons,
     unsupportedSample,
+    isZip64,
+    totalUncompressedBytes: totalSupportedUncompressed,
+    archiveBytes: source.size,
   };
+}
+
+/**
+ * Convenience wrapper for ArrayBuffer callers (tests & small in-memory archives).
+ */
+export async function extractSafeZipBuffer(
+  buffer: ArrayBuffer,
+  allowedCategories: ReadonlyArray<ZipAllowedCategory>,
+  options?: ExtractZipOptions
+): Promise<ZipExtractSummary> {
+  const bytes = new Uint8Array(buffer);
+  const blobLike: ZipBlobSource = {
+    size: bytes.byteLength,
+    slice(start: number, end: number) {
+      const sub = bytes.slice(Math.max(0, start), Math.min(bytes.byteLength, end));
+      return {
+        arrayBuffer: async () => sub.buffer as ArrayBuffer,
+      };
+    },
+  };
+  return extractSafeZipFromBlob(blobLike, allowedCategories, {
+    skipStorageCheck: true,
+    ...options,
+  });
 }

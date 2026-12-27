@@ -1,5 +1,4 @@
 /// <reference lib="webworker" />
-import { clientsClaim } from 'workbox-core';
 import { CacheableResponsePlugin } from 'workbox-cacheable-response';
 import { ExpirationPlugin } from 'workbox-expiration';
 import { cleanupOutdatedCaches, matchPrecache, precache } from 'workbox-precaching';
@@ -73,10 +72,8 @@ const validateBinaryPlugin = {
   },
 };
 
-// Activate immediately so cross-origin isolation and cache fixes take effect on reload.
-self.skipWaiting();
-clientsClaim();
-
+// Wait cleanly for the next navigation or explicit SKIP_WAITING message so active
+// Sort / Find People scans are never interrupted or auto-refreshed.
 self.addEventListener('activate', (event: ExtendableEvent) => {
   event.waitUntil(
     (async () => {

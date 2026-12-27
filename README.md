@@ -20,16 +20,16 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
   - **Review gating & review screen**: blurry or low-confidence faces that sit close to multiple people are routed to **`Review/`** instead of guessing. A dedicated **Review** panel shows both Review faces and uncertain assigned matches for one-tap assign, move, or split.
   - **Remembered people across sorts**: custom names (ignoring generic `"Person N"`) and their blended embeddings are stored in `localStorage` and matched one-to-one on future sorts, with per-person **Forget** and **Forget all** controls.
   - **Non-freezing phone folder loading & checkpointing**: files ingest in batches of 24 with yielding, and `thumbWorker.ts` generates compact JPEG thumbnails off the main thread for the visible slice only. Images decode and downscale once inside a worker (`decodeRgbaInWorker`), and **Sort** and **Find My People** share a `:v4` face cache (`sharedFaceCacheKey`) so nothing is scanned twice.
-  - **Reload resume & instant Pause**: lightweight `sort_job_checkpoint` records persist every 10 items (or 2s). After reload with no files selected, **Sort** lets you **Show finished results** immediately or **Reselect & resume** to skip already-finished items by ID, relative path, or name. **Pause** reacts immediately (< 1s) in both Sort and Find My People.
-  - **Plain wording & bulk Find My People controls**: uses `"How sure should FaceNest be?"` (`Show more matches` / `Only sure matches`), **`Sure`**, **`Maybe`**, **`Not found`**, and **Save ZIP + list**. Includes **Confirm all** / **Reject all** on **Sure**, **Maybe**, and a single one-click **Confirm all matches** / **Reject all matches** covering both with one **Undo**.
-  - **Safe worker ZIP upload in every tab**: **Sort**, **Find My People**, **Video**, **Studio**, and **Extras** unzip archives in `zipWorker.ts` (including subfolders, skipping unsupported files with a count, blocking path traversal, oversized archives, and zip bombs).
-  - **Mobile previews & stability**: Object URLs are keyed to run ID/count instead of object identity, and broken preview URLs fall back cleanly to initials/filename badges instead of blank boxes.
-- **On-Device Automatic Learning (`Learned` tab)**
-  - **100% local (`localStorage`)** — zero network calls and no retraining of the face embedding model.
-  - Records every confirm, reject, merge, move, rename, and split with **single actions at full weight (`1.0`)** and **bulk actions at lighter weight (`0.35`)**, plus optional one-tap reject reasons (`Wrong person`, `Too blurry`, `Not a face`).
-  - Keeps **hard cannot-link pairs**, **diverse per-person references** (cap 12: front, side, blurred), and high-confidence provisional examples (`>= 0.72`) that user rejections always override.
-  - Trains a lightweight L2-regularized logistic scorer + per-person thresholds in `learnerWorker.ts` with **automatic version rollback** if weighted accuracy drops below the previous version.
-  - Deleting a saved run from History purges its learned entries, and **What FaceNest learned** includes **Update from my choices** and **Reset**.
+  - **Reload resume, separate buttons & instant Pause**: lightweight `sort_job_checkpoint` records persist continuously (every 4 items or 1.5s) with monotonic progress %. After reload with no files selected, **Sort** shows separate **Resume** and **Reselect** buttons and explains clearly if the browser lost file access. Service worker updates use `registerType: 'prompt'` (no unconditional `skipWaiting` auto-refresh). **Pause** reacts immediately (< 1s) in both Sort and Find My People.
+  - **Plain wording & bulk Find My People controls**: uses `"How sure should FaceNest be?"` (`Show more matches` / `Only sure matches`), **`Sure`**, **`Maybe`**, **`Not found`**, and **Save ZIP + list**. Includes **Confirm all** / **Reject all** on **Sure**, **Maybe**, and a single one-click **Confirm all matches** / **Reject all matches** covering both with one **Undo**. Find People saves to History immediately at scan start with reopen/resume and thumbnail fallbacks.
+  - **Streaming ZIP64 upload up to 100 GB**: **Sort**, **Find My People**, **Video**, **Studio**, and **Extras** stream ZIP and ZIP64 archives directly from `Blob.slice()` in `zipWorker.ts` (never loading the whole archive into RAM), check available browser storage (`navigator.storage.estimate()`) first for larger archives, keep traversal/symlink/zip-bomb safety checks, and skip unsupported files with a count.
+  - **Mobile previews & stability**: Object URLs are keyed to run ID/count instead of object identity, and only photos with detected faces hold preview blobs in RAM during Find People scans.
+- **Silent On-Device Automatic Learning (No `Learned` Tab)**
+  - **100% local (`localStorage`)** — zero network calls, never uploads faces, never rewrites app code, and requires zero user steps.
+  - Records confirm, reject, merge, move, rename, and split with **single actions at full weight (`1.0`)** and **bulk actions at lighter weight (`0.35`)**.
+  - From uploads, uses only safe signals: two distinct faces in one photo are different people (cannot-link) and very high-confidence matches (`>= 0.72`) as provisional references.
+  - Trains silently when the browser is idle (`requestIdleCallback` + `learnerWorker.ts`): fits a lightweight logistic scorer, a 16-bucket residual diagonal embedding adapter, and per-person thresholds.
+  - Promotes a new model version **only if it scores strictly better on a held-out 20% split** (otherwise automatically rolls back), and purges learned data when its source run is deleted.
 - **Rich Uploads & PDF Support**
   - Drag and drop photos, folders (`webkitdirectory` on PC browsers, multi-photo selection everywhere), PDFs, and videos.
   - Shows exact **counts and byte sizes** for Images, Videos, PDFs, and Unsupported files (with expandable list).
@@ -123,6 +123,22 @@ Measured on the 276 real JPGs in `public/assets/aistudio/` using the bundled `de
 | Phase 1 | Desktop Fast (`768 / 480`, `< 4 cores`) | 3w × 1t | **30.29 s** | **9.11 img/s** | **3.14×** | 607 | 53 | 28 | 200 |
 
 Single-worker desktop breakdown (`60.75 s`): decode `8.30 s`, detection `24.37 s`, alignment `0.75 s`, recognition `26.57 s`, clustering `0.50 s`. Multi-worker (`3w × 1t`) produced identical face/person/Others/Review counts (`670 / 69 / 40 / 193`). All 276 photos decoded with `0` unreadable errors.
+
+### Worker × Thread Matrix (32 Real Photos, 4-core Node WASM)
+
+| Profile | Workers × Threads | Total Threads | Time | Speed | Faces |
+| --- | --- | --- | --- | --- | --- |
+| Responsive (`640/960`) | 1w × 1t | 1 | 11.79 s | 2.71 img/s | 57 |
+| Desktop (`640/960`) | 2w × 1t | 2 | 7.56 s | 4.24 img/s | 57 |
+| Desktop (`640/960`) | 3w × 1t | 3 | 7.67 s | 4.17 img/s | 57 |
+| Desktop (`640/960`) | 4w × 1t | 4 | 4.80 s | 6.67 img/s | 57 |
+| Desktop (`640/960`) | 1w × 2t | 2 | 9.57 s | 3.34 img/s | 57 |
+| **Desktop (`640/960`)** | **2w × 2t** | **4** | **4.67 s** | **6.86 img/s** | **57** |
+| Desktop (`640/960`) | 4w × 4t | 16 (oversubscribed) | 9.69 s | 3.30 img/s | 57 |
+| Fast (`480/768`) | 3w × 1t | 3 | 4.18 s | 7.65 img/s | 51 |
+| Fast scan (`320/640`) | 3w × 1t | 3 | 3.19 s | 10.03 img/s | 48 |
+
+`2w × 2t` was the fastest full-resolution configuration while using half the ONNX model RAM of `4w × 1t`. `4w × 4t` was **2.08× slower** due to thread contention.
 
 ## Known Limits
 

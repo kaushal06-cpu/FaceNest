@@ -56,7 +56,10 @@ export interface MatchScorerModel {
   /** Weights for [similarity, blurNorm, faceSizeNorm, posePenalty] */
   weights: [number, number, number, number];
   bias: number;
+  /** Small residual diagonal adapter over 16 embedding buckets (stays tiny on device). */
+  adapterScale: number[];
   evalScore: number;
+  holdoutScore?: number;
   pairCount: number;
   perPersonThresholds: Record<string, number>;
   rolledBackFrom?: number;
@@ -92,10 +95,32 @@ export function defaultModel(): MatchScorerModel {
     createdAt: Date.now(),
     weights: [6.0, 0.35, 0.25, -0.4],
     bias: -2.6,
+    adapterScale: Array.from({ length: 16 }, () => 1.0),
     evalScore: 0,
+    holdoutScore: 0,
     pairCount: 0,
     perPersonThresholds: {},
   };
+}
+
+/**
+ * Applies the small learned 16-bucket residual adapter to a face embedding and L2-normalizes it.
+ */
+export function applyEmbeddingAdapter(embedding: number[], adapterScale?: number[]): number[] {
+  if (!adapterScale || adapterScale.length === 0 || embedding.length === 0) return embedding;
+  const buckets = adapterScale.length;
+  const out = new Array<number>(embedding.length);
+  let normSq = 0;
+  for (let i = 0; i < embedding.length; i++) {
+    const s = adapterScale[i % buckets] ?? 1.0;
+    const v = embedding[i] * Math.max(0.7, Math.min(1.3, s));
+    out[i] = v;
+    normSq += v * v;
+  }
+  const norm = Math.sqrt(normSq);
+  if (norm <= 1e-8) return embedding;
+  for (let i = 0; i < out.length; i++) out[i] /= norm;
+  return out;
 }
 
 export function createEmptyLearningState(): LocalLearningState {
@@ -191,8 +216,28 @@ function calibratePerPersonThresholds(
 }
 
 /**
- * Trains a tiny L2-regularized logistic regression match scorer over recorded feedback.
- * Only promotes the candidate model if its weighted accuracy on confirmed pairs is >= previous.
+ * Deterministic 80/20 train/held-out split so new model versions are promoted ONLY when
+ * they score strictly better on held-out examples (otherwise automatically rolled back).
+ */
+export function splitTrainHoldout(
+  entries: LearningFeedbackEntry[]
+): { train: LearningFeedbackEntry[]; holdout: LearningFeedbackEntry[] } {
+  if (entries.length < 10) {
+    return { train: entries, holdout: entries };
+  }
+  const train: LearningFeedbackEntry[] = [];
+  const holdout: LearningFeedbackEntry[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    if (i % 5 === 0) holdout.push(entries[i]);
+    else train.push(entries[i]);
+  }
+  return holdout.length > 0 ? { train, holdout } : { train: entries, holdout: entries };
+}
+
+/**
+ * Trains a tiny L2-regularized logistic regression match scorer + 16-bucket residual embedding
+ * adapter + per-person thresholds over recorded feedback.
+ * Activates a new version ONLY if it beats the previous version on held-out examples.
  */
 export function trainMatchScorer(state: LocalLearningState): LocalLearningState {
   const trainable = state.feedback.filter(
@@ -202,8 +247,9 @@ export function trainMatchScorer(state: LocalLearningState): LocalLearningState 
     return state;
   }
 
+  const { train, holdout } = splitTrainHoldout(trainable);
   const prevModel = state.model;
-  const prevScore = evaluateModelAccuracy(prevModel, trainable);
+  const prevHoldout = evaluateModelAccuracy(prevModel, holdout);
 
   const w: [number, number, number, number] = [...prevModel.weights];
   let bias = prevModel.bias;
@@ -215,7 +261,7 @@ export function trainMatchScorer(state: LocalLearningState): LocalLearningState 
     const grad: [number, number, number, number] = [0, 0, 0, 0];
     let gBias = 0;
     let wTotal = 0;
-    for (const e of trainable) {
+    for (const e of train) {
       const wt = Math.max(0.1, e.weight);
       const p = sigmoid(
         bias + w[0] * e.features[0] + w[1] * e.features[1] + w[2] * e.features[2] + w[3] * e.features[3]
@@ -226,7 +272,6 @@ export function trainMatchScorer(state: LocalLearningState): LocalLearningState 
       wTotal += wt;
     }
     if (wTotal <= 0) break;
-    // Enforce positive weight on similarity so higher similarity never lowers match score.
     w[0] = Math.max(1.5, w[0] - lr * (grad[0] / wTotal + l2 * (w[0] - 6.0)));
     for (let j = 1; j < 4; j++) {
       w[j] = Math.max(-3.0, Math.min(3.0, w[j] - lr * (grad[j] / wTotal + l2 * w[j])));
@@ -234,26 +279,56 @@ export function trainMatchScorer(state: LocalLearningState): LocalLearningState 
     bias = Math.max(-8, Math.min(4, bias - lr * (gBias / wTotal)));
   }
 
-  const perPersonThresholds = calibratePerPersonThresholds(trainable, prevModel.perPersonThresholds);
+  // Fit tiny 16-bucket residual adapter from confirmed person references (shrinks noisy buckets).
+  const adapterScale = [...(prevModel.adapterScale?.length === 16 ? prevModel.adapterScale : Array(16).fill(1.0))];
+  const refs = Object.values(state.people)
+    .flatMap((p) => p.references)
+    .filter((r) => !r.provisional && r.embedding.length >= 16);
+  if (refs.length >= 2) {
+    const bucketEnergy = new Float64Array(16);
+    for (const r of refs) {
+      for (let i = 0; i < r.embedding.length; i++) {
+        bucketEnergy[i % 16] += r.embedding[i] * r.embedding[i];
+      }
+    }
+    const meanEnergy = bucketEnergy.reduce((a, b) => a + b, 0) / 16 || 1;
+    for (let b = 0; b < 16; b++) {
+      const ratio = bucketEnergy[b] / meanEnergy;
+      // Gently boost stable high-signal buckets and damp noisy ones within [0.85, 1.15].
+      const target = Math.max(0.85, Math.min(1.15, 0.9 + 0.1 * Math.min(2, ratio)));
+      adapterScale[b] = Number((0.7 * adapterScale[b] + 0.3 * target).toFixed(4));
+    }
+  }
+
+  const perPersonThresholds = calibratePerPersonThresholds(train, prevModel.perPersonThresholds);
   const candidateVersion = prevModel.version + 1;
   const candidate: MatchScorerModel = {
     version: candidateVersion,
     createdAt: Date.now(),
     weights: w.map((x) => Number(x.toFixed(4))) as [number, number, number, number],
     bias: Number(bias.toFixed(4)),
+    adapterScale,
     evalScore: 0,
+    holdoutScore: 0,
     pairCount: trainable.length,
     perPersonThresholds,
   };
   candidate.evalScore = evaluateModelAccuracy(candidate, trainable);
+  candidate.holdoutScore = evaluateModelAccuracy(candidate, holdout);
 
-  // Version gate: roll back automatically if accuracy dropped compared to the active model.
-  if (prevModel.pairCount > 0 && candidate.evalScore < prevScore) {
+  // Strict held-out gate: only promote if strictly better (or initial promotion from v1).
+  const isInitialFit = prevModel.pairCount === 0;
+  const beatsPrevious = isInitialFit
+    ? candidate.holdoutScore >= prevHoldout
+    : candidate.holdoutScore > prevHoldout;
+
+  if (!beatsPrevious) {
     const kept: MatchScorerModel = {
       ...prevModel,
-      evalScore: prevScore,
+      evalScore: evaluateModelAccuracy(prevModel, trainable),
+      holdoutScore: prevHoldout,
       rolledBackFrom: candidateVersion,
-      rollbackReason: `Version ${candidateVersion} scored ${(candidate.evalScore * 100).toFixed(1)}% vs ${(prevScore * 100).toFixed(1)}% — kept version ${prevModel.version}.`,
+      rollbackReason: `Candidate v${candidateVersion} scored ${(candidate.holdoutScore * 100).toFixed(1)}% vs ${(prevHoldout * 100).toFixed(1)}% on held-out checks — kept v${prevModel.version}.`,
     };
     return {
       ...state,
@@ -262,7 +337,7 @@ export function trainMatchScorer(state: LocalLearningState): LocalLearningState 
         {
           version: candidateVersion,
           createdAt: Date.now(),
-          evalScore: candidate.evalScore,
+          evalScore: candidate.holdoutScore,
           pairCount: trainable.length,
           status: 'rolled_back' as const,
           reason: kept.rollbackReason,
@@ -288,13 +363,68 @@ export function trainMatchScorer(state: LocalLearningState): LocalLearningState 
       {
         version: candidateVersion,
         createdAt: Date.now(),
-        evalScore: candidate.evalScore,
+        evalScore: candidate.holdoutScore,
         pairCount: trainable.length,
         status: 'active' as const,
       },
       ...state.history,
     ].slice(0, 20),
   };
+}
+
+/**
+ * Records safe passive signals from uploads only:
+ * 1) Two distinct faces in the same photo are guaranteed to be different people (cannot-link).
+ * 2) Very high-confidence matches (>= PROVISIONAL_AUTO_THRESHOLD) may be saved as provisional examples.
+ */
+export function recordSafeUploadSignalsInState(
+  state: LocalLearningState,
+  input: {
+    samePhotoFaceKeys?: string[];
+    sourceRunId?: string;
+    confidentMatches?: Array<{
+      personId: string;
+      personName: string;
+      embedding: number[];
+      similarity: number;
+      blurScore?: number;
+      faceSizePx?: number;
+    }>;
+  }
+): LocalLearningState {
+  let next = state;
+  const keys = input.samePhotoFaceKeys ?? [];
+  if (keys.length >= 2) {
+    const added: Array<[string, string]> = [];
+    for (let i = 0; i < keys.length; i++) {
+      for (let j = i + 1; j < keys.length; j++) {
+        if (!keys[i] || !keys[j] || keys[i] === keys[j]) continue;
+        const [a, b] = pairKey(keys[i], keys[j]);
+        const exists =
+          next.cannotLink.some(([x, y]) => x === a && y === b) ||
+          added.some(([x, y]) => x === a && y === b);
+        if (!exists) added.push([a, b]);
+      }
+    }
+    if (added.length > 0) {
+      next = { ...next, cannotLink: [...next.cannotLink, ...added].slice(-2000) };
+    }
+  }
+  for (const m of input.confidentMatches ?? []) {
+    if (m.similarity >= PROVISIONAL_AUTO_THRESHOLD) {
+      next = addPersonReference(next, {
+        personId: m.personId,
+        personName: m.personName,
+        embedding: m.embedding,
+        blurScore: m.blurScore,
+        faceSizePx: m.faceSizePx,
+        provisional: true,
+        similarityToPerson: m.similarity,
+        sourceRunId: input.sourceRunId,
+      });
+    }
+  }
+  return next;
 }
 
 export function cosineSim(a: number[], b: number[]): number {

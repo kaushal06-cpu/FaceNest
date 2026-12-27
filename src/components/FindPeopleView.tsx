@@ -41,10 +41,14 @@ import {
   triggerBlobDownload,
 } from '../utils/browserMedia';
 import {
+  applyDecisionToMatches,
   applyPersonFeedback,
   assessFaceQuality,
+  buildFindMatchId,
   buildFindPeopleCsv,
   categorizeFindResults,
+  computeFindMatchCounts,
+  computeRecheckPlan,
   computeVideoTimeRanges,
   DEFAULT_FIND_CONFIDENT_THRESHOLD,
   DEFAULT_FIND_POSSIBLE_THRESHOLD,
@@ -54,6 +58,7 @@ import {
   type FindMatchEntry,
   type FindPerson,
   type FindPersonRef,
+  type FindRecheckPlan,
   type FindSearchSourceItem,
 } from '../utils/findPeopleEngine';
 import {
@@ -72,8 +77,13 @@ import {
   type MediaHistoryRecord,
 } from '../utils/facenestDb';
 import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
-import { recordUserLearningFeedback } from '../utils/learnerWorkerClient';
-import type { RejectReason } from '../utils/localLearner';
+import {
+  recordBulkUserLearningFeedback,
+  recordUserLearningFeedback,
+  restoreLearningState,
+  snapshotLearningState,
+} from '../utils/learnerWorkerClient';
+import type { LocalLearningState, RejectReason } from '../utils/localLearner';
 import { ProgressPanel } from './ProgressPanel';
 
 interface FindPeopleViewProps {
@@ -123,8 +133,13 @@ interface LiveScanPreviewState {
 
 interface BulkFeedbackUndoState {
   label: string;
+  prevMatches: FindMatchEntry[];
   prevOverrides: Map<string, 'confirmed' | 'rejected'>;
   prevPeople: FindPerson[];
+  prevLearningState: LocalLearningState;
+  prevLastHistoryEntry: MediaHistoryRecord | null;
+  prevReopenedHistory: MediaHistoryRecord | null;
+  prevStrictnessAtFreeze: number;
 }
 
 interface ScannedSourceRecord {
@@ -271,12 +286,20 @@ export function FindPeopleView({
   const pauseScanRef = useRef(false);
 
   const [scannedSources, setScannedSources] = useState<ScannedSourceRecord[]>([]);
+  const [frozenMatches, setFrozenMatches] = useState<FindMatchEntry[]>([]);
+  const [strictnessAtFreeze, setStrictnessAtFreeze] = useState<number>(
+    DEFAULT_FIND_CONFIDENT_THRESHOLD
+  );
+  const [recheckPlan, setRecheckPlan] = useState<FindRecheckPlan | null>(null);
   const [lastHistoryEntry, setLastHistoryEntry] = useState<MediaHistoryRecord | null>(null);
   const [reopenedHistory, setReopenedHistory] = useState<MediaHistoryRecord | null>(null);
   const [matchOverrides, setMatchOverrides] = useState<Map<string, 'confirmed' | 'rejected'>>(
     () => new Map()
   );
   const [lastBulkFeedbackUndo, setLastBulkFeedbackUndo] = useState<BulkFeedbackUndoState | null>(null);
+  const [isApplyingAction, setIsApplyingAction] = useState(false);
+  const isApplyingActionRef = useRef(false);
+  const [visibleLimitByBucket, setVisibleLimitByBucket] = useState<Record<string, number>>({});
   const [pendingRejectReason, setPendingRejectReason] = useState<FindMatchEntry | null>(null);
   const [sourcePreviewUrls, setSourcePreviewUrls] = useState<Map<string, string>>(
     () => new Map()
@@ -285,7 +308,9 @@ export function FindPeopleView({
   const videoFilesRef = useRef<Map<string, File>>(new Map());
   const previewUrlsToRevokeRef = useRef<string[]>([]);
 
-  const [activeResultFilter, setActiveResultFilter] = useState<'all' | 'confident' | 'possible' | 'not-found'>('all');
+  const [activeResultFilter, setActiveResultFilter] = useState<
+    'all' | 'pending' | 'confident' | 'possible' | 'confirmed' | 'rejected' | 'not-found'
+  >('all');
   const [showSquares, setShowSquares] = useState(true);
   const [lightboxMatch, setLightboxMatch] = useState<FindMatchEntry | null>(null);
   const [selectedSquareId, setSelectedSquareId] = useState<string | null>(null);
@@ -360,42 +385,117 @@ export function FindPeopleView({
           );
         }
         if (draft.scannedSources.length > 0) {
-          setScannedSources(
-            draft.scannedSources.map((s) => ({
-              sourceItem: {
-                id: s.id,
-                sourceKind:
-                  s.kind === 'pdf'
-                    ? 'pdf-page'
-                    : s.kind === 'video'
-                      ? 'video-frame'
-                      : 'image',
-                fileName: s.fileName,
-                relPath: s.label || s.fileName,
-                pageNumber: s.pageNumber,
-                timestampSeconds: s.timestampSeconds,
-              },
-              faces: s.faces.map((f, idx) => ({
-                faceIndex: idx,
-                bboxNorm: f.bboxNorm,
-                detScore: f.detScore,
-                blurScore: f.blurScore,
-                faceSizePx: f.faceSizePx,
-                embedding: f.embedding,
-              })),
-            }))
+          const restoredSources: ScannedSourceRecord[] = draft.scannedSources.map((s) => ({
+            sourceItem: {
+              id: s.id,
+              sourceKind:
+                s.kind === 'pdf'
+                  ? 'pdf-page'
+                  : s.kind === 'video'
+                    ? 'video-frame'
+                    : 'image',
+              fileName: s.fileName,
+              relPath: s.label || s.fileName,
+              pageNumber: s.pageNumber,
+              timestampSeconds: s.timestampSeconds,
+            },
+            faces: s.faces.map((f, idx) => ({
+              faceIndex: idx,
+              bboxNorm: f.bboxNorm,
+              detScore: f.detScore,
+              blurScore: f.blurScore,
+              faceSizePx: f.faceSizePx,
+              embedding: f.embedding,
+            })),
+          }));
+          setScannedSources(restoredSources);
+
+          const restoredOverrides = new Map<string, 'confirmed' | 'rejected'>(
+            draft.matchOverrides
+              .filter(([, v]) => v.status === 'confirmed' || v.status === 'rejected')
+              .map(([k, v]) => [k, v.status as 'confirmed' | 'rejected'])
           );
-          if (draft.matchOverrides.length > 0) {
-            setMatchOverrides(
-              new Map(
-                draft.matchOverrides
-                  .filter(([, v]) => v.status === 'confirmed' || v.status === 'rejected')
-                  .map(([k, v]) => [k, v.status as 'confirmed' | 'rejected'])
-              )
-            );
+          if (restoredOverrides.size > 0) {
+            setMatchOverrides(restoredOverrides);
+          }
+          const freezeThresh = Number.isFinite(draft.strictnessAtFreeze)
+            ? (draft.strictnessAtFreeze as number)
+            : Number.isFinite(draft.confidentThreshold)
+              ? draft.confidentThreshold
+              : DEFAULT_FIND_CONFIDENT_THRESHOLD;
+          setStrictnessAtFreeze(freezeThresh);
+
+          if (draft.frozenMatches && draft.frozenMatches.length > 0) {
+            const sourceById = new Map(restoredSources.map((r) => [r.sourceItem.id, r]));
+            const hydrated: FindMatchEntry[] = [];
+            for (const fm of draft.frozenMatches) {
+              const src = sourceById.get(fm.sourceId);
+              const face = src?.faces[fm.faceIndex];
+              const status = restoredOverrides.get(fm.id) ?? fm.status;
+              hydrated.push({
+                id: fm.id,
+                personId: fm.personId,
+                sourceItem: src?.sourceItem ?? {
+                  id: fm.sourceId,
+                  sourceKind: 'image',
+                  fileName: fm.sourceId,
+                  relPath: fm.sourceId,
+                },
+                faceIndex: fm.faceIndex,
+                faceCountInSource: fm.faceCountInSource,
+                bboxNorm: fm.bboxNorm,
+                score: fm.score,
+                rawScore: fm.rawScore,
+                status,
+                autoStatus: fm.autoStatus,
+                reasonTags: fm.reasonTags,
+                blurScore: fm.blurScore,
+                faceSizePx: fm.faceSizePx,
+                embedding: face?.embedding ?? [],
+              });
+            }
+            setFrozenMatches(hydrated);
+          } else {
+            const restoredPeople =
+              draft.people.length > 0 && people.length === 0
+                ? draft.people.map((p) => ({
+                    id: p.id,
+                    name: p.name,
+                    createdAt: draft.updatedAt,
+                    confirmedEmbeddings: [],
+                    rejectedEmbeddings: [],
+                    references: p.embeddings.map((emb, idx) => ({
+                      id: `${p.id}_r${idx}`,
+                      fileName: `Saved ref ${idx + 1}`,
+                      cropDataUrl: idx === 0 ? p.previewDataUrl : undefined,
+                      embedding: emb,
+                      bboxNorm: [0, 0, 1, 1] as [number, number, number, number],
+                      blurScore: 100,
+                      faceSizePx: 112,
+                      detScore: 0.99,
+                      isBlurry: false,
+                      isSmall: false,
+                      isSide: false,
+                      warnings: [],
+                    })),
+                  }))
+                : people;
+            if (restoredPeople.length > 0) {
+              const possibleThresh = Math.max(
+                0.28,
+                Math.min(DEFAULT_FIND_POSSIBLE_THRESHOLD, freezeThresh - 0.14)
+              );
+              setFrozenMatches(
+                rematchAllSources(restoredSources, restoredPeople, {
+                  confidentThreshold: freezeThresh,
+                  possibleThreshold: possibleThresh,
+                  overrides: restoredOverrides,
+                })
+              );
+            }
           }
           setNotice(
-            `Restored ${draft.scannedSources.length} scanned item(s) from your last Find People session.`
+            `Restored ${draft.scannedSources.length} scanned item(s) and frozen decisions from your last Find People session.`
           );
         }
       })
@@ -415,67 +515,89 @@ export function FindPeopleView({
     onReopenConsumed?.();
   }, [reopenEntry, onReopenConsumed]);
 
+  const buildFindDraftRecord = (
+    overrideMatches: FindMatchEntry[] = frozenMatches,
+    overrideDecisions: Map<string, 'confirmed' | 'rejected'> = matchOverrides,
+    overrideFreezeThresh: number = strictnessAtFreeze
+  ): FindPeopleDraftRecord => ({
+    id: 'find_draft',
+    updatedAt: Date.now(),
+    crowdTilesEnabled,
+    videoFps,
+    speedProfile,
+    confidentThreshold,
+    includePossibleInExport,
+    people: people.map((p) => ({
+      id: p.id,
+      name: p.name,
+      referenceCount: p.references.length,
+      faceCount: p.references.length,
+      previewDataUrl: p.references[0]?.cropDataUrl,
+      embeddings: p.references.slice(0, 12).map((r) => r.embedding),
+    })),
+    queuedFileMetas: queuedFiles.slice(0, 500).map((f) => ({
+      id: f.id,
+      name: f.file.name,
+      kind: f.kind,
+      sizeBytes: f.file.size,
+    })),
+    scannedSources: scannedSources.slice(0, 800).map((s) => ({
+      id: s.sourceItem.id,
+      fileKey: s.sourceItem.relPath || s.sourceItem.fileName,
+      fileName: s.sourceItem.fileName,
+      kind:
+        s.sourceItem.sourceKind === 'pdf-page'
+          ? 'pdf'
+          : s.sourceItem.sourceKind === 'video-frame'
+            ? 'video'
+            : 'image',
+      pageNumber: s.sourceItem.pageNumber,
+      timestampSeconds: s.sourceItem.timestampSeconds,
+      label: s.sourceItem.relPath || s.sourceItem.fileName,
+      width: 0,
+      height: 0,
+      faces: s.faces.map((f) => ({
+        faceId: `${s.sourceItem.id}_f${f.faceIndex}`,
+        bboxNorm: f.bboxNorm,
+        detScore: f.detScore,
+        blurScore: f.blurScore,
+        faceSizePx: f.faceSizePx,
+        embedding: f.embedding,
+      })),
+    })),
+    matchOverrides: Array.from(overrideDecisions.entries()).map(([k, v]) => [
+      k,
+      { status: v, personId: k.split('::')[0] ?? '', autoMatched: true },
+    ]),
+    frozenMatches: overrideMatches.map((m) => ({
+      id: m.id,
+      personId: m.personId,
+      sourceId: m.sourceItem.id,
+      faceIndex: m.faceIndex,
+      faceCountInSource: m.faceCountInSource,
+      bboxNorm: m.bboxNorm,
+      score: m.score,
+      rawScore: m.rawScore,
+      status: m.status,
+      autoStatus: m.autoStatus,
+      reasonTags: m.reasonTags,
+      blurScore: m.blurScore,
+      faceSizePx: m.faceSizePx,
+    })),
+    strictnessAtFreeze: overrideFreezeThresh,
+    completedIds: scannedSources.map((s) => s.sourceItem.id),
+    isComplete: !isScanning && scannedSources.length > 0,
+    totalFiles: queuedFiles.length,
+  });
+
   // Persist lightweight Find My People draft when results or settings change.
   useEffect(() => {
     if (!draftRestoredRef.current) return;
     const timer = window.setTimeout(() => {
-      const rec: FindPeopleDraftRecord = {
-        id: 'find_draft',
-        updatedAt: Date.now(),
-        crowdTilesEnabled,
-        videoFps,
-        speedProfile,
-        confidentThreshold,
-        includePossibleInExport,
-        people: people.map((p) => ({
-          id: p.id,
-          name: p.name,
-          referenceCount: p.references.length,
-          faceCount: p.references.length,
-          previewDataUrl: p.references[0]?.cropDataUrl,
-          embeddings: p.references.slice(0, 12).map((r) => r.embedding),
-        })),
-        queuedFileMetas: queuedFiles.slice(0, 500).map((f) => ({
-          id: f.id,
-          name: f.file.name,
-          kind: f.kind,
-          sizeBytes: f.file.size,
-        })),
-        scannedSources: scannedSources.slice(0, 400).map((s) => ({
-          id: s.sourceItem.id,
-          fileKey: s.sourceItem.relPath || s.sourceItem.fileName,
-          fileName: s.sourceItem.fileName,
-          kind:
-            s.sourceItem.sourceKind === 'pdf-page'
-              ? 'pdf'
-              : s.sourceItem.sourceKind === 'video-frame'
-                ? 'video'
-                : 'image',
-          pageNumber: s.sourceItem.pageNumber,
-          timestampSeconds: s.sourceItem.timestampSeconds,
-          label: s.sourceItem.relPath || s.sourceItem.fileName,
-          width: 0,
-          height: 0,
-          faces: s.faces.map((f) => ({
-            faceId: `${s.sourceItem.id}_f${f.faceIndex}`,
-            bboxNorm: f.bboxNorm,
-            detScore: f.detScore,
-            blurScore: f.blurScore,
-            faceSizePx: f.faceSizePx,
-            embedding: f.embedding,
-          })),
-        })),
-        matchOverrides: Array.from(matchOverrides.entries()).map(([k, v]) => [
-          k,
-          { status: v, personId: '', autoMatched: true },
-        ]),
-        completedIds: scannedSources.map((s) => s.sourceItem.id),
-        isComplete: !isScanning && scannedSources.length > 0,
-        totalFiles: queuedFiles.length,
-      };
-      void saveDraftRecord(rec).catch(() => {});
-    }, 650);
+      void saveDraftRecord(buildFindDraftRecord()).catch(() => {});
+    }, 350);
     return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     crowdTilesEnabled,
     videoFps,
@@ -485,6 +607,8 @@ export function FindPeopleView({
     people,
     queuedFiles,
     scannedSources,
+    frozenMatches,
+    strictnessAtFreeze,
     matchOverrides,
     isScanning,
   ]);
@@ -504,23 +628,46 @@ export function FindPeopleView({
 
   const currentRefPicker = pendingRefQueue[0] ?? null;
 
-  const matches = useMemo(() => {
-    if (scannedSources.length === 0 || people.length === 0) return [];
-    const possibleThresh = Math.max(
-      0.28,
-      Math.min(DEFAULT_FIND_POSSIBLE_THRESHOLD, confidentThreshold - 0.14)
-    );
-    return rematchAllSources(scannedSources, people, {
-      confidentThreshold,
-      possibleThreshold: possibleThresh,
-      overrides: matchOverrides,
-    });
-  }, [scannedSources, people, confidentThreshold, matchOverrides]);
+  // Frozen results: NEVER re-score or move matches automatically when user clicks Confirm/Reject,
+  // learns feedback, or drags the strictness slider. Only a new scan or manual "Re-check matches" updates them.
+  const matches = frozenMatches;
+
+  const matchCounts = useMemo(() => computeFindMatchCounts(matches), [matches]);
 
   const { confidentByPerson, possibleByPerson, notFoundPeople } = useMemo(
     () => categorizeFindResults(people, matches),
     [people, matches]
   );
+
+  const bucketsByPerson = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        surePending: FindMatchEntry[];
+        maybePending: FindMatchEntry[];
+        confirmed: FindMatchEntry[];
+        rejected: FindMatchEntry[];
+      }
+    >();
+    for (const p of people) {
+      map.set(p.id, { surePending: [], maybePending: [], confirmed: [], rejected: [] });
+    }
+    for (const m of matches) {
+      const b = map.get(m.personId);
+      if (!b) continue;
+      if (m.status === 'confirmed') b.confirmed.push(m);
+      else if (m.status === 'rejected') b.rejected.push(m);
+      else if (m.status === 'confident') b.surePending.push(m);
+      else b.maybePending.push(m);
+    }
+    for (const b of map.values()) {
+      b.surePending.sort((a, b2) => b2.score - a.score);
+      b.maybePending.sort((a, b2) => b2.score - a.score);
+      b.confirmed.sort((a, b2) => b2.score - a.score);
+      b.rejected.sort((a, b2) => b2.score - a.score);
+    }
+    return map;
+  }, [people, matches]);
 
   const personNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -559,11 +706,21 @@ export function FindPeopleView({
     return n;
   }, [confidentByPerson]);
 
-  const totalPossibleCount = useMemo(() => {
-    let n = 0;
-    for (const list of possibleByPerson.values()) n += list.length;
-    return n;
-  }, [possibleByPerson]);
+  const totalPossibleCount = matchCounts.maybePending;
+  const pendingMatchesAll = useMemo(
+    () => matches.filter((m) => m.status === 'confident' || m.status === 'possible'),
+    [matches]
+  );
+  const surePendingAll = useMemo(
+    () => matches.filter((m) => m.status === 'confident'),
+    [matches]
+  );
+  const maybePendingAll = useMemo(
+    () => matches.filter((m) => m.status === 'possible'),
+    [matches]
+  );
+  const strictnessChangedSinceFreeze =
+    frozenMatches.length > 0 && Math.abs(confidentThreshold - strictnessAtFreeze) >= 0.005;
 
   const buildRefFromFace = async (
     file: File,
@@ -900,6 +1057,9 @@ export function FindPeopleView({
     sourceBlobsRef.current = new Map();
     videoFilesRef.current = new Map();
     setScannedSources([]);
+    setFrozenMatches([]);
+    setRecheckPlan(null);
+    setVisibleLimitByBucket({});
     setMatchOverrides(new Map());
     setLastBulkFeedbackUndo(null);
     setLightboxMatch(null);
@@ -1022,9 +1182,163 @@ export function FindPeopleView({
       videoFilesRef.current = nextVideoFiles;
       setSourcePreviewUrls(new Map(nextPreviewUrls));
       setScannedSources([...collectedSources]);
+      if (collectedSources.length > 0 && readyPeople.length > 0) {
+        const snapshot = rematchAllSources(collectedSources, readyPeople, {
+          confidentThreshold,
+          possibleThreshold: livePossibleThresh,
+          overrides: matchOverrides,
+        });
+        setFrozenMatches(snapshot);
+        setStrictnessAtFreeze(confidentThreshold);
+      }
     };
 
     try {
+      const activeHistoryId = `find_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const titleNames = readyPeople.slice(0, 3).map((p) => p.name).join(', ');
+      const extraCount = readyPeople.length > 3 ? ` +${readyPeople.length - 3}` : '';
+      const historyThumbMemo = new Map<string, string>();
+      const completedSourceIds: string[] = [];
+      let lastHistorySaveMs = 0;
+      let lastHistorySaveCount = 0;
+      let maxScanPct = 0;
+
+      const setMonotonicProgress = (info: {
+        label: string;
+        message: string;
+        done: number;
+        total: number;
+        elapsedSeconds: number;
+        workerCount: number;
+        totalThreads: number;
+        crossOriginIsolated: boolean;
+      }) => {
+        const rawPct = info.total > 0 ? (info.done / info.total) * 100 : 0;
+        if (rawPct < maxScanPct && info.total > 0) {
+          const clampedDone = Math.max(info.done, Math.floor((maxScanPct / 100) * info.total));
+          setScanProgress({ ...info, done: clampedDone });
+          return;
+        }
+        maxScanPct = Math.max(maxScanPct, rawPct);
+        setScanProgress(info);
+      };
+
+      const persistHistorySnapshot = async (
+        status: 'running' | 'paused' | 'stopped' | 'completed',
+        force = false
+      ) => {
+        const now = performance.now();
+        if (
+          !force &&
+          now - lastHistorySaveMs < 3000 &&
+          completedSourceIds.length - lastHistorySaveCount < 8
+        ) {
+          return;
+        }
+        lastHistorySaveMs = now;
+        lastHistorySaveCount = completedSourceIds.length;
+        try {
+          const currentMatches =
+            collectedSources.length > 0
+              ? rematchAllSources(collectedSources, readyPeople, {
+                  confidentThreshold,
+                  possibleThreshold: livePossibleThresh,
+                  overrides: matchOverrides,
+                })
+              : [];
+          const counts = computeFindMatchCounts(currentMatches);
+          const peopleById = new Map(readyPeople.map((p) => [p.id, p]));
+          const savedMatches: NonNullable<MediaHistoryRecord['findPayload']>['matches'] = [];
+          for (const m of currentMatches) {
+            let previewDataUrl: string | undefined;
+            const memoKey = m.sourceItem.id;
+            if (historyThumbMemo.has(memoKey)) {
+              previewDataUrl = historyThumbMemo.get(memoKey);
+            } else {
+              const srcBlob = nextBlobs.get(m.sourceItem.id);
+              if (srcBlob && historyThumbMemo.size < 160) {
+                try {
+                  const dataUrl = await makeThumbnailDataUrl(srcBlob, 140);
+                  if (dataUrl) {
+                    previewDataUrl = dataUrl;
+                    historyThumbMemo.set(memoKey, dataUrl);
+                  }
+                } catch {
+                  // skip thumbnail on tight memory
+                }
+              }
+            }
+            const ov = matchOverrides.get(m.id);
+            savedMatches.push({
+              matchId: m.id,
+              faceIndex: m.faceIndex,
+              sourceId: m.sourceItem.id,
+              label: m.sourceItem.relPath || m.sourceItem.fileName,
+              fileName: m.sourceItem.fileName,
+              kind:
+                m.sourceItem.sourceKind === 'pdf-page'
+                  ? 'pdf'
+                  : m.sourceItem.sourceKind === 'video-frame'
+                    ? 'video'
+                    : 'image',
+              personId: m.personId,
+              personName: peopleById.get(m.personId)?.name ?? m.personId,
+              score: m.score,
+              tier: m.autoStatus === 'possible' ? 'possible' : 'confident',
+              previewDataUrl,
+              thumbDataUrl: previewDataUrl,
+              decision:
+                ov ??
+                (m.status === 'confirmed'
+                  ? 'confirmed'
+                  : m.status === 'rejected'
+                    ? 'rejected'
+                    : 'none'),
+            });
+          }
+
+          const historyEntry: MediaHistoryRecord = {
+            id: activeHistoryId,
+            kind: 'find-people',
+            title: `Find: ${titleNames}${extraCount}`,
+            createdAt: Date.now(),
+            sizeBytes: 0,
+            durationSeconds: (performance.now() - startMs) / 1000,
+            resolution:
+              status === 'completed'
+                ? `${collectedSources.length} items`
+                : `${collectedSources.length}/${queuedFiles.length} items (${status})`,
+            thumbnail: readyPeople.find((p) => p.references[0]?.cropDataUrl)?.references[0]?.cropDataUrl,
+            findPayload: {
+              people: readyPeople.map((p) => ({
+                id: p.id,
+                name: p.name,
+                referenceCount: p.references.length,
+                faceCount: p.references.length,
+                previewDataUrl: p.references[0]?.cropDataUrl,
+              })),
+              totalSources: collectedSources.length,
+              totalFiles: queuedFiles.length,
+              matchedCount: counts.surePending + counts.confirmed,
+              possibleCount: counts.maybePending,
+              pendingCount: counts.pending,
+              confirmedCount: counts.confirmed,
+              rejectedCount: counts.rejected,
+              totalMatchCount: counts.total,
+              confidentThreshold,
+              status,
+              completedIds: [...completedSourceIds],
+              matches: savedMatches,
+            },
+          };
+          await saveMediaHistoryEntry(historyEntry);
+          setLastHistoryEntry(historyEntry);
+          if (force) onSavedToHistory?.();
+        } catch {
+          // non-fatal if storage quota is tight
+        }
+      };
+
       setScanProgress({
         label: 'Starting face scanner',
         message: 'Loading on-device recognition model...',
@@ -1046,6 +1360,9 @@ export function FindPeopleView({
 
       let totalUnits = imageFiles.length + pdfFiles.length + videoFiles.length;
       let doneUnits = 0;
+
+      // Save to History immediately at the start of the scan so progress survives reload/stop.
+      await persistHistorySnapshot('running', true);
 
       // 1. Scan images in parallel across the worker pool with optional overlapping crowd tiles
       let imgIdx = 0;
@@ -1074,7 +1391,11 @@ export function FindPeopleView({
             };
             const rec: ScannedSourceRecord = { sourceItem, faces: detected };
             collectedSources.push(rec);
-            trackBlob(item.id, item.file, true);
+            completedSourceIds.push(item.id);
+            // Limit memory: only retain preview ObjectURL & Blob for photos that contain detected faces.
+            if (detected.length > 0) {
+              trackBlob(item.id, item.file, true);
+            }
             const recMatches =
               detected.length > 0
                 ? rematchAllSources([rec], readyPeople, {
@@ -1101,7 +1422,7 @@ export function FindPeopleView({
             // Skip unreadable image without aborting batch
           } finally {
             doneUnits += 1;
-            setScanProgress({
+            setMonotonicProgress({
               label: 'Scanning photos',
               message: `${item.file.name} (${doneUnits}/${totalUnits})`,
               done: doneUnits,
@@ -1112,6 +1433,7 @@ export function FindPeopleView({
               crossOriginIsolated: pool.crossOriginIsolated,
             });
             flushLiveResults(false);
+            void persistHistorySnapshot(pauseScanRef.current ? 'paused' : 'running', false);
           }
         }
       };
@@ -1122,7 +1444,7 @@ export function FindPeopleView({
       for (const pdfItem of pdfFiles) {
         await waitIfPaused();
         if (cancelScanRef.current) break;
-        setScanProgress({
+        setMonotonicProgress({
           label: 'Reading PDF',
           message: `Rendering pages from ${pdfItem.file.name}...`,
           done: doneUnits,
@@ -1196,7 +1518,8 @@ export function FindPeopleView({
                 page.pageNumber === 1 || hasMatch
               );
               doneUnits += 1;
-              setScanProgress({
+              completedSourceIds.push(pageId);
+              setMonotonicProgress({
                 label: 'Scanning PDF pages',
                 message: `${pdfItem.file.name} · Page ${page.pageNumber}/${page.totalPages}`,
                 done: doneUnits,
@@ -1287,8 +1610,9 @@ export function FindPeopleView({
               );
               if (hasMatch) flushLiveResults(true);
               framesDone = doneFrame;
+              completedSourceIds.push(frameId);
               if (framesDone === 1 || framesDone % 4 === 0 || doneFrame === expectedFrames) {
-                setScanProgress({
+                setMonotonicProgress({
                   label: 'Scanning video',
                   message: `${vidItem.file.name} · ${formatTimecode(frame.timestampSeconds)} (${doneFrame}/${expectedFrames} frames @ ${videoFps} fps)`,
                   done: doneUnits,
@@ -1318,10 +1642,10 @@ export function FindPeopleView({
 
       const elapsedSec = (performance.now() - startMs) / 1000;
       const totalFacesFound = collectedSources.reduce((s, r) => s + r.faces.length, 0);
-      setScanProgress({
+      setMonotonicProgress({
         label: cancelScanRef.current ? 'Stopped' : 'Search complete',
         message: `Scanned ${collectedSources.length} image(s)/page(s)/frame(s) (${totalFacesFound} faces) in ${elapsedSec.toFixed(1)}s`,
-        done: totalUnits,
+        done: cancelScanRef.current ? doneUnits : totalUnits,
         total: totalUnits,
         elapsedSeconds: elapsedSec,
         workerCount: slots.length,
@@ -1329,105 +1653,13 @@ export function FindPeopleView({
         crossOriginIsolated: pool.crossOriginIsolated,
       });
       setNotice(
-        `Finished searching ${collectedSources.length} item(s) across ${totalFacesFound} detected faces in ${elapsedSec.toFixed(1)}s on-device.`
+        cancelScanRef.current
+          ? `Stopped after ${collectedSources.length} item(s). Saved to History so you can reopen or continue.`
+          : `Finished searching ${collectedSources.length} item(s) across ${totalFacesFound} detected faces in ${elapsedSec.toFixed(1)}s on-device.`
       );
 
-      // Save completed Find My People search to History for easy reopen / CSV export / rename / delete.
-      if (!cancelScanRef.current && collectedSources.length > 0 && people.length > 0) {
-        try {
-          const finalMatches = rematchAllSources(
-            collectedSources,
-            people,
-            {
-              confidentThreshold,
-              possibleThreshold: Math.max(
-                DEFAULT_FIND_POSSIBLE_THRESHOLD - 0.08,
-                confidentThreshold - 0.09
-              ),
-              overrides: matchOverrides,
-            }
-          );
-          const peopleById = new Map(people.map((p) => [p.id, p]));
-          const confidentCount = finalMatches.filter(
-            (m) => m.status === 'confident' || m.status === 'confirmed'
-          ).length;
-          const possibleCount = finalMatches.filter((m) => m.status === 'possible').length;
-          const titleNames = people.slice(0, 3).map((p) => p.name).join(', ');
-          const extraCount = people.length > 3 ? ` +${people.length - 3}` : '';
-          const savedMatches: NonNullable<MediaHistoryRecord['findPayload']>['matches'] = [];
-          const thumbMemo = new Map<string, string>();
-          for (const m of finalMatches.slice(0, 240)) {
-            let previewDataUrl: string | undefined;
-            const memoKey = m.sourceItem.id;
-            if (thumbMemo.has(memoKey)) {
-              previewDataUrl = thumbMemo.get(memoKey);
-            } else {
-              const srcBlob = nextBlobs.get(m.sourceItem.id);
-              if (srcBlob && savedMatches.length < 120) {
-                try {
-                  const dataUrl = await makeThumbnailDataUrl(srcBlob, 128);
-                  if (dataUrl) {
-                    previewDataUrl = dataUrl;
-                    thumbMemo.set(memoKey, dataUrl);
-                  }
-                } catch {
-                  // skip thumbnail on tight memory
-                }
-              }
-            }
-            const ov = matchOverrides.get(m.id);
-            savedMatches.push({
-              sourceId: m.sourceItem.id,
-              label: m.sourceItem.relPath || m.sourceItem.fileName,
-              fileName: m.sourceItem.fileName,
-              kind:
-                m.sourceItem.sourceKind === 'pdf-page'
-                  ? 'pdf'
-                  : m.sourceItem.sourceKind === 'video-frame'
-                    ? 'video'
-                    : 'image',
-              personId: m.personId,
-              personName: peopleById.get(m.personId)?.name ?? m.personId,
-              score: m.score,
-              tier: m.status === 'possible' ? 'possible' : 'confident',
-              previewDataUrl,
-              thumbDataUrl: previewDataUrl,
-              decision: ov ?? (m.status === 'confirmed' ? 'confirmed' : 'none'),
-            });
-          }
-
-          const historyEntry: MediaHistoryRecord = {
-            id: `find_${Date.now().toString(36)}`,
-            kind: 'find-people',
-            title: `Find: ${titleNames}${extraCount}`,
-            createdAt: Date.now(),
-            sizeBytes: 0,
-            durationSeconds: elapsedSec,
-            resolution: `${collectedSources.length} items`,
-            thumbnail: people.find((p) => p.references[0]?.cropDataUrl)?.references[0]?.cropDataUrl,
-            findPayload: {
-              people: people.map((p) => ({
-                id: p.id,
-                name: p.name,
-                referenceCount: p.references.length,
-                faceCount: p.references.length,
-                previewDataUrl: p.references[0]?.cropDataUrl,
-              })),
-              totalSources: collectedSources.length,
-              totalFiles: queuedFiles.length,
-              matchedCount: confidentCount,
-              possibleCount,
-              confidentThreshold,
-              matches: savedMatches,
-            },
-          };
-          await saveMediaHistoryEntry(historyEntry);
-          setLastHistoryEntry(historyEntry);
-          onSavedToHistory?.();
-        } catch {
-          // non-fatal if quota is tight
-        }
-      }
+      // Finalize the History record created at scan start (keeps saved previews on both stopped & finished runs).
+      await persistHistorySnapshot(cancelScanRef.current ? 'stopped' : 'completed', true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Find People scan failed.');
     } finally {
@@ -1438,62 +1670,157 @@ export function FindPeopleView({
     }
   };
 
-  const syncDecisionToHistory = (nextOverrides: Map<string, 'confirmed' | 'rejected'>) => {
-    const target = lastHistoryEntry;
-    if (!target?.findPayload) return;
-    const updatedMatches = target.findPayload.matches.map((hm) => {
-      // Match by sourceId + personId prefix against live override keys
-      for (const [key, val] of nextOverrides.entries()) {
-        if (key.includes(hm.sourceId) && key.includes(hm.personId)) {
-          return { ...hm, decision: val };
+  const buildHistoryRecordFromMatches = (
+    target: MediaHistoryRecord | null,
+    nextMatches: FindMatchEntry[],
+    nextOverrides: Map<string, 'confirmed' | 'rejected'>,
+    freezeThresh: number = strictnessAtFreeze
+  ): MediaHistoryRecord | null => {
+    if (!target?.findPayload) return null;
+    const byMatchId = new Map<string, FindMatchEntry>(nextMatches.map((m) => [m.id, m]));
+    const updatedRows = target.findPayload.matches.map((hm) => {
+      const exactId = hm.matchId ?? (hm.faceIndex !== undefined ? `${hm.personId}::${hm.sourceId}::${hm.faceIndex}` : undefined);
+      if (exactId) {
+        const found = byMatchId.get(exactId);
+        if (found) {
+          return {
+            ...hm,
+            matchId: found.id,
+            faceIndex: found.faceIndex,
+            score: found.score,
+            tier: found.autoStatus === 'possible' ? ('possible' as const) : ('confident' as const),
+            decision:
+              found.status === 'confirmed'
+                ? ('confirmed' as const)
+                : found.status === 'rejected'
+                  ? ('rejected' as const)
+                  : ('none' as const),
+          };
         }
+        const ov = nextOverrides.get(exactId);
+        if (ov) return { ...hm, matchId: exactId, decision: ov };
+        return { ...hm, matchId: exactId, decision: 'none' as const };
+      }
+      // Legacy fallback: match exact personId + sourceId pair (never substring includes)
+      const legacyMatches = nextMatches.filter(
+        (m) => m.personId === hm.personId && m.sourceItem.id === hm.sourceId
+      );
+      if (legacyMatches.length === 1) {
+        const found = legacyMatches[0];
+        return {
+          ...hm,
+          matchId: found.id,
+          faceIndex: found.faceIndex,
+          decision:
+            found.status === 'confirmed'
+              ? ('confirmed' as const)
+              : found.status === 'rejected'
+                ? ('rejected' as const)
+                : ('none' as const),
+        };
       }
       return hm;
     });
-    const nextEntry: MediaHistoryRecord = {
+    const counts = computeFindMatchCounts(nextMatches);
+    return {
       ...target,
-      findPayload: { ...target.findPayload, matches: updatedMatches },
+      findPayload: {
+        ...target.findPayload,
+        matchedCount: counts.surePending + counts.confirmed,
+        possibleCount: counts.maybePending,
+        pendingCount: counts.pending,
+        confirmedCount: counts.confirmed,
+        rejectedCount: counts.rejected,
+        totalMatchCount: counts.total,
+        confidentThreshold: freezeThresh,
+        matches: updatedRows,
+      },
     };
-    setLastHistoryEntry(nextEntry);
-    void saveMediaHistoryEntry(nextEntry).catch(() => {});
+  };
+
+  const runWithActionLock = (fn: () => void) => {
+    if (isApplyingActionRef.current) return;
+    isApplyingActionRef.current = true;
+    setIsApplyingAction(true);
+    try {
+      fn();
+    } finally {
+      window.setTimeout(() => {
+        isApplyingActionRef.current = false;
+        setIsApplyingAction(false);
+      }, 60);
+    }
   };
 
   const handleFeedback = (match: FindMatchEntry, decision: 'confirmed' | 'rejected') => {
-    setLastBulkFeedbackUndo({
-      label: `${decision === 'confirmed' ? 'Confirmed' : 'Rejected'} 1 match`,
-      prevOverrides: new Map(matchOverrides),
-      prevPeople: people,
-    });
-    const nextMap = new Map(matchOverrides);
-    nextMap.set(match.id, decision);
-    setMatchOverrides(nextMap);
-    syncDecisionToHistory(nextMap);
-    setPeople((prev) =>
-      prev.map((p) =>
+    runWithActionLock(() => {
+      const prevMatches = frozenMatches;
+      const prevOverrides = new Map(matchOverrides);
+      const prevPeople = people;
+      const prevLearningState = snapshotLearningState();
+      const prevLastHistoryEntry = lastHistoryEntry;
+      const prevReopenedHistory = reopenedHistory;
+
+      const { matches: nextMatches, changedCount } = applyDecisionToMatches(
+        frozenMatches,
+        [match.id],
+        decision
+      );
+      if (changedCount === 0) return;
+
+      const nextMap = new Map(matchOverrides);
+      nextMap.set(match.id, decision);
+
+      const nextPeople = people.map((p) =>
         p.id === match.personId
           ? applyPersonFeedback(p, match.embedding, decision)
           : p
-      )
-    );
-    const pName = people.find((p) => p.id === match.personId)?.name;
-    recordUserLearningFeedback({
-      action: decision === 'confirmed' ? 'confirm' : 'reject',
-      label: decision === 'confirmed' ? 1 : 0,
-      bulk: false,
-      sourceRunId: lastHistoryEntry?.id,
-      personId: match.personId,
-      personName: pName,
-      faceAKey: match.sourceItem.id,
-      faceBKey: `${match.personId}:${match.faceIndex}`,
-      similarity: match.score,
-      embedding: match.embedding,
+      );
+
+      setLastBulkFeedbackUndo({
+        label: `${decision === 'confirmed' ? 'Confirmed' : 'Rejected'} 1 match`,
+        prevMatches,
+        prevOverrides,
+        prevPeople,
+        prevLearningState,
+        prevLastHistoryEntry,
+        prevReopenedHistory,
+        prevStrictnessAtFreeze: strictnessAtFreeze,
+      });
+
+      setFrozenMatches(nextMatches);
+      setMatchOverrides(nextMap);
+      setPeople(nextPeople);
+      setRecheckPlan(null);
+
+      const nextHistory = buildHistoryRecordFromMatches(lastHistoryEntry, nextMatches, nextMap);
+      if (nextHistory) {
+        setLastHistoryEntry(nextHistory);
+        void saveMediaHistoryEntry(nextHistory).catch(() => {});
+      }
+      void saveDraftRecord(buildFindDraftRecord(nextMatches, nextMap)).catch(() => {});
+
+      const pName = people.find((p) => p.id === match.personId)?.name;
+      recordUserLearningFeedback({
+        action: decision === 'confirmed' ? 'confirm' : 'reject',
+        label: decision === 'confirmed' ? 1 : 0,
+        bulk: false,
+        sourceRunId: lastHistoryEntry?.id,
+        personId: match.personId,
+        personName: pName,
+        faceAKey: match.sourceItem.id,
+        faceBKey: `${match.personId}:${match.faceIndex}`,
+        similarity: match.score,
+        embedding: match.embedding,
+      });
+
+      setPendingRejectReason(decision === 'rejected' ? match : null);
+      setNotice(
+        decision === 'confirmed'
+          ? 'Confirmed 1 match. Other matches were not changed — feedback applies to future scans or when you click "Re-check matches".'
+          : 'Rejected 1 match. Other matches were not changed — it will not return for this person on re-checks.'
+      );
     });
-    setPendingRejectReason(decision === 'rejected' ? match : null);
-    setNotice(
-      decision === 'confirmed'
-        ? 'Confirmed match and learned it for future scans.'
-        : 'Rejected match and saved feedback so similar guesses are avoided.'
-    );
   };
 
   const handleRejectReason = (reason: RejectReason) => {
@@ -1512,7 +1839,7 @@ export function FindPeopleView({
     });
     setPendingRejectReason(null);
     const label = reason === 'wrong_person' ? 'wrong person' : reason === 'too_blurry' ? 'too blurry' : 'not a face';
-    setNotice(`Saved reason (${label}) on your device.`);
+    setNotice(`Saved reason (${label}) on your device for future scans.`);
   };
 
   const handleBulkFeedback = (
@@ -1521,33 +1848,49 @@ export function FindPeopleView({
     scopeLabel: string
   ) => {
     if (targetMatches.length === 0) return;
-    const prevOverrides = new Map(matchOverrides);
-    const prevPeople = people;
-    const verb = decision === 'confirmed' ? 'Confirmed' : 'Rejected';
-    const label = `${verb} ${targetMatches.length} (${scopeLabel})`;
+    runWithActionLock(() => {
+      const prevMatches = frozenMatches;
+      const prevOverrides = new Map(matchOverrides);
+      const prevPeople = people;
+      const prevLearningState = snapshotLearningState();
+      const prevLastHistoryEntry = lastHistoryEntry;
+      const prevReopenedHistory = reopenedHistory;
 
-    setLastBulkFeedbackUndo({
-      label,
-      prevOverrides,
-      prevPeople,
-    });
+      const targetIds = targetMatches.map((m) => m.id);
+      const { matches: nextMatches, changedMatches } = applyDecisionToMatches(
+        frozenMatches,
+        targetIds,
+        decision
+      );
+      if (changedMatches.length === 0) return;
 
-    const nextMap = new Map(matchOverrides);
-    for (const m of targetMatches) {
-      nextMap.set(m.id, decision);
-    }
-    setMatchOverrides(nextMap);
-    syncDecisionToHistory(nextMap);
+      const verb = decision === 'confirmed' ? 'Confirmed' : 'Rejected';
+      const label = `${verb} ${changedMatches.length} (${scopeLabel})`;
 
-    const grouped = new Map<string, FindMatchEntry[]>();
-    for (const m of targetMatches) {
-      const list = grouped.get(m.personId) ?? [];
-      list.push(m);
-      grouped.set(m.personId, list);
-    }
+      setLastBulkFeedbackUndo({
+        label,
+        prevMatches,
+        prevOverrides,
+        prevPeople,
+        prevLearningState,
+        prevLastHistoryEntry,
+        prevReopenedHistory,
+        prevStrictnessAtFreeze: strictnessAtFreeze,
+      });
 
-    setPeople((prev) =>
-      prev.map((p) => {
+      const nextMap = new Map(matchOverrides);
+      for (const m of changedMatches) {
+        nextMap.set(m.id, decision);
+      }
+
+      const grouped = new Map<string, FindMatchEntry[]>();
+      for (const m of changedMatches) {
+        const list = grouped.get(m.personId) ?? [];
+        list.push(m);
+        grouped.set(m.personId, list);
+      }
+
+      const nextPeople = people.map((p) => {
         const list = grouped.get(p.id);
         if (!list) return p;
         let updated = p;
@@ -1555,35 +1898,226 @@ export function FindPeopleView({
           updated = applyPersonFeedback(updated, m.embedding, decision);
         }
         return updated;
-      })
-    );
-
-    // Record bulk actions with lighter weight than single decisions.
-    for (const m of targetMatches.slice(0, 60)) {
-      recordUserLearningFeedback({
-        action: decision === 'confirmed' ? 'confirm' : 'reject',
-        label: decision === 'confirmed' ? 1 : 0,
-        bulk: true,
-        sourceRunId: lastHistoryEntry?.id,
-        personId: m.personId,
-        personName: people.find((p) => p.id === m.personId)?.name,
-        faceAKey: m.sourceItem.id,
-        faceBKey: `${m.personId}:${m.faceIndex}`,
-        similarity: m.score,
       });
-    }
 
-    setNotice(`${verb} ${targetMatches.length} match${targetMatches.length === 1 ? '' : 'es'} for ${scopeLabel}. Click Undo to revert in one step.`);
+      setFrozenMatches(nextMatches);
+      setMatchOverrides(nextMap);
+      setPeople(nextPeople);
+      setRecheckPlan(null);
+
+      const nextHistory = buildHistoryRecordFromMatches(lastHistoryEntry, nextMatches, nextMap);
+      if (nextHistory) {
+        setLastHistoryEntry(nextHistory);
+        void saveMediaHistoryEntry(nextHistory).catch(() => {});
+      }
+      void saveDraftRecord(buildFindDraftRecord(nextMatches, nextMap)).catch(() => {});
+
+      const nameLookup = new Map(people.map((p) => [p.id, p.name]));
+      recordBulkUserLearningFeedback(
+        changedMatches.map((m) => ({
+          action: decision === 'confirmed' ? 'confirm' : 'reject',
+          label: decision === 'confirmed' ? 1 : 0,
+          bulk: true,
+          sourceRunId: lastHistoryEntry?.id,
+          personId: m.personId,
+          personName: nameLookup.get(m.personId),
+          faceAKey: m.sourceItem.id,
+          faceBKey: `${m.personId}:${m.faceIndex}`,
+          similarity: m.score,
+        }))
+      );
+
+      setPendingRejectReason(null);
+      setNotice(
+        `${verb} ${changedMatches.length} match${changedMatches.length === 1 ? '' : 'es'} for ${scopeLabel}. No other matches were changed. Click Undo to revert matches, counts, and learning data in one step.`
+      );
+    });
+  };
+
+  const handlePreviewRecheck = () => {
+    if (scannedSources.length === 0 || people.length === 0) return;
+    const possibleThresh = Math.max(
+      0.28,
+      Math.min(DEFAULT_FIND_POSSIBLE_THRESHOLD, confidentThreshold - 0.14)
+    );
+    const plan = computeRecheckPlan(frozenMatches, scannedSources, people, {
+      confidentThreshold,
+      possibleThreshold: possibleThresh,
+      overrides: matchOverrides,
+    });
+    setRecheckPlan(plan);
+    const totalChanges =
+      plan.added.length + plan.removed.length + plan.tierChanged.length + plan.scoreChanged.length;
+    setNotice(
+      totalChanges === 0
+        ? `Re-check preview: no pending matches would change (${plan.keptConfirmed} confirmed and ${plan.keptRejected} rejected kept).`
+        : `Re-check preview ready — review ${totalChanges} change(s) below before applying. All ${plan.keptConfirmed} confirmed and ${plan.keptRejected} rejected decisions stay kept.`
+    );
+  };
+
+  const handleApplyRecheck = () => {
+    if (!recheckPlan) return;
+    runWithActionLock(() => {
+      const prevMatches = frozenMatches;
+      const prevOverrides = new Map(matchOverrides);
+      const prevPeople = people;
+      const prevLearningState = snapshotLearningState();
+      const prevLastHistoryEntry = lastHistoryEntry;
+      const prevReopenedHistory = reopenedHistory;
+
+      setLastBulkFeedbackUndo({
+        label: 'Re-check matches',
+        prevMatches,
+        prevOverrides,
+        prevPeople,
+        prevLearningState,
+        prevLastHistoryEntry,
+        prevReopenedHistory,
+        prevStrictnessAtFreeze: strictnessAtFreeze,
+      });
+
+      const nextMatches = recheckPlan.proposedMatches;
+      setFrozenMatches(nextMatches);
+      setStrictnessAtFreeze(confidentThreshold);
+      setRecheckPlan(null);
+
+      const nextHistory = buildHistoryRecordFromMatches(
+        lastHistoryEntry,
+        nextMatches,
+        matchOverrides,
+        confidentThreshold
+      );
+      if (nextHistory) {
+        setLastHistoryEntry(nextHistory);
+        void saveMediaHistoryEntry(nextHistory).catch(() => {});
+      }
+      void saveDraftRecord(
+        buildFindDraftRecord(nextMatches, matchOverrides, confidentThreshold)
+      ).catch(() => {});
+
+      setNotice(
+        `Applied re-check at strictness ${confidentThreshold.toFixed(2)} — kept ${recheckPlan.keptConfirmed} confirmed and ${recheckPlan.keptRejected} rejected decision(s). Click Undo to revert.`
+      );
+    });
+  };
+
+  const handleHistoryMatchDecision = (targetIndices: number[], decision: 'confirmed' | 'rejected', label: string) => {
+    if (!reopenedHistory?.findPayload || targetIndices.length === 0) return;
+    runWithActionLock(() => {
+      const prevReopenedHistory = reopenedHistory;
+      const prevMatches = frozenMatches;
+      const prevOverrides = new Map(matchOverrides);
+      const prevPeople = people;
+      const prevLearningState = snapshotLearningState();
+      const prevLastHistoryEntry = lastHistoryEntry;
+
+      const idxSet = new Set(targetIndices);
+      let changedCount = 0;
+      const nextRows = reopenedHistory.findPayload!.matches.map((row, i) => {
+        if (!idxSet.has(i) || row.decision === decision) return row;
+        changedCount += 1;
+        return { ...row, decision };
+      });
+      if (changedCount === 0) return;
+
+      const pendingCount = nextRows.filter((r) => r.decision !== 'confirmed' && r.decision !== 'rejected').length;
+      const confirmedCount = nextRows.filter((r) => r.decision === 'confirmed').length;
+      const rejectedCount = nextRows.filter((r) => r.decision === 'rejected').length;
+
+      const updated: MediaHistoryRecord = {
+        ...reopenedHistory,
+        findPayload: {
+          ...reopenedHistory.findPayload!,
+          pendingCount,
+          confirmedCount,
+          rejectedCount,
+          totalMatchCount: nextRows.length,
+          matches: nextRows,
+        },
+      };
+
+      setLastBulkFeedbackUndo({
+        label: `${decision === 'confirmed' ? 'Confirmed' : 'Rejected'} ${changedCount} (${label})`,
+        prevMatches,
+        prevOverrides,
+        prevPeople,
+        prevLearningState,
+        prevLastHistoryEntry,
+        prevReopenedHistory,
+        prevStrictnessAtFreeze: strictnessAtFreeze,
+      });
+
+      setReopenedHistory(updated);
+      void saveMediaHistoryEntry(updated).catch(() => {});
+
+      const nextOverrides = new Map(matchOverrides);
+      const updatedIds: string[] = [];
+      const feedbackInputs: Parameters<typeof recordBulkUserLearningFeedback>[0] = [];
+      for (const i of targetIndices) {
+        const row = reopenedHistory.findPayload!.matches[i];
+        if (!row || row.decision === decision) continue;
+        const mId =
+          row.matchId ??
+          buildFindMatchId(
+            row.personId,
+            {
+              id: row.sourceId,
+              sourceKind: row.kind === 'pdf' ? 'pdf-page' : row.kind === 'video' ? 'video-frame' : 'image',
+              fileName: row.fileName,
+              relPath: row.label,
+            },
+            row.faceIndex ?? 0
+          );
+        nextOverrides.set(mId, decision);
+        updatedIds.push(mId);
+        feedbackInputs.push({
+          action: decision === 'confirmed' ? 'confirm' : 'reject',
+          label: decision === 'confirmed' ? 1 : 0,
+          bulk: targetIndices.length > 1,
+          sourceRunId: reopenedHistory.id,
+          personId: row.personId,
+          personName: row.personName,
+          faceAKey: row.sourceId,
+          faceBKey: `${row.personId}:${row.faceIndex ?? 0}`,
+          similarity: row.score,
+        });
+      }
+      setMatchOverrides(nextOverrides);
+      if (frozenMatches.length > 0 && updatedIds.length > 0) {
+        const { matches: syncedFrozen } = applyDecisionToMatches(frozenMatches, updatedIds, decision);
+        setFrozenMatches(syncedFrozen);
+      }
+      if (feedbackInputs.length > 0) recordBulkUserLearningFeedback(feedbackInputs);
+      setNotice(`${decision === 'confirmed' ? 'Confirmed' : 'Rejected'} ${changedCount} saved match(es). Other matches unchanged.`);
+    });
   };
 
   const handleUndoBulkFeedback = () => {
     if (!lastBulkFeedbackUndo) return;
-    const restored = new Map(lastBulkFeedbackUndo.prevOverrides);
-    setMatchOverrides(restored);
-    syncDecisionToHistory(restored);
-    setPeople(lastBulkFeedbackUndo.prevPeople);
-    setNotice(`Undid: ${lastBulkFeedbackUndo.label}.`);
-    setLastBulkFeedbackUndo(null);
+    runWithActionLock(() => {
+      const snap = lastBulkFeedbackUndo;
+      const restoredOverrides = new Map(snap.prevOverrides);
+      setFrozenMatches(snap.prevMatches);
+      setMatchOverrides(restoredOverrides);
+      setPeople(snap.prevPeople);
+      setStrictnessAtFreeze(snap.prevStrictnessAtFreeze);
+      setRecheckPlan(null);
+      restoreLearningState(snap.prevLearningState);
+      if (snap.prevLastHistoryEntry) {
+        setLastHistoryEntry(snap.prevLastHistoryEntry);
+        void saveMediaHistoryEntry(snap.prevLastHistoryEntry).catch(() => {});
+      }
+      if (snap.prevReopenedHistory) {
+        setReopenedHistory(snap.prevReopenedHistory);
+        void saveMediaHistoryEntry(snap.prevReopenedHistory).catch(() => {});
+      }
+      void saveDraftRecord(
+        buildFindDraftRecord(snap.prevMatches, restoredOverrides, snap.prevStrictnessAtFreeze)
+      ).catch(() => {});
+      setPendingRejectReason(null);
+      setNotice(`Undid: ${snap.label} — restored matches, counts, and learning data.`);
+      setLastBulkFeedbackUndo(null);
+    });
   };
 
   const handleJumpToVideoRange = (videoId: string, videoFileName: string, startSeconds: number, personName: string) => {
@@ -2311,42 +2845,135 @@ export function FindPeopleView({
               <span>Only sure matches</span>
             </div>
             <p className="text-[11px] text-[var(--fn-muted)]">
-              Switches between Sure and Maybe live without rescanning.
+              Results stay frozen after scanning. Adjust this slider, then tap &ldquo;Re-check matches&rdquo; to preview changes while keeping all your decisions.
             </p>
+            {frozenMatches.length > 0 && (
+              <button
+                type="button"
+                disabled={isApplyingAction || isScanning}
+                onClick={handlePreviewRecheck}
+                className={`mt-1.5 w-full min-h-[40px] px-3 py-1.5 text-xs font-medium border cursor-pointer disabled:opacity-40 ${
+                  strictnessChangedSinceFreeze
+                    ? 'border-[var(--fn-accent)] bg-[var(--fn-accent)] text-[var(--fn-accent-ink)]'
+                    : 'border-[var(--fn-border)] bg-[var(--fn-surface)] hover:border-[var(--fn-accent)]'
+                }`}
+              >
+                Re-check matches{strictnessChangedSinceFreeze ? ` (${strictnessAtFreeze.toFixed(2)} → ${confidentThreshold.toFixed(2)})` : ''}
+              </button>
+            )}
           </div>
         </aside>
       </section>
 
       {/* Reopened History Entry with saved previews and decisions */}
-      {reopenedHistory?.findPayload && (
+      {reopenedHistory?.findPayload && (() => {
+        const hRows = reopenedHistory.findPayload.matches;
+        const hPendingIdx = hRows
+          .map((r, i) => (r.decision !== 'confirmed' && r.decision !== 'rejected' ? i : -1))
+          .filter((i) => i >= 0);
+        const hConfirmedCount = hRows.filter((r) => r.decision === 'confirmed').length;
+        const hRejectedCount = hRows.filter((r) => r.decision === 'rejected').length;
+        const hTotal = hRows.length;
+        return (
         <section className="fn-card p-5 space-y-4 border border-[var(--fn-accent)]/50">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
+            <div className="space-y-1">
               <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-accent)] font-medium">
                 Saved search from History
               </p>
               <h2 className="fn-serif text-2xl font-medium mt-0.5">{reopenedHistory.title}</h2>
               <p className="text-xs text-[var(--fn-muted)] tabular-nums">
-                {reopenedHistory.findPayload.matchedCount} sure · {reopenedHistory.findPayload.possibleCount} maybe · {reopenedHistory.findPayload.totalSources} item(s) checked
+                Total: <strong className="text-[var(--fn-ink)]">{hTotal}</strong> · Pending: <strong className="text-[var(--fn-ink)]">{hPendingIdx.length}</strong> · Confirmed: <strong className="text-[#2E7D4F]">{hConfirmedCount}</strong> · Rejected: <strong className="text-rose-600">{hRejectedCount}</strong>
+              </p>
+              <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                {reopenedHistory.findPayload.totalSources} / {reopenedHistory.findPayload.totalFiles} item(s) checked
+                {reopenedHistory.findPayload.status && reopenedHistory.findPayload.status !== 'completed'
+                  ? ` · ${reopenedHistory.findPayload.status}`
+                  : ''}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setReopenedHistory(null)}
-              className="px-3 py-1.5 border border-[var(--fn-border)] text-xs cursor-pointer"
-            >
-              Close saved view
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {hPendingIdx.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    disabled={isApplyingAction}
+                    onClick={() => handleHistoryMatchDecision(hPendingIdx, 'confirmed', 'saved search pending')}
+                    className="min-h-[40px] px-3 py-1.5 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium cursor-pointer disabled:opacity-40 tabular-nums"
+                  >
+                    Confirm all pending ({hPendingIdx.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isApplyingAction}
+                    onClick={() => handleHistoryMatchDecision(hPendingIdx, 'rejected', 'saved search pending')}
+                    className="min-h-[40px] px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium cursor-pointer disabled:opacity-40 tabular-nums"
+                  >
+                    Reject all pending ({hPendingIdx.length})
+                  </button>
+                </>
+              )}
+              {lastBulkFeedbackUndo && (
+                <button
+                  type="button"
+                  disabled={isApplyingAction}
+                  onClick={handleUndoBulkFeedback}
+                  className="min-h-[40px] px-3 py-1.5 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+                >
+                  <Undo2 className="w-3.5 h-3.5" /> Undo
+                </button>
+              )}
+              {(reopenedHistory.findPayload.status !== 'completed' ||
+                reopenedHistory.findPayload.totalSources < reopenedHistory.findPayload.totalFiles) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (queuedFiles.length === 0) {
+                        setError(
+                          'Your browser lost access to the selected files after closing or reloading. Tap "Reselect" to pick the files again and continue searching.'
+                        );
+                        return;
+                      }
+                      void handleStartSearch();
+                    }}
+                    className="min-h-[44px] px-3.5 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer"
+                  >
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => photosInputRef.current?.click()}
+                    className="min-h-[44px] px-3.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium cursor-pointer"
+                  >
+                    Reselect
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setReopenedHistory(null)}
+                className="min-h-[44px] px-3 py-1.5 border border-[var(--fn-border)] text-xs cursor-pointer"
+              >
+                Close saved view
+              </button>
+            </div>
           </div>
-          {reopenedHistory.findPayload.matches.length === 0 ? (
-            <p className="text-xs text-[var(--fn-muted)]">No matches were saved in this search.</p>
+          {hRows.length === 0 ? (
+            <p className="text-xs text-[var(--fn-muted)]">No matches were saved in this search yet.</p>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-              {reopenedHistory.findPayload.matches.map((hm, idx) => (
+              {hRows.map((hm, idx) => (
                 <div
-                  key={`${hm.sourceId}_${hm.personId}_${idx}`}
+                  key={hm.matchId ?? `${hm.sourceId}_${hm.personId}_${hm.faceIndex ?? idx}`}
                   className={`border bg-[var(--fn-surface)] overflow-hidden flex flex-col ${
-                    hm.tier === 'possible' ? 'border-amber-500/60' : 'border-[var(--fn-border)]'
+                    hm.decision === 'confirmed'
+                      ? 'border-[#2E7D4F]/70'
+                      : hm.decision === 'rejected'
+                        ? 'border-rose-500/50 opacity-75'
+                        : hm.tier === 'possible'
+                          ? 'border-amber-500/60'
+                          : 'border-[var(--fn-border)]'
                   }`}
                 >
                   {hm.previewDataUrl || hm.thumbDataUrl ? (
@@ -2354,7 +2981,7 @@ export function FindPeopleView({
                       src={hm.previewDataUrl || hm.thumbDataUrl}
                       alt={hm.fileName}
                       className="w-full aspect-[4/3] object-cover bg-black/5"
-                      loading="lazy"
+                      loading="eager"
                     />
                   ) : (
                     <div className="w-full aspect-[4/3] flex items-center justify-center text-[11px] text-[var(--fn-muted)] bg-black/5">
@@ -2370,43 +2997,25 @@ export function FindPeopleView({
                       <p className="text-[10px] text-[var(--fn-muted)] truncate">{hm.fileName}</p>
                       <p className="text-[10px]">
                         {hm.tier === 'possible' ? 'Maybe' : 'Sure'}
-                        {hm.decision === 'confirmed' ? ' · Confirmed' : hm.decision === 'rejected' ? ' · Rejected' : ''}
+                        {hm.decision === 'confirmed' ? ' · Confirmed' : hm.decision === 'rejected' ? ' · Rejected' : ' · Pending'}
                       </p>
                     </div>
                     <div className="flex gap-1 pt-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          const nextMatches = reopenedHistory.findPayload!.matches.map((row, i) =>
-                            i === idx ? { ...row, decision: 'confirmed' as const } : row
-                          );
-                          const updated: MediaHistoryRecord = {
-                            ...reopenedHistory,
-                            findPayload: { ...reopenedHistory.findPayload!, matches: nextMatches },
-                          };
-                          setReopenedHistory(updated);
-                          void saveMediaHistoryEntry(updated).catch(() => {});
-                        }}
-                        className="flex-1 py-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium cursor-pointer"
+                        disabled={isApplyingAction || hm.decision === 'confirmed'}
+                        onClick={() => handleHistoryMatchDecision([idx], 'confirmed', hm.personName)}
+                        className="flex-1 py-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium cursor-pointer disabled:opacity-40"
                       >
-                        Yes
+                        Confirm
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          const nextMatches = reopenedHistory.findPayload!.matches.map((row, i) =>
-                            i === idx ? { ...row, decision: 'rejected' as const } : row
-                          );
-                          const updated: MediaHistoryRecord = {
-                            ...reopenedHistory,
-                            findPayload: { ...reopenedHistory.findPayload!, matches: nextMatches },
-                          };
-                          setReopenedHistory(updated);
-                          void saveMediaHistoryEntry(updated).catch(() => {});
-                        }}
-                        className="flex-1 py-1 border border-[var(--fn-border)] text-[10px] font-medium cursor-pointer"
+                        disabled={isApplyingAction || hm.decision === 'rejected'}
+                        onClick={() => handleHistoryMatchDecision([idx], 'rejected', hm.personName)}
+                        className="flex-1 py-1 border border-[var(--fn-border)] text-[10px] font-medium cursor-pointer disabled:opacity-40"
                       >
-                        No
+                        Reject
                       </button>
                     </div>
                   </div>
@@ -2415,19 +3024,38 @@ export function FindPeopleView({
             </div>
           )}
         </section>
-      )}
+        );
+      })()}
 
       {/* 3. Results */}
       {scannedSources.length > 0 && (
         <section className="pt-6 border-t border-[var(--fn-border)] space-y-6">
           <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-            <div>
+            <div className="space-y-1.5">
               <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-accent)] font-medium">
-                Results
+                Results (Frozen — decisions never move other matches)
               </p>
-              <h2 className="fn-serif text-2xl sm:text-3xl font-medium mt-1">
-                {totalConfidentCount} sure · {totalPossibleCount} maybe · {notFoundPeople.length} not found
-              </h2>
+              <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+                <h2 className="fn-serif text-2xl sm:text-3xl font-medium tabular-nums">
+                  {matchCounts.total} total
+                </h2>
+                <span className="text-xs sm:text-sm tabular-nums text-[var(--fn-ink)]">
+                  Pending: <strong>{matchCounts.pending}</strong>
+                  <span className="text-[var(--fn-muted)]"> ({matchCounts.surePending} sure · {matchCounts.maybePending} maybe)</span>
+                </span>
+                <span className="text-xs sm:text-sm tabular-nums text-[#2E7D4F]">
+                  Confirmed: <strong>{matchCounts.confirmed}</strong>
+                </span>
+                <span className="text-xs sm:text-sm tabular-nums text-rose-600">
+                  Rejected: <strong>{matchCounts.rejected}</strong>
+                </span>
+                <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                  ({matchCounts.pending} + {matchCounts.confirmed} + {matchCounts.rejected} = {matchCounts.total})
+                </span>
+              </div>
+              <p className="text-[11px] text-[var(--fn-muted)]">
+                Global Confirm all / Reject all buttons ignore the active tab filter and include matches not yet loaded on screen.
+              </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -2439,11 +3067,21 @@ export function FindPeopleView({
                 {showSquares ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                 {showSquares ? 'Hide squares' : 'Show squares'}
               </button>
+              <button
+                type="button"
+                disabled={isApplyingAction || isScanning}
+                onClick={handlePreviewRecheck}
+                className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Re-check matches
+              </button>
               {lastBulkFeedbackUndo && (
                 <button
                   type="button"
+                  disabled={isApplyingAction}
                   onClick={handleUndoBulkFeedback}
-                  className="px-3 py-2 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-2 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
                 >
                   <Undo2 className="w-3.5 h-3.5" />
                   Undo: {lastBulkFeedbackUndo.label}
@@ -2466,83 +3104,65 @@ export function FindPeopleView({
                   </button>
                 </div>
               )}
-              {(totalConfidentCount > 0 || totalPossibleCount > 0) && (
+              {matchCounts.pending > 0 && (
                 <>
                   <button
                     type="button"
-                    onClick={() => {
-                      const allMatches = [
-                        ...Array.from(confidentByPerson.values()).flat(),
-                        ...Array.from(possibleByPerson.values()).flat(),
-                      ];
-                      handleBulkFeedback(allMatches, 'confirmed', 'all Sure & Maybe');
-                    }}
-                    className="px-3 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                    disabled={isApplyingAction}
+                    onClick={() => handleBulkFeedback(pendingMatchesAll, 'confirmed', 'all Pending (filters ignored)')}
+                    className="px-3 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums disabled:opacity-40"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    Confirm all matches ({totalConfidentCount + totalPossibleCount})
+                    Confirm all pending ({matchCounts.pending})
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      const allMatches = [
-                        ...Array.from(confidentByPerson.values()).flat(),
-                        ...Array.from(possibleByPerson.values()).flat(),
-                      ];
-                      handleBulkFeedback(allMatches, 'rejected', 'all Sure & Maybe');
-                    }}
-                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                    disabled={isApplyingAction}
+                    onClick={() => handleBulkFeedback(pendingMatchesAll, 'rejected', 'all Pending (filters ignored)')}
+                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums disabled:opacity-40"
                   >
                     <X className="w-3.5 h-3.5" />
-                    Reject all matches ({totalConfidentCount + totalPossibleCount})
+                    Reject all pending ({matchCounts.pending})
                   </button>
                 </>
               )}
-              {totalConfidentCount > 0 && totalPossibleCount > 0 && (
+              {matchCounts.surePending > 0 && matchCounts.maybePending > 0 && (
                 <>
                   <button
                     type="button"
-                    onClick={() => {
-                      const allSure = Array.from(confidentByPerson.values()).flat();
-                      handleBulkFeedback(allSure, 'confirmed', 'all Sure');
-                    }}
-                    className="px-3 py-2 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                    disabled={isApplyingAction}
+                    onClick={() => handleBulkFeedback(surePendingAll, 'confirmed', 'all Sure pending (filters ignored)')}
+                    className="px-3 py-2 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums disabled:opacity-40"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    Confirm all Sure ({totalConfidentCount})
+                    Confirm all Sure ({matchCounts.surePending})
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      const allSure = Array.from(confidentByPerson.values()).flat();
-                      handleBulkFeedback(allSure, 'rejected', 'all Sure');
-                    }}
-                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                    disabled={isApplyingAction}
+                    onClick={() => handleBulkFeedback(surePendingAll, 'rejected', 'all Sure pending (filters ignored)')}
+                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums disabled:opacity-40"
                   >
                     <X className="w-3.5 h-3.5" />
-                    Reject all Sure ({totalConfidentCount})
+                    Reject all Sure ({matchCounts.surePending})
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      const allMaybe = Array.from(possibleByPerson.values()).flat();
-                      handleBulkFeedback(allMaybe, 'confirmed', 'all Maybe');
-                    }}
-                    className="px-3 py-2 border border-amber-500/70 bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                    disabled={isApplyingAction}
+                    onClick={() => handleBulkFeedback(maybePendingAll, 'confirmed', 'all Maybe pending (filters ignored)')}
+                    className="px-3 py-2 border border-amber-500/70 bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums disabled:opacity-40"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    Confirm all Maybe ({totalPossibleCount})
+                    Confirm all Maybe ({matchCounts.maybePending})
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      const allMaybe = Array.from(possibleByPerson.values()).flat();
-                      handleBulkFeedback(allMaybe, 'rejected', 'all Maybe');
-                    }}
-                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                    disabled={isApplyingAction}
+                    onClick={() => handleBulkFeedback(maybePendingAll, 'rejected', 'all Maybe pending (filters ignored)')}
+                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums disabled:opacity-40"
                   >
                     <X className="w-3.5 h-3.5" />
-                    Reject all Maybe ({totalPossibleCount})
+                    Reject all Maybe ({matchCounts.maybePending})
                   </button>
                 </>
               )}
@@ -2567,18 +3187,82 @@ export function FindPeopleView({
             </div>
           </div>
 
+          {/* Re-check preview panel */}
+          {recheckPlan && (
+            <div className="fn-card p-4 border border-[var(--fn-accent)] space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
+                    Re-check preview (nothing applied yet)
+                  </p>
+                  <p className="text-xs mt-1 tabular-nums">
+                    Added: <strong>{recheckPlan.added.length}</strong> · Removed: <strong>{recheckPlan.removed.length}</strong> · Sure↔Maybe changed: <strong>{recheckPlan.tierChanged.length}</strong> · Scores updated: <strong>{recheckPlan.scoreChanged.length}</strong> · Unchanged: <strong>{recheckPlan.unchangedCount}</strong>
+                  </p>
+                  <p className="text-[11px] text-[var(--fn-muted)] tabular-nums mt-0.5">
+                    Kept decisions: {recheckPlan.keptConfirmed} confirmed · {recheckPlan.keptRejected} rejected (rejected matches never return for that person).
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isApplyingAction}
+                    onClick={handleApplyRecheck}
+                    className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer disabled:opacity-40"
+                  >
+                    Apply changes
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isApplyingAction}
+                    onClick={() => setRecheckPlan(null)}
+                    className="px-3 py-2 border border-[var(--fn-border)] text-xs cursor-pointer disabled:opacity-40"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+              {(() => {
+                const sample = [
+                  ...recheckPlan.added,
+                  ...recheckPlan.removed,
+                  ...recheckPlan.tierChanged,
+                  ...recheckPlan.scoreChanged,
+                ].slice(0, 12);
+                if (sample.length === 0) return null;
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
+                    {sample.map((d) => (
+                      <div key={`${d.kind}_${d.matchId}`} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] px-2.5 py-1.5 tabular-nums">
+                        <span className="font-medium">{personNameMap.get(d.personId) ?? d.personId}</span> · <span className="truncate">{d.fileName}</span>
+                        <div className="text-[10px] text-[var(--fn-muted)]">
+                          {d.kind === 'added' && `New ${d.nextStatus === 'confident' ? 'Sure' : 'Maybe'} (${((d.nextScore ?? 0) * 100).toFixed(0)}%)`}
+                          {d.kind === 'removed' && `Would drop from ${d.prevStatus} (${((d.prevScore ?? 0) * 100).toFixed(0)}%)`}
+                          {d.kind === 'tier_changed' && `${d.prevStatus} → ${d.nextStatus} (${((d.prevScore ?? 0) * 100).toFixed(0)}% → ${((d.nextScore ?? 0) * 100).toFixed(0)}%)`}
+                          {d.kind === 'score_changed' && `Score ${((d.prevScore ?? 0) * 100).toFixed(0)}% → ${((d.nextScore ?? 0) * 100).toFixed(0)}%`}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+
           <div className="flex flex-wrap gap-2 text-xs">
             {[
-              { id: 'all' as const, label: 'All people' },
-              { id: 'confident' as const, label: `Sure (${totalConfidentCount})` },
-              { id: 'possible' as const, label: `Maybe (${totalPossibleCount})` },
+              { id: 'all' as const, label: `All (${matchCounts.total})` },
+              { id: 'pending' as const, label: `Pending (${matchCounts.pending})` },
+              { id: 'confident' as const, label: `Sure pending (${matchCounts.surePending})` },
+              { id: 'possible' as const, label: `Maybe pending (${matchCounts.maybePending})` },
+              { id: 'confirmed' as const, label: `Confirmed (${matchCounts.confirmed})` },
+              { id: 'rejected' as const, label: `Rejected (${matchCounts.rejected})` },
               { id: 'not-found' as const, label: `Not found (${notFoundPeople.length})` },
             ].map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveResultFilter(tab.id)}
-                className={`px-3 py-1.5 border cursor-pointer ${
+                className={`px-3 py-1.5 border cursor-pointer tabular-nums ${
                   activeResultFilter === tab.id
                     ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)] font-medium'
                     : 'border-[var(--fn-border)] text-[var(--fn-muted)]'
@@ -2609,11 +3293,29 @@ export function FindPeopleView({
           {activeResultFilter !== 'not-found' && (
             <div className="space-y-6">
               {people.map((person) => {
-                const confList = confidentByPerson.get(person.id) ?? [];
-                const possList = possibleByPerson.get(person.id) ?? [];
-                const visibleConf = activeResultFilter === 'possible' ? [] : confList;
-                const visiblePoss = activeResultFilter === 'confident' ? [] : possList;
-                if (visibleConf.length === 0 && visiblePoss.length === 0) return null;
+                const buckets = bucketsByPerson.get(person.id) ?? {
+                  surePending: [],
+                  maybePending: [],
+                  confirmed: [],
+                  rejected: [],
+                };
+                const showSure = activeResultFilter === 'all' || activeResultFilter === 'pending' || activeResultFilter === 'confident';
+                const showMaybe = activeResultFilter === 'all' || activeResultFilter === 'pending' || activeResultFilter === 'possible';
+                const showConfirmed = activeResultFilter === 'all' || activeResultFilter === 'confirmed';
+                const showRejected = activeResultFilter === 'all' || activeResultFilter === 'rejected';
+
+                const visibleSure = showSure ? buckets.surePending : [];
+                const visibleMaybe = showMaybe ? buckets.maybePending : [];
+                const visibleConfirmed = showConfirmed ? buckets.confirmed : [];
+                const visibleRejected = showRejected ? buckets.rejected : [];
+                if (
+                  visibleSure.length === 0 &&
+                  visibleMaybe.length === 0 &&
+                  visibleConfirmed.length === 0 &&
+                  visibleRejected.length === 0
+                ) {
+                  return null;
+                }
 
                 const ranges = computeVideoTimeRanges(
                   matches,
@@ -2622,7 +3324,13 @@ export function FindPeopleView({
                 );
 
                 const renderMatchCard = (m: FindMatchEntry) => {
-                  const url = sourcePreviewUrls.get(m.sourceItem.id);
+                  const historyFallback = lastHistoryEntry?.findPayload?.matches.find(
+                    (hm) => hm.matchId === m.id || hm.sourceId === m.sourceItem.id
+                  );
+                  const url =
+                    sourcePreviewUrls.get(m.sourceItem.id) ||
+                    historyFallback?.previewDataUrl ||
+                    historyFallback?.thumbDataUrl;
                   const sourceLabel =
                     m.sourceItem.sourceKind === 'pdf-page'
                       ? `PDF p.${m.sourceItem.pageNumber}`
@@ -2633,7 +3341,13 @@ export function FindPeopleView({
                     <div
                       key={m.id}
                       className={`border bg-[var(--fn-surface)] overflow-hidden flex flex-col ${
-                        m.status === 'possible' ? 'border-amber-500/70' : 'border-[var(--fn-border)]'
+                        m.status === 'confirmed'
+                          ? 'border-[#2E7D4F]/70'
+                          : m.status === 'rejected'
+                            ? 'border-rose-500/50 opacity-75'
+                            : m.status === 'possible'
+                              ? 'border-amber-500/70'
+                              : 'border-[var(--fn-border)]'
                       }`}
                     >
                       <button
@@ -2649,7 +3363,7 @@ export function FindPeopleView({
                       >
                         {url ? (
                           <div className="relative w-full">
-                            <img src={url} alt={m.sourceItem.fileName} className="w-full h-auto block" loading="lazy" />
+                            <img src={url} alt={m.sourceItem.fileName} className="w-full h-auto block" loading="eager" />
                             {showSquares &&
                               (matchesBySourceId.get(m.sourceItem.id) ?? [m]).map((sm) => {
                                 const pName = personNameMap.get(sm.personId) ?? 'Match';
@@ -2682,29 +3396,31 @@ export function FindPeopleView({
                           <div className="flex flex-wrap gap-1 text-[10px] text-[var(--fn-muted)]">
                             <span>{sourceLabel}</span>
                             {m.status === 'confirmed' && <span className="text-[#2E7D4F] font-medium">· Confirmed</span>}
+                            {m.status === 'rejected' && <span className="text-rose-600 font-medium">· Rejected</span>}
+                            {(m.status === 'confident' || m.status === 'possible') && <span>· Pending</span>}
                             {m.reasonTags.map((tag) => (
                               <span key={tag}>· {tag}</span>
                             ))}
                           </div>
                         </div>
-                        {m.status === 'possible' && (
-                          <div className="flex gap-1.5 pt-1">
-                            <button
-                              type="button"
-                              onClick={() => handleFeedback(m, 'confirmed')}
-                              className="flex-1 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
-                            >
-                              <Check className="w-3 h-3" /> Confirm
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleFeedback(m, 'rejected')}
-                              className="flex-1 py-1.5 border border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-accent)] text-[10px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
-                            >
-                              <X className="w-3 h-3" /> Reject
-                            </button>
-                          </div>
-                        )}
+                        <div className="flex gap-1.5 pt-1">
+                          <button
+                            type="button"
+                            disabled={isApplyingAction || m.status === 'confirmed'}
+                            onClick={() => handleFeedback(m, 'confirmed')}
+                            className="flex-1 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+                          >
+                            <Check className="w-3 h-3" /> Confirm
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isApplyingAction || m.status === 'rejected'}
+                            onClick={() => handleFeedback(m, 'rejected')}
+                            className="flex-1 py-1.5 border border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-accent)] text-[10px] font-medium inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+                          >
+                            <X className="w-3 h-3" /> Reject
+                          </button>
+                        </div>
                         {m.sourceItem.sourceKind === 'video-frame' && m.sourceItem.videoId && (
                           <button
                             type="button"
@@ -2726,12 +3442,83 @@ export function FindPeopleView({
                   );
                 };
 
+                const renderBucket = (
+                  bucketKey: string,
+                  heading: string,
+                  headingClass: string,
+                  list: FindMatchEntry[],
+                  scopeLabel: string,
+                  allowBulk: boolean
+                ) => {
+                  if (list.length === 0) return null;
+                  const limit = visibleLimitByBucket[bucketKey] ?? 24;
+                  const shown = list.slice(0, limit);
+                  const hiddenCount = list.length - shown.length;
+                  return (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className={`text-[11px] uppercase tracking-[0.12em] font-medium ${headingClass}`}>
+                            {heading} ({list.length})
+                          </p>
+                          {hiddenCount > 0 && allowBulk && (
+                            <p className="text-[10px] text-[var(--fn-muted)]">
+                              Showing {shown.length} of {list.length} — buttons apply to all {list.length} (including {hiddenCount} not yet shown).
+                            </p>
+                          )}
+                        </div>
+                        {allowBulk && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isApplyingAction}
+                              onClick={() => handleBulkFeedback(list, 'confirmed', scopeLabel)}
+                              className="px-2.5 py-1 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums disabled:opacity-40"
+                            >
+                              <Check className="w-3 h-3" />
+                              Confirm all ({list.length})
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isApplyingAction}
+                              onClick={() => handleBulkFeedback(list, 'rejected', scopeLabel)}
+                              className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums disabled:opacity-40"
+                            >
+                              <X className="w-3 h-3" />
+                              Reject all ({list.length})
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+                        {shown.map(renderMatchCard)}
+                      </div>
+                      {hiddenCount > 0 && (
+                        <div className="flex justify-center pt-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setVisibleLimitByBucket((prev) => ({
+                                ...prev,
+                                [bucketKey]: limit + 48,
+                              }))
+                            }
+                            className="px-4 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium cursor-pointer tabular-nums"
+                          >
+                            Show more ({hiddenCount} remaining)
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                };
+
                 return (
                   <div key={person.id} className="fn-card p-5 space-y-4">
                     <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--fn-border)] pb-3">
                       <h3 className="fn-serif text-2xl font-medium">{person.name}</h3>
                       <span className="text-xs text-[var(--fn-muted)] tabular-nums">
-                        {confList.length} sure · {possList.length} maybe
+                        Pending: {buckets.surePending.length + buckets.maybePending.length} ({buckets.surePending.length} sure · {buckets.maybePending.length} maybe) · Confirmed: {buckets.confirmed.length} · Rejected: {buckets.rejected.length}
                       </span>
                     </div>
 
@@ -2763,75 +3550,10 @@ export function FindPeopleView({
                       </div>
                     )}
 
-                    {visibleConf.length > 0 && (
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="text-[11px] uppercase tracking-[0.12em] text-[var(--fn-muted)] font-medium">
-                            Sure ({visibleConf.length})
-                          </p>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleBulkFeedback(visibleConf, 'confirmed', `${person.name} Sure`)
-                              }
-                              className="px-2.5 py-1 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
-                            >
-                              <Check className="w-3 h-3" />
-                              Confirm all ({visibleConf.length})
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleBulkFeedback(visibleConf, 'rejected', `${person.name} Sure`)
-                              }
-                              className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
-                            >
-                              <X className="w-3 h-3" />
-                              Reject all ({visibleConf.length})
-                            </button>
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-                          {visibleConf.map(renderMatchCard)}
-                        </div>
-                      </div>
-                    )}
-
-                    {visiblePoss.length > 0 && (
-                      <div className="space-y-2 pt-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="text-[11px] uppercase tracking-[0.12em] text-amber-700 dark:text-amber-400 font-medium">
-                            Maybe — confirm or reject to teach FaceNest ({visiblePoss.length})
-                          </p>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleBulkFeedback(visiblePoss, 'confirmed', `${person.name} Maybe`)
-                              }
-                              className="px-2.5 py-1 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
-                            >
-                              <Check className="w-3 h-3" />
-                              Confirm all ({visiblePoss.length})
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleBulkFeedback(visiblePoss, 'rejected', `${person.name} Maybe`)
-                              }
-                              className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
-                            >
-                              <X className="w-3 h-3" />
-                              Reject all ({visiblePoss.length})
-                            </button>
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-                          {visiblePoss.map(renderMatchCard)}
-                        </div>
-                      </div>
-                    )}
+                    {renderBucket(`${person.id}_sure`, 'Sure pending', 'text-[var(--fn-muted)]', visibleSure, `${person.name} Sure pending`, true)}
+                    {renderBucket(`${person.id}_maybe`, 'Maybe pending', 'text-amber-700 dark:text-amber-400', visibleMaybe, `${person.name} Maybe pending`, true)}
+                    {renderBucket(`${person.id}_confirmed`, 'Confirmed', 'text-[#2E7D4F]', visibleConfirmed, `${person.name} Confirmed`, false)}
+                    {renderBucket(`${person.id}_rejected`, 'Rejected', 'text-rose-600', visibleRejected, `${person.name} Rejected`, false)}
                   </div>
                 );
               })}
@@ -3112,14 +3834,22 @@ export function FindPeopleView({
                 </div>
               </div>
 
-              {sourcePreviewUrls.get(lightboxMatch.sourceItem.id) && (
+              {(() => {
+                const lightboxHistoryFallback = lastHistoryEntry?.findPayload?.matches.find(
+                  (hm) => hm.sourceId === lightboxMatch.sourceItem.id
+                );
+                const lightboxSrc =
+                  sourcePreviewUrls.get(lightboxMatch.sourceItem.id) ||
+                  lightboxHistoryFallback?.previewDataUrl ||
+                  lightboxHistoryFallback?.thumbDataUrl;
+                return lightboxSrc ? (
                 <div className="overflow-hidden bg-black/10 flex justify-center">
                   <div
                     className="relative inline-block max-w-full transition-transform duration-200"
                     style={zoomStyle}
                   >
                     <img
-                      src={sourcePreviewUrls.get(lightboxMatch.sourceItem.id)}
+                      src={lightboxSrc}
                       alt={lightboxMatch.sourceItem.fileName}
                       className="max-h-[60vh] w-auto h-auto block"
                     />
@@ -3143,7 +3873,8 @@ export function FindPeopleView({
                       })}
                   </div>
                 </div>
-              )}
+                ) : null;
+              })()}
 
               {/* Selected face square actions: confirm, reject, rename */}
               {activeSquare && (
@@ -3201,8 +3932,9 @@ export function FindPeopleView({
                     {activeSquare.status !== 'confirmed' && (
                       <button
                         type="button"
+                        disabled={isApplyingAction}
                         onClick={() => handleFeedback(activeSquare, 'confirmed')}
-                        className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                        className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
                       >
                         <Check className="w-3.5 h-3.5" /> Confirm
                       </button>
@@ -3210,11 +3942,12 @@ export function FindPeopleView({
                     {activeSquare.status !== 'rejected' && (
                       <button
                         type="button"
+                        disabled={isApplyingAction}
                         onClick={() => {
                           handleFeedback(activeSquare, 'rejected');
                           if (sourceMatches.length <= 1) setLightboxMatch(null);
                         }}
-                        className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                        className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
                       >
                         <X className="w-3.5 h-3.5" /> Reject
                       </button>

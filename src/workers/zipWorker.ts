@@ -1,18 +1,29 @@
 /// <reference lib="webworker" />
-import { extractSafeZipBuffer, type ZipAllowedCategory } from '../utils/zipSecurity';
+import {
+  extractSafeZipFromBlob,
+  type ZipAllowedCategory,
+} from '../utils/zipSecurity';
 
 export interface ZipWorkerRequest {
   id: string;
-  buffer: ArrayBuffer;
+  file: Blob;
   allowedCategories: ZipAllowedCategory[];
+  availableStorageBytes?: number | null;
 }
 
 export type ZipWorkerMessage =
-  | { id: string; type: 'progress'; done: number; total: number; currentName: string }
+  | { id: string; type: 'progress'; done: number; total: number; currentName: string; bytesDone?: number; bytesTotal?: number }
+  | {
+      id: string;
+      type: 'file';
+      name: string;
+      relPath: string;
+      mimeType: string;
+      buffer: ArrayBuffer;
+    }
   | {
       id: string;
       type: 'done';
-      files: Array<{ name: string; relPath: string; mimeType: string; buffer: ArrayBuffer }>;
       totalEntries: number;
       supportedCount: number;
       skippedUnsupported: number;
@@ -20,13 +31,17 @@ export type ZipWorkerMessage =
       skippedSystem: number;
       unsafeReasons: string[];
       unsupportedSample: string[];
+      isZip64: boolean;
+      totalUncompressedBytes: number;
+      archiveBytes: number;
     }
   | { id: string; type: 'error'; message: string };
 
 self.onmessage = async (event: MessageEvent<ZipWorkerRequest>) => {
-  const { id, buffer, allowedCategories } = event.data;
+  const { id, file, allowedCategories, availableStorageBytes } = event.data;
   try {
-    const summary = await extractSafeZipBuffer(buffer, allowedCategories, {
+    const summary = await extractSafeZipFromBlob(file, allowedCategories, {
+      availableStorageBytes,
       onProgress: (info) => {
         self.postMessage({
           id,
@@ -34,27 +49,29 @@ self.onmessage = async (event: MessageEvent<ZipWorkerRequest>) => {
           done: info.done,
           total: info.total,
           currentName: info.currentName,
+          bytesDone: info.bytesDone,
+          bytesTotal: info.bytesTotal,
         } satisfies ZipWorkerMessage);
       },
+      onFile: (extracted) => {
+        const ab =
+          extracted.data.byteOffset === 0 && extracted.data.byteLength === extracted.data.buffer.byteLength
+            ? (extracted.data.buffer as ArrayBuffer)
+            : extracted.data.slice().buffer;
+        const msg: ZipWorkerMessage = {
+          id,
+          type: 'file',
+          name: extracted.name,
+          relPath: extracted.relPath,
+          mimeType: extracted.mimeType,
+          buffer: ab,
+        };
+        (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg, [ab]);
+      },
     });
-    const transfers: Transferable[] = [];
-    const outFiles = summary.files.map((f) => {
-      const ab =
-        f.data.byteOffset === 0 && f.data.byteLength === f.data.buffer.byteLength
-          ? (f.data.buffer as ArrayBuffer)
-          : f.data.slice().buffer;
-      transfers.push(ab);
-      return {
-        name: f.name,
-        relPath: f.relPath,
-        mimeType: f.mimeType,
-        buffer: ab,
-      };
-    });
-    const msg: ZipWorkerMessage = {
+    const doneMsg: ZipWorkerMessage = {
       id,
       type: 'done',
-      files: outFiles,
       totalEntries: summary.totalEntries,
       supportedCount: summary.supportedCount,
       skippedUnsupported: summary.skippedUnsupported,
@@ -62,8 +79,11 @@ self.onmessage = async (event: MessageEvent<ZipWorkerRequest>) => {
       skippedSystem: summary.skippedSystem,
       unsafeReasons: summary.unsafeReasons,
       unsupportedSample: summary.unsupportedSample,
+      isZip64: summary.isZip64,
+      totalUncompressedBytes: summary.totalUncompressedBytes,
+      archiveBytes: summary.archiveBytes,
     };
-    (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg, transfers);
+    self.postMessage(doneMsg);
   } catch (err) {
     self.postMessage({
       id,

@@ -2,13 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addPersonReference,
+  applyEmbeddingAdapter,
   BULK_ACTION_WEIGHT,
   createEmptyLearningState,
   evaluateModelAccuracy,
   PROVISIONAL_AUTO_THRESHOLD,
   purgeLearningForRunInState,
   recordFeedbackInState,
+  recordSafeUploadSignalsInState,
   SINGLE_ACTION_WEIGHT,
+  splitTrainHoldout,
   trainMatchScorer,
   wouldViolateCannotLink,
 } from './localLearner';
@@ -198,3 +201,80 @@ test('trainMatchScorer keeps active model and records rollback when candidate ac
     assert.equal(trained.history[0].status, 'rolled_back');
   }
 });
+
+test('applyEmbeddingAdapter scales 16 buckets and returns L2-normalized vector', () => {
+  const emb = Array.from({ length: 32 }, (_, i) => (i % 2 === 0 ? 0.5 : -0.25));
+  const scale = Array.from({ length: 16 }, (_, b) => (b === 0 ? 1.15 : 0.9));
+  const adapted = applyEmbeddingAdapter(emb, scale);
+  assert.equal(adapted.length, emb.length);
+  const norm = Math.sqrt(adapted.reduce((s, v) => s + v * v, 0));
+  assert.ok(Math.abs(norm - 1) < 1e-6, `Expected unit norm, got ${norm}`);
+  assert.notDeepEqual(adapted, emb);
+});
+
+test('splitTrainHoldout produces deterministic 80/20 split when >= 10 entries', () => {
+  let st = createEmptyLearningState();
+  for (let i = 0; i < 15; i++) {
+    st = recordFeedbackInState(st, {
+      action: i % 2 === 0 ? 'confirm' : 'reject',
+      label: i % 2 === 0 ? 1 : 0,
+      similarity: i % 2 === 0 ? 0.6 : 0.3,
+      personId: 'p1',
+    });
+  }
+  const { train, holdout } = splitTrainHoldout(st.feedback);
+  assert.equal(holdout.length, 3);
+  assert.equal(train.length, 12);
+});
+
+test('recordSafeUploadSignalsInState stores same-photo cannot-link pairs and high-confidence provisional refs only', () => {
+  let st = createEmptyLearningState();
+  const emb = Array.from({ length: 16 }, (_, i) => (i === 0 ? 1 : 0));
+  st = recordSafeUploadSignalsInState(st, {
+    samePhotoFaceKeys: ['photo1_f0', 'photo1_f1', 'photo1_f2'],
+    sourceRunId: 'run_1',
+    confidentMatches: [
+      { personId: 'p1', personName: 'Asha', embedding: emb, similarity: 0.85 },
+      { personId: 'p2', personName: 'Ravi', embedding: emb, similarity: 0.45 },
+    ],
+  });
+  assert.equal(wouldViolateCannotLink(st, ['photo1_f0'], ['photo1_f1']), true);
+  assert.equal(wouldViolateCannotLink(st, ['photo1_f1'], ['photo1_f2']), true);
+  assert.equal(wouldViolateCannotLink(st, ['photo1_f0'], ['photo1_f2']), true);
+  assert.equal(st.people['p1'].references.length, 1);
+  assert.equal(st.people['p1'].references[0].provisional, true);
+  assert.equal(st.people['p2'], undefined);
+});
+
+test('trainMatchScorer strictly rolls back on tie or regression after initial fit', () => {
+  let st = createEmptyLearningState();
+  st.model = {
+    ...st.model,
+    version: 2,
+    pairCount: 12,
+    weights: [12, 0, 0, 0],
+    bias: -6,
+    evalScore: 1,
+    holdoutScore: 1,
+  };
+  for (let i = 0; i < 6; i++) {
+    st = recordFeedbackInState(st, {
+      action: 'confirm',
+      label: 1,
+      similarity: 0.7 + i * 0.02,
+      personId: 'p1',
+    });
+    st = recordFeedbackInState(st, {
+      action: 'reject',
+      label: 0,
+      similarity: 0.2 + i * 0.02,
+      personId: 'p1',
+    });
+  }
+  const trained = trainMatchScorer(st);
+  // Previous model already gets 100% on holdout, so candidate cannot strictly beat it.
+  assert.equal(trained.model.version, 2);
+  assert.equal(trained.model.rolledBackFrom, 3);
+  assert.equal(trained.history[0].status, 'rolled_back');
+});
+
