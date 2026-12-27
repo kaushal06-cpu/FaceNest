@@ -11,7 +11,6 @@ import {
   RotateCcw,
   Search,
   Sparkles,
-  Trash2,
   Users,
 } from 'lucide-react';
 import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
@@ -51,7 +50,6 @@ import {
   computeBestShots,
   computeTogetherAlbums,
   computeVideoTimelines,
-  findBlurryPhotosInResult,
   hydrateClusterPhotoPaths,
   matchSelfieEmbedding,
   type BrowserBestShot,
@@ -59,6 +57,7 @@ import {
   type BrowserTogetherAlbum,
   type SelfieSearchMatch,
 } from '../utils/scrfdMath';
+import { FindBlurPanel } from './FindBlurPanel';
 
 interface ExtrasViewProps {
   health: BackendHealth | null;
@@ -104,7 +103,6 @@ export function ExtrasView({
   const dupPreviewUrlsRef = useRef<string[]>([]);
   const [dupScanError, setDupScanError] = useState<string | null>(null);
   const [blurThreshold, setBlurThreshold] = useState(75);
-  const [blurry, setBlurry] = useState<Array<{ photo_path: string; blur_score: number }>>([]);
   const [hiddenBlurrySnapshot, setHiddenBlurrySnapshot] = useState<EngineImportResult | null>(null);
 
   const [pdfFiles, setPdfFiles] = useState<File[]>([]);
@@ -239,7 +237,6 @@ export function ExtrasView({
       setSelfieMatchedPeople([]);
       setSelfieNaturalDims({});
       setBestShots([]);
-      setBlurry([]);
       setHiddenBlurrySnapshot(null);
       setTogetherAlbums([]);
       setTimelines([]);
@@ -600,33 +597,23 @@ export function ExtrasView({
     setNotice('Downloaded duplicate report JSON.');
   };
 
-  const handleFindBlurry = () => {
-    if (!activeResult) return;
-    const found = findBlurryPhotosInResult(activeResult, blurThreshold);
-    setBlurry(found);
-    setNotice(
-      found.length > 0
-        ? `Found ${found.length} blurry photo(s) below sharpness ${blurThreshold}.`
-        : `No blurry photos found below sharpness ${blurThreshold}.`
-    );
-  };
-
-  const handleExcludeBlurryFromRun = () => {
-    if (!activeBrowserRun || blurry.length === 0) return;
+  const handleExcludeSelectedBlurry = (photoPaths: string[]) => {
+    if (!activeBrowserRun || photoPaths.length === 0) return;
     setHiddenBlurrySnapshot(activeBrowserRun.result);
-    const dropSet = new Set(blurry.map((b) => b.photo_path));
+    const dropSet = new Set(photoPaths);
     const filteredFaces = (activeBrowserRun.result.all_faces ?? []).filter((f) => !dropSet.has(f.photo_path));
     const keptFaceIds = new Set(filteredFaces.map((f) => f.face_id));
     const nextClusters = activeBrowserRun.result.clusters
       .map((c) => ({ ...c, face_ids: c.face_ids.filter((id) => keptFaceIds.has(id)) }))
       .filter((c) => c.face_ids.length > 0);
-    persistBrowserMutation('Exclude blurry photos', {
+    const nextNoFace = (activeBrowserRun.result.no_face_paths ?? []).filter((p) => !dropSet.has(p));
+    persistBrowserMutation(`Exclude ${photoPaths.length} blurry photo(s)`, {
       ...activeBrowserRun.result,
       all_faces: filteredFaces,
       clusters: nextClusters,
+      no_face_paths: nextNoFace,
     });
-    setNotice(`Excluded ${blurry.length} blurry photo(s) from this run view (originals untouched).`);
-    setBlurry([]);
+    setNotice(`Excluded ${photoPaths.length} selected blurry photo(s) from this run view (originals untouched).`);
   };
 
   const handleRestoreBlurry = () => {
@@ -1094,11 +1081,11 @@ export function ExtrasView({
           )}
         </section>
 
-        {/* Duplicate & Blur Finder */}
+        {/* Duplicate Finder */}
         <section className="fn-card p-6 space-y-4">
           <div className="flex items-center gap-2">
             <Copy className="w-4 h-4 text-[var(--fn-accent)]" />
-            <h2 className="fn-serif text-2xl font-medium">Duplicate &amp; blur finder</h2>
+            <h2 className="fn-serif text-2xl font-medium">Duplicate finder</h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {savedRuns.length > 0 && (
@@ -1149,26 +1136,6 @@ export function ExtrasView({
           {dupScanNote && (
             <p className="text-[11px] text-[var(--fn-muted)] leading-relaxed">{dupScanNote}</p>
           )}
-          <div className="flex flex-wrap items-center gap-2 text-xs pt-1">
-            <span className="text-[var(--fn-muted)]">Blur &lt;</span>
-            <input
-              type="number"
-              value={blurThreshold}
-              onChange={(e) => setBlurThreshold(Number(e.target.value))}
-              className="w-16 bg-[var(--fn-bg)] border border-[var(--fn-border)] px-2 py-1.5 text-xs tabular-nums"
-            />
-            <button
-              type="button"
-              disabled={!hasActiveFaces}
-              onClick={handleFindBlurry}
-              className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
-            >
-              Find blurry
-            </button>
-            {!hasActiveFaces && (
-              <span className="text-[11px] text-[var(--fn-muted)]">{noRunReason}</span>
-            )}
-          </div>
 
           {dupCountScanned > 0 && (
             <div className="space-y-3 text-xs border-t border-[var(--fn-border)] pt-3">
@@ -1225,24 +1192,21 @@ export function ExtrasView({
               )}
             </div>
           )}
-
-          {blurry.length > 0 && (
-            <div className="space-y-2 text-xs border-t border-[var(--fn-border)] pt-3">
-              <div className="flex items-center justify-between">
-                <span className="font-medium">{blurry.length} blurry photo(s)</span>
-                {activeBrowserRun && (
-                  <button
-                    type="button"
-                    onClick={handleExcludeBlurryFromRun}
-                    className="text-[var(--fn-accent)] inline-flex items-center gap-1 font-medium cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" /> Exclude from run view
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
         </section>
+
+        {/* Find Blurry Photos (whole-photo + face sharpness, grid, full-screen, slider, Select All) */}
+        <FindBlurPanel
+          activeResult={activeResult}
+          activeBrowserRun={activeBrowserRun}
+          blurThreshold={blurThreshold}
+          onBlurThresholdChange={setBlurThreshold}
+          resolveThumbUrl={resolveThumbUrl}
+          onExcludeSelectedFromRun={handleExcludeSelectedBlurry}
+          canRestoreBlurry={Boolean(hiddenBlurrySnapshot && activeBrowserRun)}
+          onRestoreBlurry={handleRestoreBlurry}
+          onNotice={setNotice}
+          onError={setError}
+        />
 
         {/* Best Shots & Contact Sheet PDF */}
         <section className="fn-card p-6 space-y-4">

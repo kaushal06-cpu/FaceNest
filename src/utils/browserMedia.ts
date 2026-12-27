@@ -5,6 +5,8 @@
  * slideshow WebM recording, and ZIP downloads — completely offline in the browser.
  */
 
+import { computeLaplacianVariance } from '../engine/facenestEngine';
+
 const IMAGE_EXT = /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i;
 const VIDEO_EXT = /\.(mp4|mov|avi|mkv|webm|m4v|3gp)$/i;
 const AUDIO_EXT = /\.(mp3|wav|m4a|aac|flac|ogg)$/i;
@@ -196,6 +198,58 @@ export async function findBrowserDuplicates(files: File[]): Promise<BrowserDupli
     }
   }
   return groups;
+}
+
+// ---------------------------------------------------------------------------
+// Whole-photo blur measurement (Laplacian variance, memory-safe for phones)
+// ---------------------------------------------------------------------------
+
+export async function measureWholePhotoBlurScore(
+  blob: Blob,
+  maxEdge = 320
+): Promise<number> {
+  const canvas = document.createElement('canvas');
+  const drawScaled = (src: CanvasImageSource, natW: number, natH: number): number => {
+    if (natW <= 0 || natH <= 0) return 0;
+    const scale = Math.min(1, maxEdge / Math.max(natW, natH));
+    const w = Math.max(3, Math.round(natW * scale));
+    const h = Math.max(3, Math.round(natH * scale));
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return 0;
+    ctx.drawImage(src, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    return computeLaplacianVariance(imgData.data, w, h);
+  };
+
+  try {
+    if (typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() =>
+        createImageBitmap(blob)
+      );
+      try {
+        return drawScaled(bmp, bmp.width, bmp.height);
+      } finally {
+        bmp.close();
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Could not decode image.'));
+        el.src = url;
+      });
+      return drawScaled(img, img.naturalWidth, img.naturalHeight);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 // ---------------------------------------------------------------------------

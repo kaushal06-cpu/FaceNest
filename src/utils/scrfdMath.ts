@@ -733,6 +733,59 @@ export function findBlurryPhotosInResult(
   return out.sort((a, b) => a.blur_score - b.blur_score);
 }
 
+export interface BlurryPhotoItem {
+  photo_path: string;
+  blur_score: number;
+  face_blur_score: number | null;
+  whole_blur_score: number | null;
+  has_face: boolean;
+  basis: 'face' | 'whole-photo';
+}
+
+/**
+ * Combines per-face sharpness scores with whole-photo Laplacian variance scores
+ * so photos with NO detected face are included, while sharp portraits with
+ * shallow depth-of-field (bokeh background) are judged by their face sharpness.
+ */
+export function findBlurryPhotosWithWholeScores(
+  allPhotoPaths: string[],
+  result: EngineImportResult | null,
+  wholeScores: ReadonlyMap<string, number>,
+  blurThreshold = 75
+): BlurryPhotoItem[] {
+  const minFaceByPhoto = new Map<string, number>();
+  for (const f of result?.all_faces ?? []) {
+    const prev = minFaceByPhoto.get(f.photo_path);
+    if (prev === undefined || f.blur_score < prev) {
+      minFaceByPhoto.set(f.photo_path, f.blur_score);
+    }
+  }
+
+  const uniquePaths = new Set<string>(allPhotoPaths);
+  for (const p of minFaceByPhoto.keys()) uniquePaths.add(p);
+  for (const p of wholeScores.keys()) uniquePaths.add(p);
+
+  const out: BlurryPhotoItem[] = [];
+  for (const photo_path of uniquePaths) {
+    const faceScore = minFaceByPhoto.get(photo_path);
+    const wholeScore = wholeScores.get(photo_path);
+    const hasFace = faceScore !== undefined;
+    const score = hasFace ? faceScore : wholeScore;
+    if (score === undefined || !Number.isFinite(score)) continue;
+    if (score < blurThreshold) {
+      out.push({
+        photo_path,
+        blur_score: score,
+        face_blur_score: hasFace ? faceScore : null,
+        whole_blur_score: wholeScore !== undefined && Number.isFinite(wholeScore) ? wholeScore : null,
+        has_face: hasFace,
+        basis: hasFace ? 'face' : 'whole-photo',
+      });
+    }
+  }
+  return out.sort((a, b) => a.blur_score - b.blur_score);
+}
+
 /** Ensures clusters always have populated deduplicated photo_paths and photo_count. */
 export function hydrateClusterPhotoPaths(
   clusters: EnginePersonCluster[],

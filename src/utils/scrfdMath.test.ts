@@ -14,6 +14,7 @@ import {
   estimateVideoExtraction,
   estimateVideoFrameCount,
   findBlurryPhotosInResult,
+  findBlurryPhotosWithWholeScores,
   formatDuration,
   generateCrowdTiles,
   groupUnreadableFiles,
@@ -754,6 +755,75 @@ test('matchSelfieEmbedding matches against every face in a group photo and retur
   assert.ok(out.matches[0].similarity > 0.98);
   assert.equal(out.matches[1].photo_path, 'solo.jpg');
   assert.equal(out.matches[1].total_faces_in_photo, 1);
+});
+
+test('findBlurryPhotosWithWholeScores includes photos with no detected face and protects sharp bokeh portraits', () => {
+  const result: EngineImportResult = {
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 4,
+    clusters: [],
+    all_faces: [
+      // Sharp portrait with dreamy bokeh background (whole photo blurry, face sharp)
+      {
+        face_id: 'f_bokeh',
+        photo_path: 'portrait_bokeh.jpg',
+        det_score: 0.96,
+        blur_score: 185,
+        face_size_px: 140,
+        embedding: [1, 0, 0],
+      },
+      // Blurry face photo
+      {
+        face_id: 'f_blur',
+        photo_path: 'face_blur.jpg',
+        det_score: 0.85,
+        blur_score: 28,
+        face_size_px: 100,
+        embedding: [0, 1, 0],
+      },
+    ],
+    review_faces: [],
+    no_face_paths: ['landscape_blur.jpg', 'landscape_sharp.jpg'],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+
+  const wholeScores = new Map<string, number>([
+    ['portrait_bokeh.jpg', 32],
+    ['face_blur.jpg', 40],
+    ['landscape_blur.jpg', 18.5],
+    ['landscape_sharp.jpg', 210],
+  ]);
+
+  const found = findBlurryPhotosWithWholeScores(
+    ['portrait_bokeh.jpg', 'face_blur.jpg', 'landscape_blur.jpg', 'landscape_sharp.jpg'],
+    result,
+    wholeScores,
+    75
+  );
+
+  assert.equal(found.length, 2);
+  assert.equal(found[0].photo_path, 'landscape_blur.jpg');
+  assert.equal(found[0].has_face, false);
+  assert.equal(found[0].basis, 'whole-photo');
+  assert.equal(found[0].blur_score, 18.5);
+  assert.equal(found[1].photo_path, 'face_blur.jpg');
+  assert.equal(found[1].has_face, true);
+  assert.equal(found[1].basis, 'face');
+  assert.equal(found[1].blur_score, 28);
+  assert.equal(found[1].whole_blur_score, 40);
+
+  // Lowering sensitivity threshold to 25 leaves only the very blurry no-face photo
+  const strict = findBlurryPhotosWithWholeScores(
+    ['portrait_bokeh.jpg', 'face_blur.jpg', 'landscape_blur.jpg', 'landscape_sharp.jpg'],
+    result,
+    wholeScores,
+    25
+  );
+  assert.equal(strict.length, 1);
+  assert.equal(strict[0].photo_path, 'landscape_blur.jpg');
 });
 
 
