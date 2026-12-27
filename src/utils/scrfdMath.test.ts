@@ -403,6 +403,59 @@ test('matchSelfieEmbedding matches all_faces and falls back to cluster centroids
   assert.equal(fb.matchedClusters[0].cluster_id, 'c2');
 });
 
+test('matchSelfieEmbedding ignores mixed-cluster centroids when all_faces exists and never steals labels in group photos', () => {
+  const mixed: EngineImportResult = {
+    run_id: 'r_mixed',
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.45,
+    total_images_scanned: 2,
+    clusters: [
+      {
+        cluster_id: 'mixed1',
+        name: 'Person 2',
+        is_named: false,
+        face_ids: ['f_man'],
+        photo_paths: ['group.jpg', 'man.jpg'],
+        // Mixed centroid deliberately close to the query [0.7, 0.7, 0]
+        centroid: [0.71, 0.71, 0],
+      },
+    ],
+    all_faces: [
+      // Individual faces are far from [0.71, 0.71, 0] — mixed cluster centroid must NOT pull them in
+      { face_id: 'f_man', photo_path: 'group.jpg', det_score: 0.9, blur_score: 100, face_size_px: 90, embedding: [1, 0, 0] },
+      { face_id: 'f_review_match', photo_path: 'group.jpg', det_score: 0.85, blur_score: 90, face_size_px: 80, embedding: [0, 0, 1] },
+    ],
+    review_faces: [
+      { face_id: 'f_review_match', photo_path: 'group.jpg', det_score: 0.85, blur_score: 90, face_size_px: 80, embedding: [0, 0, 1] },
+    ],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+
+  // Query close to the bogus mixed centroid [0.71, 0.71, 0], but far from both individual faces
+  const centroidPolluted = matchSelfieEmbedding([0.71, 0.71, 0], mixed, 0.75);
+  assert.equal(centroidPolluted.usedFallback, false);
+  assert.equal(centroidPolluted.matches.length, 0);
+  assert.equal(centroidPolluted.matchedClusters.length, 0);
+
+  // Query matches the unclustered Review face inside group.jpg — must find it WITHOUT labeling it "Person 2"
+  const reviewHit = matchSelfieEmbedding([0, 0, 1], mixed, 0.34);
+  assert.equal(reviewHit.matches.length, 1);
+  assert.equal(reviewHit.matches[0].photo_path, 'group.jpg');
+  assert.equal(reviewHit.matches[0].matched_face_id, 'f_review_match');
+  assert.equal(reviewHit.matches[0].person_name, undefined);
+  assert.equal(reviewHit.matches[0].cluster_id, undefined);
+  assert.equal(reviewHit.matches[0].tier, 'confident');
+  assert.equal(reviewHit.matchedClusters.length, 0);
+
+  // Lower similarity match lands in possible tier
+  const possibleHit = matchSelfieEmbedding([0, 0.92, 0.39], mixed, 0.34);
+  assert.equal(possibleHit.matches.length, 1);
+  assert.equal(possibleHit.matches[0].tier, 'possible');
+});
+
 test('rename, merge, split and clusterByAverageLink behave accurately and keep order independence', () => {
   const mkRes = (): EngineImportResult => ({
     run_id: 'r2',

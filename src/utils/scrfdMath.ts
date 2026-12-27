@@ -903,6 +903,7 @@ export interface SelfieSearchMatch {
   person_name?: string;
   cluster_id?: string;
   source: 'face' | 'centroid';
+  tier?: 'confident' | 'possible';
   matched_face_id?: string;
   bbox?: number[];
   bbox_norm?: [number, number, number, number];
@@ -928,34 +929,21 @@ function dotCosine(a: number[], b: number[]): number {
 
 /**
  * Matches a selfie embedding against all stored faces in a run, falling back
- * to cluster centroids if individual face embeddings are unavailable (e.g. cloud-restored runs).
+ * to cluster centroids only if individual face embeddings are unavailable
+ * (e.g. cloud-restored runs with empty all_faces).
  */
 export function matchSelfieEmbedding(
   queryEmb: number[],
   result: EngineImportResult,
   threshold = 0.45
 ): { matches: SelfieSearchMatch[]; matchedClusters: Array<{ cluster_id: string; name: string; similarity: number }>; usedFallback: boolean } {
-  const photoToCluster = new Map<string, EnginePersonCluster>();
   const faceToCluster = new Map<string, EnginePersonCluster>();
   for (const c of result.clusters) {
     for (const fid of c.face_ids) faceToCluster.set(fid, c);
-    for (const p of c.photo_paths ?? []) {
-      if (!photoToCluster.has(p)) photoToCluster.set(p, c);
-    }
   }
 
+  const confidentCutoff = Math.min(0.85, Math.max(threshold + 0.08, 0.45));
   const matchedClustersMap = new Map<string, { cluster_id: string; name: string; similarity: number }>();
-  for (const c of result.clusters) {
-    if (!c.centroid || c.centroid.length === 0) continue;
-    const sim = dotCosine(queryEmb, c.centroid);
-    if (sim >= threshold) {
-      matchedClustersMap.set(c.cluster_id, {
-        cluster_id: c.cluster_id,
-        name: c.name,
-        similarity: sim,
-      });
-    }
-  }
 
   const allFaces = result.all_faces ?? [];
   if (allFaces.length > 0) {
@@ -968,7 +956,9 @@ export function matchSelfieEmbedding(
       if (!f.embedding || f.embedding.length === 0) continue;
       const sim = dotCosine(queryEmb, f.embedding);
       if (sim < threshold) continue;
-      const cluster = faceToCluster.get(f.face_id) ?? photoToCluster.get(f.photo_path);
+      // Only attribute a cluster when THIS exact face_id belongs to that cluster;
+      // never borrow another person's label from the same photo (protects Review & group faces).
+      const cluster = faceToCluster.get(f.face_id);
       const prev = bestByPhoto.get(f.photo_path);
       if (!prev || sim > prev.similarity) {
         bestByPhoto.set(f.photo_path, {
@@ -977,6 +967,7 @@ export function matchSelfieEmbedding(
           person_name: cluster?.name,
           cluster_id: cluster?.cluster_id,
           source: 'face',
+          tier: sim >= confidentCutoff ? 'confident' : 'possible',
           matched_face_id: f.face_id,
           bbox: f.bbox ? [...f.bbox] : undefined,
           bbox_norm: f.bbox_norm ? [...f.bbox_norm] as [number, number, number, number] : undefined,
@@ -1004,6 +995,17 @@ export function matchSelfieEmbedding(
   }
 
   // Fallback for runs that only have cluster centroids (no per-face embeddings)
+  for (const c of result.clusters) {
+    if (!c.centroid || c.centroid.length === 0) continue;
+    const sim = dotCosine(queryEmb, c.centroid);
+    if (sim >= threshold) {
+      matchedClustersMap.set(c.cluster_id, {
+        cluster_id: c.cluster_id,
+        name: c.name,
+        similarity: sim,
+      });
+    }
+  }
   const fallbackByPhoto = new Map<string, SelfieSearchMatch>();
   for (const c of result.clusters) {
     const cm = matchedClustersMap.get(c.cluster_id);
@@ -1018,6 +1020,7 @@ export function matchSelfieEmbedding(
           person_name: c.name,
           cluster_id: c.cluster_id,
           source: 'centroid',
+          tier: cm.similarity >= confidentCutoff ? 'confident' : 'possible',
         });
       }
     }

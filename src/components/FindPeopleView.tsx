@@ -70,6 +70,7 @@ import { renderPdfToPages } from '../utils/pdfRender';
 import { makeFaceCropDataUrl, normalizeBbox } from '../utils/previewUtils';
 import {
   getDraftRecord,
+  makePreviewThumbnailBlob,
   makeThumbnailDataUrl,
   saveDraftRecord,
   saveMediaHistoryEntry,
@@ -304,6 +305,11 @@ export function FindPeopleView({
   const [sourcePreviewUrls, setSourcePreviewUrls] = useState<Map<string, string>>(
     () => new Map()
   );
+  const [fallbackPreviewUrls, setFallbackPreviewUrls] = useState<Map<string, string>>(
+    () => new Map()
+  );
+  const [failedPreviewIds, setFailedPreviewIds] = useState<Set<string>>(() => new Set());
+  const previewRecoveryInFlightRef = useRef<Set<string>>(new Set());
   const sourceBlobsRef = useRef<Map<string, Blob>>(new Map());
   const videoFilesRef = useRef<Map<string, File>>(new Map());
   const previewUrlsToRevokeRef = useRef<string[]>([]);
@@ -1048,12 +1054,118 @@ export function FindPeopleView({
     setLiveScanPreview(null);
   };
 
+  const resolveResultPreviewUrl = (
+    sourceId: string,
+    historyFallbackUrl?: string
+  ): string | undefined => {
+    const recovered = fallbackPreviewUrls.get(sourceId);
+    if (recovered) return recovered;
+    if (failedPreviewIds.has(sourceId)) return undefined;
+    return sourcePreviewUrls.get(sourceId) || historyFallbackUrl;
+  };
+
+  const handlePreviewDecodeError = (
+    sourceId: string,
+    fileName: string,
+    failedUrl: string,
+    historyFallbackUrl?: string
+  ) => {
+    if (previewRecoveryInFlightRef.current.has(sourceId)) return;
+    if (fallbackPreviewUrls.get(sourceId) === failedUrl && failedUrl !== historyFallbackUrl) {
+      if (historyFallbackUrl && historyFallbackUrl !== failedUrl) {
+        setFallbackPreviewUrls((prev) => {
+          const next = new Map(prev);
+          next.set(sourceId, historyFallbackUrl);
+          return next;
+        });
+        return;
+      }
+      setFailedPreviewIds((prev) => {
+        const next = new Set(prev);
+        next.add(sourceId);
+        return next;
+      });
+      return;
+    }
+
+    const rawBlob = sourceBlobsRef.current.get(sourceId);
+    if (rawBlob) {
+      previewRecoveryInFlightRef.current.add(sourceId);
+      void makePreviewThumbnailBlob(rawBlob, fileName, 960, 0.82)
+        .then((res) => {
+          if (res.blob && res.blob.size > 0) {
+            const safeUrl = URL.createObjectURL(res.blob);
+            previewUrlsToRevokeRef.current.push(safeUrl);
+            setFallbackPreviewUrls((prev) => {
+              const next = new Map(prev);
+              next.set(sourceId, safeUrl);
+              return next;
+            });
+            return;
+          }
+          if (historyFallbackUrl && historyFallbackUrl !== failedUrl) {
+            setFallbackPreviewUrls((prev) => {
+              const next = new Map(prev);
+              next.set(sourceId, historyFallbackUrl);
+              return next;
+            });
+            return;
+          }
+          setFailedPreviewIds((prev) => {
+            const next = new Set(prev);
+            next.add(sourceId);
+            return next;
+          });
+        })
+        .catch(() => {
+          if (historyFallbackUrl && historyFallbackUrl !== failedUrl) {
+            setFallbackPreviewUrls((prev) => {
+              const next = new Map(prev);
+              next.set(sourceId, historyFallbackUrl);
+              return next;
+            });
+            return;
+          }
+          setFailedPreviewIds((prev) => {
+            const next = new Set(prev);
+            next.add(sourceId);
+            return next;
+          });
+        })
+        .finally(() => {
+          previewRecoveryInFlightRef.current.delete(sourceId);
+        });
+      return;
+    }
+
+    if (historyFallbackUrl && historyFallbackUrl !== failedUrl) {
+      setFallbackPreviewUrls((prev) => {
+        const next = new Map(prev);
+        next.set(sourceId, historyFallbackUrl);
+        return next;
+      });
+      return;
+    }
+
+    setFailedPreviewIds((prev) => {
+      const next = new Set(prev);
+      next.add(sourceId);
+      return next;
+    });
+  };
+
   const resetPreviousScanPreviews = () => {
     clearLivePreview();
     for (const url of sourcePreviewUrls.values()) {
       URL.revokeObjectURL(url);
     }
+    for (const url of fallbackPreviewUrls.values()) {
+      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    }
     setSourcePreviewUrls(new Map());
+    setFallbackPreviewUrls(new Map());
+    setFailedPreviewIds(new Set());
+    previewRecoveryInFlightRef.current.clear();
     sourceBlobsRef.current = new Map();
     videoFilesRef.current = new Map();
     setScannedSources([]);
@@ -1257,9 +1369,10 @@ export function FindPeopleView({
               previewDataUrl = historyThumbMemo.get(memoKey);
             } else {
               const srcBlob = nextBlobs.get(m.sourceItem.id);
-              if (srcBlob && historyThumbMemo.size < 160) {
+              if (srcBlob && historyThumbMemo.size < 500) {
                 try {
-                  const dataUrl = await makeThumbnailDataUrl(srcBlob, 140);
+                  const thumbEdge = historyThumbMemo.size < 160 ? 140 : 112;
+                  const dataUrl = await makeThumbnailDataUrl(srcBlob, thumbEdge);
                   if (dataUrl) {
                     previewDataUrl = dataUrl;
                     historyThumbMemo.set(memoKey, dataUrl);
@@ -3350,10 +3463,10 @@ export function FindPeopleView({
                   const historyFallback = lastHistoryEntry?.findPayload?.matches.find(
                     (hm) => hm.matchId === m.id || hm.sourceId === m.sourceItem.id
                   );
-                  const url =
-                    sourcePreviewUrls.get(m.sourceItem.id) ||
-                    historyFallback?.previewDataUrl ||
-                    historyFallback?.thumbDataUrl;
+                  const historyFallbackUrl =
+                    historyFallback?.previewDataUrl || historyFallback?.thumbDataUrl;
+                  const url = resolveResultPreviewUrl(m.sourceItem.id, historyFallbackUrl);
+                  const previewFailed = failedPreviewIds.has(m.sourceItem.id);
                   const sourceLabel =
                     m.sourceItem.sourceKind === 'pdf-page'
                       ? `PDF p.${m.sourceItem.pageNumber}`
@@ -3386,7 +3499,20 @@ export function FindPeopleView({
                       >
                         {url ? (
                           <div className="relative w-full">
-                            <img src={url} alt={m.sourceItem.fileName} className="w-full h-auto block" loading="eager" />
+                            <img
+                              src={url}
+                              alt={m.sourceItem.fileName}
+                              className="w-full h-auto block"
+                              loading="eager"
+                              onError={() =>
+                                handlePreviewDecodeError(
+                                  m.sourceItem.id,
+                                  m.sourceItem.fileName,
+                                  url,
+                                  historyFallbackUrl
+                                )
+                              }
+                            />
                             {showSquares &&
                               (matchesBySourceId.get(m.sourceItem.id) ?? [m]).map((sm) => {
                                 const pName = personNameMap.get(sm.personId) ?? 'Match';
@@ -3403,8 +3529,10 @@ export function FindPeopleView({
                               })}
                           </div>
                         ) : (
-                          <div className="aspect-[4/3] flex items-center justify-center text-xs text-[var(--fn-muted)]">
-                            No preview
+                          <div className="aspect-[4/3] px-3 flex items-center justify-center text-center text-[11px] text-[var(--fn-muted)]">
+                            {previewFailed
+                              ? 'Preview unavailable (file could not decode on this browser)'
+                              : 'Preview unavailable — re-select file to view full image'}
                           </div>
                         )}
                       </button>
@@ -3861,10 +3989,13 @@ export function FindPeopleView({
                 const lightboxHistoryFallback = lastHistoryEntry?.findPayload?.matches.find(
                   (hm) => hm.sourceId === lightboxMatch.sourceItem.id
                 );
-                const lightboxSrc =
-                  sourcePreviewUrls.get(lightboxMatch.sourceItem.id) ||
+                const lightboxHistoryUrl =
                   lightboxHistoryFallback?.previewDataUrl ||
                   lightboxHistoryFallback?.thumbDataUrl;
+                const lightboxSrc = resolveResultPreviewUrl(
+                  lightboxMatch.sourceItem.id,
+                  lightboxHistoryUrl
+                );
                 return lightboxSrc ? (
                 <div className="overflow-hidden bg-black/10 flex justify-center">
                   <div
@@ -3875,6 +4006,14 @@ export function FindPeopleView({
                       src={lightboxSrc}
                       alt={lightboxMatch.sourceItem.fileName}
                       className="max-h-[60vh] w-auto h-auto block"
+                      onError={() =>
+                        handlePreviewDecodeError(
+                          lightboxMatch.sourceItem.id,
+                          lightboxMatch.sourceItem.fileName,
+                          lightboxSrc,
+                          lightboxHistoryUrl
+                        )
+                      }
                     />
                     {showSquares &&
                       sourceMatches.map((sm) => {
@@ -3896,7 +4035,11 @@ export function FindPeopleView({
                       })}
                   </div>
                 </div>
-                ) : null;
+                ) : (
+                  <div className="aspect-[4/3] max-h-[45vh] bg-black/5 px-6 flex items-center justify-center text-center text-xs text-[var(--fn-muted)]">
+                    Preview unavailable for {lightboxMatch.sourceItem.fileName}. Re-select the original folder or photo to inspect it full size.
+                  </div>
+                );
               })()}
 
               {/* Selected face square actions: confirm, reject, rename */}

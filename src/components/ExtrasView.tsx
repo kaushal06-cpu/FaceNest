@@ -12,6 +12,7 @@ import {
   Search,
   Sparkles,
   Users,
+  X,
 } from 'lucide-react';
 import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
 import {
@@ -63,6 +64,7 @@ import { CUSTOM_AUDIO_CHANGED_EVENT } from '../utils/customAudioLibrary';
 import { listCustomAudioTracks, type CustomAudioTrackRecord } from '../utils/facenestDb';
 import { CustomAudioLibraryPanel } from './CustomAudioLibraryPanel';
 import { FindBlurPanel } from './FindBlurPanel';
+import { makeFaceCropDataUrl } from '../utils/previewUtils';
 
 interface ExtrasViewProps {
   health: BackendHealth | null;
@@ -97,6 +99,18 @@ export function ExtrasView({
     Array<{ cluster_id: string; name: string; similarity: number }>
   >([]);
   const [selfieNaturalDims, setSelfieNaturalDims] = useState<Record<string, { w: number; h: number }>>({});
+  const [selfieDetectedFaces, setSelfieDetectedFaces] = useState<
+    Array<{
+      embedding: number[];
+      cropUrl: string;
+      faceSizePx: number;
+      detScore: number;
+      bboxNorm?: [number, number, number, number];
+      provider: string;
+    }>
+  >([]);
+  const [selectedSelfieFaceIdx, setSelectedSelfieFaceIdx] = useState(0);
+  const [selfieLightboxMatch, setSelfieLightboxMatch] = useState<SelfieSearchMatch | null>(null);
   const draftLoadedRef = useRef(false);
 
   const [bestShots, setBestShots] = useState<BrowserBestShot[]>([]);
@@ -262,6 +276,9 @@ export function ExtrasView({
       setSelfieMatches([]);
       setSelfieMatchedPeople([]);
       setSelfieNaturalDims({});
+      setSelfieDetectedFaces([]);
+      setSelectedSelfieFaceIdx(0);
+      setSelfieLightboxMatch(null);
       setBestShots([]);
       setHiddenBlurrySnapshot(null);
       setTogetherAlbums([]);
@@ -362,6 +379,28 @@ export function ExtrasView({
     });
   };
 
+  const runMatchForDetectedSelfie = (
+    faces: Array<{ embedding: number[]; provider: string }>,
+    faceIdx: number,
+    threshold: number
+  ) => {
+    if (!activeResult || faces.length === 0) return;
+    const clampedIdx = Math.max(0, Math.min(faces.length - 1, faceIdx));
+    const chosen = faces[clampedIdx];
+    const matched = matchSelfieEmbedding(chosen.embedding, activeResult, threshold);
+    setSelfieMatches(matched.matches);
+    setSelfieMatchedPeople(matched.matchedClusters);
+    const multiFaceNote =
+      faces.length > 1
+        ? ` (Showing face ${clampedIdx + 1} of ${faces.length} — tap another face thumbnail above to switch.)`
+        : '';
+    setNotice(
+      matched.usedFallback
+        ? `Searched ${clusters.length} person group(s) (summary match): found ${matched.matchedClusters.length} matching person(s) and ${matched.matches.length} photo(s).${multiFaceNote}`
+        : `Searched ${clusters.length} people (${indexedFaceCount} indexed faces) with ${chosen.provider}: found ${matched.matches.length} matching photo(s).${multiFaceNote}`
+    );
+  };
+
   const handleSelfiePicked = (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0] ?? null;
     e.currentTarget.value = '';
@@ -370,6 +409,9 @@ export function ExtrasView({
     setSelfieFile(f);
     setSelfieMatches([]);
     setSelfieMatchedPeople([]);
+    setSelfieDetectedFaces([]);
+    setSelectedSelfieFaceIdx(0);
+    setSelfieLightboxMatch(null);
     setNotice(
       canSearchSelfie
         ? `Selected selfie "${f.name}". Tap Search to find matching people & photos (${clusters.length} people indexed).`
@@ -386,31 +428,41 @@ export function ExtrasView({
       if (activeBrowserRun || canSearchSelfie) {
         const res = await analyzeSingleImageInBrowser(selfieFile, 640);
         if (res.faces.length === 0) {
+          setSelfieDetectedFaces([]);
           setError('No clear face was detected in that selfie. Try a brighter, front-facing photo.');
           return;
         }
-        const sortedFaces = [...res.faces].sort((a, b) => (b.face_size_px ?? 0) - (a.face_size_px ?? 0));
-        const queryEmb = sortedFaces[0].embedding;
-        const multiFaceNote =
-          sortedFaces.length > 1
-            ? ` (Found ${sortedFaces.length} faces in the selfie — matched the largest face.)`
-            : '';
-        const matched = matchSelfieEmbedding(queryEmb, activeResult, selfieThreshold);
-        setSelfieMatches(matched.matches);
-        setSelfieMatchedPeople(matched.matchedClusters);
-        setNotice(
-          matched.usedFallback
-            ? `Searched ${clusters.length} person group(s) (summary match): found ${matched.matchedClusters.length} matching person(s) and ${matched.matches.length} photo(s).${multiFaceNote}`
-            : `Searched ${clusters.length} people (${indexedFaceCount} indexed faces) with ${res.provider}: found ${matched.matches.length} matching photo(s).${multiFaceNote}`
+        // Prefer larger, non-edge faces first so a cut-off person at the image border isn't picked by default.
+        const sortedFaces = [...res.faces].sort((a, b) => {
+          const edgePenalty = (bn?: [number, number, number, number]) =>
+            bn && (bn[0] <= 0.015 || bn[2] >= 0.985 || bn[1] <= 0.015 || bn[3] >= 0.985) ? 0.65 : 1;
+          const scoreA = (a.face_size_px ?? 0) * edgePenalty(a.bbox_norm);
+          const scoreB = (b.face_size_px ?? 0) * edgePenalty(b.bbox_norm);
+          return scoreB - scoreA;
+        });
+        const detectedWithCrops = await Promise.all(
+          sortedFaces.slice(0, 8).map(async (f) => ({
+            embedding: f.embedding,
+            cropUrl: await makeFaceCropDataUrl(selfieFile, f.bbox_norm, 128, 0.8),
+            faceSizePx: Math.round(f.face_size_px ?? 0),
+            detScore: f.det_score ?? 0,
+            bboxNorm: f.bbox_norm,
+            provider: res.provider,
+          }))
         );
+        setSelfieDetectedFaces(detectedWithCrops);
+        setSelectedSelfieFaceIdx(0);
+        runMatchForDetectedSelfie(detectedWithCrops, 0, selfieThreshold);
       } else if (backendOnline && activeRunId) {
         const res = await backendApi.selfieSearch(activeRunId, selfieFile, selfieThreshold);
+        setSelfieDetectedFaces([]);
         setSelfieMatches(
           res.matches.map((m) => ({
             photo_path: m.photo_path,
             similarity: m.similarity,
             det_score: m.det_score,
             source: 'face',
+            tier: m.similarity >= Math.max(selfieThreshold + 0.08, 0.45) ? 'confident' : 'possible',
           }))
         );
         setSelfieMatchedPeople([]);
@@ -1059,7 +1111,13 @@ export function ExtrasView({
                 max={0.85}
                 step={0.01}
                 value={selfieThreshold}
-                onChange={(e) => setSelfieThreshold(Number(e.target.value))}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setSelfieThreshold(next);
+                  if (selfieDetectedFaces.length > 0) {
+                    runMatchForDetectedSelfie(selfieDetectedFaces, selectedSelfieFaceIdx, next);
+                  }
+                }}
                 className="w-24 fn-range"
               />
               <span className="tabular-nums">{selfieThreshold.toFixed(2)}</span>
@@ -1082,6 +1140,37 @@ export function ExtrasView({
                   : 'Search disabled: choose a selfie image above first.'}
             </p>
           )}
+          {selfieDetectedFaces.length > 1 && (
+            <div className="space-y-1.5 pt-1">
+              <p className="text-[11px] text-[var(--fn-muted)]">
+                Found {selfieDetectedFaces.length} faces in this photo — choose who to search:
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {selfieDetectedFaces.map((df, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() => {
+                      setSelectedSelfieFaceIdx(idx);
+                      runMatchForDetectedSelfie(selfieDetectedFaces, idx, selfieThreshold);
+                    }}
+                    className={`border p-1 flex items-center gap-1.5 text-[11px] cursor-pointer ${
+                      idx === selectedSelfieFaceIdx
+                        ? 'border-[var(--fn-accent)] bg-[var(--fn-accent)]/10 font-medium'
+                        : 'border-[var(--fn-border)] bg-[var(--fn-surface)] hover:border-[var(--fn-ink)]'
+                    }`}
+                  >
+                    {df.cropUrl ? (
+                      <img src={df.cropUrl} alt={`Face ${idx + 1}`} className="w-10 h-10 object-cover block" />
+                    ) : (
+                      <span className="w-10 h-10 flex items-center justify-center bg-black/5 text-[10px]">#{idx + 1}</span>
+                    )}
+                    <span className="pr-1 tabular-nums">Face {idx + 1}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {selfieMatchedPeople.length > 0 && (
             <div className="flex flex-wrap gap-1.5 pt-1 text-xs">
               {selfieMatchedPeople.map((p) => (
@@ -1094,79 +1183,111 @@ export function ExtrasView({
               ))}
             </div>
           )}
-          {selfieMatches.length > 0 && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 pt-2">
-              {selfieMatches.slice(0, 12).map((m) => {
-                const thumb = resolveThumbUrl(m.photo_path);
-                const nat = selfieNaturalDims[m.photo_path];
-                let boxStyle: { left: string; top: string; width: string; height: string } | null = null;
-                if (m.bbox_norm && m.bbox_norm.length === 4) {
-                  const [x1, y1, x2, y2] = m.bbox_norm;
-                  boxStyle = {
-                    left: `${Math.max(0, x1 * 100)}%`,
-                    top: `${Math.max(0, y1 * 100)}%`,
-                    width: `${Math.max(2, (x2 - x1) * 100)}%`,
-                    height: `${Math.max(2, (y2 - y1) * 100)}%`,
-                  };
-                } else if (m.bbox && m.bbox.length === 4 && nat && nat.w > 0 && nat.h > 0) {
-                  const [x1, y1, x2, y2] = m.bbox;
-                  boxStyle = {
-                    left: `${Math.max(0, (x1 / nat.w) * 100)}%`,
-                    top: `${Math.max(0, (y1 / nat.h) * 100)}%`,
-                    width: `${Math.max(2, ((x2 - x1) / nat.w) * 100)}%`,
-                    height: `${Math.max(2, ((y2 - y1) / nat.h) * 100)}%`,
-                  };
-                }
-                const totalFaces = m.total_faces_in_photo ?? 1;
-                return (
-                  <div key={`${m.photo_path}:${m.matched_face_id ?? ''}`} className="border border-[var(--fn-border)] p-1.5 bg-[var(--fn-surface)] space-y-1">
-                    {thumb ? (
-                      <div className="relative w-full aspect-square bg-black/5 overflow-hidden flex items-center justify-center">
-                        <div className="relative max-w-full max-h-full inline-flex items-center justify-center">
-                          <img
-                            decoding="async"
-                            src={thumb}
-                            alt={m.person_name || m.photo_path}
-                            onLoad={(e) => {
-                              const img = e.currentTarget;
-                              if (img.naturalWidth > 0 && img.naturalHeight > 0 && !selfieNaturalDims[m.photo_path]) {
-                                setSelfieNaturalDims((prev) => ({
-                                  ...prev,
-                                  [m.photo_path]: { w: img.naturalWidth, h: img.naturalHeight },
-                                }));
-                              }
-                            }}
-                            className="max-w-full max-h-full object-contain block"
+          {selfieMatches.length > 0 && (() => {
+            const confidentMatches = selfieMatches.filter((m) => m.tier !== 'possible');
+            const possibleMatches = selfieMatches.filter((m) => m.tier === 'possible');
+            const renderSelfieCard = (m: SelfieSearchMatch) => {
+              const thumb = resolveThumbUrl(m.photo_path);
+              const nat = selfieNaturalDims[m.photo_path];
+              let boxStyle: { left: string; top: string; width: string; height: string } | null = null;
+              if (m.bbox_norm && m.bbox_norm.length === 4) {
+                const [x1, y1, x2, y2] = m.bbox_norm;
+                boxStyle = {
+                  left: `${Math.max(0, x1 * 100)}%`,
+                  top: `${Math.max(0, y1 * 100)}%`,
+                  width: `${Math.max(2, (x2 - x1) * 100)}%`,
+                  height: `${Math.max(2, (y2 - y1) * 100)}%`,
+                };
+              } else if (m.bbox && m.bbox.length === 4 && nat && nat.w > 0 && nat.h > 0) {
+                const [x1, y1, x2, y2] = m.bbox;
+                boxStyle = {
+                  left: `${Math.max(0, (x1 / nat.w) * 100)}%`,
+                  top: `${Math.max(0, (y1 / nat.h) * 100)}%`,
+                  width: `${Math.max(2, ((x2 - x1) / nat.w) * 100)}%`,
+                  height: `${Math.max(2, ((y2 - y1) / nat.h) * 100)}%`,
+                };
+              }
+              const totalFaces = m.total_faces_in_photo ?? 1;
+              const label = m.person_name || 'Review / unclustered';
+              return (
+                <button
+                  key={`${m.photo_path}:${m.matched_face_id ?? ''}`}
+                  type="button"
+                  onClick={() => setSelfieLightboxMatch(m)}
+                  className={`border p-1.5 bg-[var(--fn-surface)] space-y-1 text-left cursor-pointer hover:border-[var(--fn-accent)] ${
+                    m.tier === 'possible' ? 'border-amber-500/60' : 'border-[var(--fn-border)]'
+                  }`}
+                >
+                  {thumb ? (
+                    <div className="relative w-full aspect-square bg-black/5 overflow-hidden flex items-center justify-center">
+                      <div className="relative max-w-full max-h-full inline-flex items-center justify-center">
+                        <img
+                          decoding="async"
+                          src={thumb}
+                          alt={label}
+                          onLoad={(e) => {
+                            const img = e.currentTarget;
+                            if (img.naturalWidth > 0 && img.naturalHeight > 0 && !selfieNaturalDims[m.photo_path]) {
+                              setSelfieNaturalDims((prev) => ({
+                                ...prev,
+                                [m.photo_path]: { w: img.naturalWidth, h: img.naturalHeight },
+                              }));
+                            }
+                          }}
+                          className="max-w-full max-h-full object-contain block"
+                        />
+                        {boxStyle && (
+                          <span
+                            aria-label="Matched face location"
+                            style={boxStyle}
+                            className="pointer-events-none absolute border-2 border-[var(--fn-accent)] shadow-[0_0_0_1px_rgba(255,255,255,0.85)]"
                           />
-                          {boxStyle && (
-                            <span
-                              aria-label="Matched face location"
-                              style={boxStyle}
-                              className="pointer-events-none absolute border-2 border-[var(--fn-accent)] shadow-[0_0_0_1px_rgba(255,255,255,0.85)]"
-                            />
-                          )}
-                        </div>
+                        )}
                       </div>
-                    ) : (
-                      <div className="aspect-square flex items-center justify-center p-1 text-[10px] text-[var(--fn-muted)] text-center break-all">
-                        {m.person_name || m.photo_path}
-                      </div>
-                    )}
-                    <div className="text-[10px] leading-tight text-center space-y-0.5">
-                      <p className="font-medium truncate tabular-nums">
-                        {m.person_name ? `${m.person_name} · ` : ''}{(m.similarity * 100).toFixed(0)}% match
+                    </div>
+                  ) : (
+                    <div className="aspect-square flex items-center justify-center p-1 text-[10px] text-[var(--fn-muted)] text-center break-all">
+                      {label}
+                    </div>
+                  )}
+                  <div className="text-[10px] leading-tight text-center space-y-0.5">
+                    <p className="font-medium truncate tabular-nums">
+                      {label} · {(m.similarity * 100).toFixed(0)}%
+                    </p>
+                    {totalFaces >= 2 && (
+                      <p className="text-[var(--fn-muted)] tabular-nums">
+                        Matched 1 of {totalFaces} faces
                       </p>
-                      {totalFaces >= 2 && (
-                        <p className="text-[var(--fn-muted)] tabular-nums">
-                          Matched 1 of {totalFaces} faces
-                        </p>
-                      )}
+                    )}
+                  </div>
+                </button>
+              );
+            };
+            return (
+              <div className="space-y-3 pt-2">
+                {confidentMatches.length > 0 && (
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-medium text-[var(--fn-ink)]">
+                      Confident ({confidentMatches.length})
+                    </p>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                      {confidentMatches.slice(0, 24).map(renderSelfieCard)}
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                )}
+                {possibleMatches.length > 0 && (
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      Possible ({possibleMatches.length})
+                    </p>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                      {possibleMatches.slice(0, 24).map(renderSelfieCard)}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </section>
 
         {/* Duplicate Finder */}
@@ -1816,6 +1937,83 @@ export function ExtrasView({
         {/* Custom Audio Library (up to 100 tracks saved on device) */}
         <CustomAudioLibraryPanel />
       </div>
+
+      {selfieLightboxMatch && (() => {
+        const thumb = resolveThumbUrl(selfieLightboxMatch.photo_path);
+        const nat = selfieNaturalDims[selfieLightboxMatch.photo_path];
+        let boxStyle: { left: string; top: string; width: string; height: string } | null = null;
+        if (selfieLightboxMatch.bbox_norm && selfieLightboxMatch.bbox_norm.length === 4) {
+          const [x1, y1, x2, y2] = selfieLightboxMatch.bbox_norm;
+          boxStyle = {
+            left: `${Math.max(0, x1 * 100)}%`,
+            top: `${Math.max(0, y1 * 100)}%`,
+            width: `${Math.max(2, (x2 - x1) * 100)}%`,
+            height: `${Math.max(2, (y2 - y1) * 100)}%`,
+          };
+        } else if (selfieLightboxMatch.bbox && selfieLightboxMatch.bbox.length === 4 && nat && nat.w > 0 && nat.h > 0) {
+          const [x1, y1, x2, y2] = selfieLightboxMatch.bbox;
+          boxStyle = {
+            left: `${Math.max(0, (x1 / nat.w) * 100)}%`,
+            top: `${Math.max(0, (y1 / nat.h) * 100)}%`,
+            width: `${Math.max(2, ((x2 - x1) / nat.w) * 100)}%`,
+            height: `${Math.max(2, ((y2 - y1) / nat.h) * 100)}%`,
+          };
+        }
+        const label = selfieLightboxMatch.person_name || 'Review / unclustered';
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+            onClick={() => setSelfieLightboxMatch(null)}
+          >
+            <div
+              className="bg-[var(--fn-bg)] border border-[var(--fn-border)] max-w-2xl w-full p-4 space-y-3"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0">
+                  <p className="font-medium truncate">
+                    {label} · {(selfieLightboxMatch.similarity * 100).toFixed(0)}% match
+                    {selfieLightboxMatch.tier === 'possible' ? ' (Possible)' : ' (Confident)'}
+                  </p>
+                  <p className="text-[11px] text-[var(--fn-muted)] truncate">
+                    {selfieLightboxMatch.photo_path}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelfieLightboxMatch(null)}
+                  className="p-1.5 border border-[var(--fn-border)] cursor-pointer shrink-0"
+                  aria-label="Close selfie match preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              {thumb ? (
+                <div className="bg-black/10 flex justify-center overflow-hidden">
+                  <div className="relative inline-block max-w-full">
+                    <img
+                      src={thumb}
+                      alt={label}
+                      className="max-h-[70vh] w-auto h-auto block"
+                    />
+                    {boxStyle && (
+                      <span
+                        aria-label="Matched face location"
+                        style={boxStyle}
+                        className="pointer-events-none absolute border-2 border-[var(--fn-accent)] shadow-[0_0_0_1px_rgba(255,255,255,0.9)]"
+                      />
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="aspect-[4/3] bg-black/5 flex items-center justify-center text-xs text-[var(--fn-muted)] px-4 text-center">
+                  Preview unavailable for {selfieLightboxMatch.photo_path}. Re-open or re-sort the photos to view full size.
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
