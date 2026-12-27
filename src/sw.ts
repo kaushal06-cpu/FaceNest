@@ -216,7 +216,9 @@ self.addEventListener('fetch', (event: FetchEvent) => {
                 // ignore
               }
               try {
-                const fresh = await fetch(request.url, { cache: 'reload' });
+                const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+                const retryUrl = `${request.url}${request.url.includes('?') ? '&' : '?'}fnretry=${nonce}`;
+                const fresh = await fetch(retryUrl, { cache: 'no-store' });
                 const freshCheck = await isValidAssetResponse(request.url, fresh);
                 if (freshCheck.ok) {
                   try {

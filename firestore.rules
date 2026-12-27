@@ -20,6 +20,10 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAppOwner() {
+      return isVerified() && request.auth.token.email == 'kaushaldabhi2005@gmail.com';
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -137,6 +141,105 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidActiveSeconds(m) {
+      return m is map &&
+        m.keys().hasAll(['sort', 'find', 'video', 'studio', 'history', 'extras', 'training']) &&
+        m.keys().hasOnly(['sort', 'find', 'video', 'studio', 'history', 'extras', 'training']) &&
+        m.sort is number && m.sort >= 0 && m.sort <= 86400 &&
+        m.find is number && m.find >= 0 && m.find <= 86400 &&
+        m.video is number && m.video >= 0 && m.video <= 86400 &&
+        m.studio is number && m.studio >= 0 && m.studio <= 86400 &&
+        m.history is number && m.history >= 0 && m.history <= 86400 &&
+        m.extras is number && m.extras >= 0 && m.extras <= 86400 &&
+        m.training is number && m.training >= 0 && m.training <= 86400;
+    }
+
+    function isValidUploads(u) {
+      return u is map &&
+        u.keys().hasAll(['imageCount', 'pdfCount', 'videoCount', 'zipCount', 'audioCount', 'totalBytes']) &&
+        u.keys().hasOnly(['imageCount', 'pdfCount', 'videoCount', 'zipCount', 'audioCount', 'totalBytes']) &&
+        u.imageCount is number && u.imageCount >= 0 && u.imageCount <= 100000 &&
+        u.pdfCount is number && u.pdfCount >= 0 && u.pdfCount <= 100000 &&
+        u.videoCount is number && u.videoCount >= 0 && u.videoCount <= 100000 &&
+        u.zipCount is number && u.zipCount >= 0 && u.zipCount <= 100000 &&
+        u.audioCount is number && u.audioCount >= 0 && u.audioCount <= 100000 &&
+        u.totalBytes is number && u.totalBytes >= 0 && u.totalBytes <= 1099511627776;
+    }
+
+    function isValidAnalyticsSession(data) {
+      return data.keys().hasAll([
+        'visitorId',
+        'ownerUid',
+        'isSignedIn',
+        'ipAddress',
+        'userAgentKind',
+        'featuresUsed',
+        'activeSeconds',
+        'uploads',
+        'totalUploadCount',
+        'visitedAt',
+        'lastActiveAt',
+        'expiresAt'
+      ]) &&
+      data.keys().hasOnly([
+        'visitorId',
+        'ownerUid',
+        'isSignedIn',
+        'ipAddress',
+        'userAgentKind',
+        'featuresUsed',
+        'activeSeconds',
+        'uploads',
+        'totalUploadCount',
+        'visitedAt',
+        'lastActiveAt',
+        'expiresAt'
+      ]) &&
+      data.visitorId is string && data.visitorId.size() >= 1 && data.visitorId.size() <= 64 &&
+      data.visitorId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerUid is string && data.ownerUid.size() <= 128 &&
+      data.isSignedIn is bool &&
+      ((data.isSignedIn == true && isSignedIn() && data.ownerUid == request.auth.uid) ||
+       (data.isSignedIn == false && data.ownerUid == '')) &&
+      data.ipAddress is string && data.ipAddress.size() <= 64 &&
+      data.userAgentKind is string &&
+      (data.userAgentKind == 'desktop' || data.userAgentKind == 'android' ||
+       data.userAgentKind == 'ios' || data.userAgentKind == 'other') &&
+      data.featuresUsed is list && data.featuresUsed.size() <= 16 &&
+      (data.featuresUsed.size() == 0 || (data.featuresUsed[0] is string && data.featuresUsed[0].size() <= 32)) &&
+      isValidActiveSeconds(data.activeSeconds) &&
+      isValidUploads(data.uploads) &&
+      data.totalUploadCount is number && data.totalUploadCount >= 0 && data.totalUploadCount <= 500000 &&
+      data.totalUploadCount == (
+        data.uploads.imageCount +
+        data.uploads.pdfCount +
+        data.uploads.videoCount +
+        data.uploads.zipCount +
+        data.uploads.audioCount
+      ) &&
+      data.visitedAt is timestamp &&
+      data.lastActiveAt is timestamp &&
+      data.expiresAt is timestamp;
+    }
+
+    function isValidAnalyticsConfig(data) {
+      return data.keys().hasAll(['retentionDays', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['retentionDays', 'updatedBy', 'updatedAt']) &&
+        data.retentionDays is number && data.retentionDays >= 7 && data.retentionDays <= 365 &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 160 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDeletionRequest(data) {
+      return data.keys().hasAll(['visitorId', 'ownerUid', 'requestedAt', 'status']) &&
+        data.keys().hasOnly(['visitorId', 'ownerUid', 'requestedAt', 'status']) &&
+        data.visitorId is string && data.visitorId.size() >= 1 && data.visitorId.size() <= 64 &&
+        data.visitorId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid is string && data.ownerUid == '' &&
+        data.status is string && data.status == 'pending' &&
+        data.requestedAt is timestamp;
+    }
+
     // Per-user opt-in cloud backups
     match /users/{userId}/backups/{backupId} {
       allow get: if isOwner(userId) && isValidId(userId) && isValidId(backupId);
@@ -189,6 +292,49 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sampleCount', 'embedding', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(personId);
+    }
+
+    // Consent-gated usage analytics sessions (NO photos, faces, embeddings, or file names).
+    // Readable only by verified app owner or the matching signed-in user (for self-deletion).
+    match /analyticsSessions/{sessionId} {
+      allow get: if isValidId(sessionId) &&
+        (isAppOwner() || (isSignedIn() && existing().ownerUid == request.auth.uid));
+      allow list: if isAppOwner() ||
+        (isSignedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isValidId(sessionId) &&
+        sessionId.matches('^sess_[a-zA-Z0-9_\\-]+$') &&
+        isValidAnalyticsSession(incoming()) &&
+        incoming().visitedAt == request.time &&
+        incoming().lastActiveAt == request.time;
+      allow update: if isValidId(sessionId) &&
+        isValidAnalyticsSession(incoming()) &&
+        incoming().visitedAt == existing().visitedAt &&
+        incoming().lastActiveAt == request.time &&
+        (
+          (incoming().ownerUid == existing().ownerUid && incoming().visitorId == existing().visitorId) ||
+          (existing().ownerUid == '' && isSignedIn() && incoming().ownerUid == request.auth.uid)
+        );
+      allow delete: if isValidId(sessionId) &&
+        (isAppOwner() || (isSignedIn() && existing().ownerUid == request.auth.uid));
+    }
+
+    // Analytics retention window (publicly readable so consent notice displays real value; owner-only write)
+    match /analyticsConfig/{configId} {
+      allow get: if configId == 'retention';
+      allow list: if isAppOwner();
+      allow create, update: if isAppOwner() && configId == 'retention' &&
+        isValidAnalyticsConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isAppOwner() && configId == 'retention';
+    }
+
+    // Anonymous visitor deletion requests (create-only for visitors; read/manage owner-only)
+    match /deletionRequests/{requestId} {
+      allow get, list, update, delete: if isAppOwner();
+      allow create: if isValidId(requestId) &&
+        requestId.matches('^del_[a-zA-Z0-9_\\-]+$') &&
+        isValidDeletionRequest(incoming()) &&
+        incoming().requestedAt == request.time;
     }
   }
 }

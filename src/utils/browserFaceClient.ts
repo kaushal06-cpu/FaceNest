@@ -518,50 +518,143 @@ function hydrateNormalizedBoxes(
   });
 }
 
+interface ModelLoadDiagnostic {
+  url: string;
+  status?: number;
+  contentType?: string;
+  reason: string;
+}
+
+let lastModelLoadErrors: ModelLoadDiagnostic[] = [];
+
+export function getLastModelLoadDiagnostics(): ModelLoadDiagnostic[] {
+  return [...lastModelLoadErrors];
+}
+
 async function loadModelBytesOnce(url: string, bypassCache = false): Promise<ArrayBuffer | undefined> {
+  const recordFailure = (diag: ModelLoadDiagnostic) => {
+    lastModelLoadErrors = [
+      ...lastModelLoadErrors.filter((d) => d.url.split('?')[0] !== url.split('?')[0]),
+      diag,
+    ];
+  };
+  const clearFailure = () => {
+    lastModelLoadErrors = lastModelLoadErrors.filter((d) => d.url.split('?')[0] !== url.split('?')[0]);
+  };
+
   if (typeof caches !== 'undefined' && !bypassCache) {
     try {
       const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
       const hit = await cache.match(url);
       if (hit) {
         const buf = await hit.arrayBuffer();
-        if (isValidAssetBuffer(url, buf).ok) return buf;
-        await cache.delete(url);
+        const check = isValidAssetBuffer(url, buf);
+        if (check.ok) {
+          clearFailure();
+          return buf;
+        }
+        await cache.delete(url, { ignoreSearch: true });
       }
-      const resp = await fetch(url);
-      if (!(await isValidAssetResponse(url, resp)).ok) return undefined;
+      const resp = await fetch(url, { cache: 'default' });
+      const ct = resp.headers.get('content-type') || undefined;
+      const respCheck = await isValidAssetResponse(url, resp);
+      if (!respCheck.ok) {
+        recordFailure({
+          url: resp.url || url,
+          status: resp.status,
+          contentType: ct,
+          reason: respCheck.reason || `HTTP ${resp.status} ${resp.statusText || 'invalid reply'}`,
+        });
+        return undefined;
+      }
       const buf = await resp.arrayBuffer();
-      if (!isValidAssetBuffer(url, buf).ok) return undefined;
+      const bufCheck = isValidAssetBuffer(url, buf);
+      if (!bufCheck.ok) {
+        recordFailure({
+          url: resp.url || url,
+          status: resp.status,
+          contentType: ct,
+          reason: bufCheck.reason || 'Corrupt or truncated model binary.',
+        });
+        return undefined;
+      }
       await cache.put(
         url,
         new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
       );
+      clearFailure();
       return buf;
-    } catch {
-      // fall back to direct fetch
+    } catch (err) {
+      recordFailure({
+        url,
+        reason: err instanceof Error ? err.message : 'Network or cache error loading model.',
+      });
     }
   }
-  try {
-    const fetchUrl = bypassCache ? `${url}${url.includes('?') ? '&' : '?'}fnretry=${Date.now()}` : url;
-    const resp = await fetch(fetchUrl, bypassCache ? { cache: 'reload' } : undefined);
-    if (!(await isValidAssetResponse(url, resp)).ok) return undefined;
-    const buf = await resp.arrayBuffer();
-    if (!isValidAssetBuffer(url, buf).ok) return undefined;
-    if (typeof caches !== 'undefined') {
-      try {
-        const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
-        await cache.put(
-          url,
-          new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
-        );
-      } catch {
-        // ignore quota/private mode errors
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${attempt}`;
+      const fetchUrl = bypassCache || attempt > 1
+        ? `${url}${url.includes('?') ? '&' : '?'}fnretry=${nonce}`
+        : url;
+      const resp = await fetch(fetchUrl, {
+        cache: bypassCache || attempt > 1 ? 'no-store' : 'default',
+      });
+      const ct = resp.headers.get('content-type') || undefined;
+      const respCheck = await isValidAssetResponse(url, resp);
+      if (!respCheck.ok) {
+        recordFailure({
+          url: resp.url || fetchUrl,
+          status: resp.status,
+          contentType: ct,
+          reason: respCheck.reason || `HTTP ${resp.status} ${resp.statusText || 'invalid reply'}`,
+        });
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+        return undefined;
+      }
+      const buf = await resp.arrayBuffer();
+      const bufCheck = isValidAssetBuffer(url, buf);
+      if (!bufCheck.ok) {
+        recordFailure({
+          url: resp.url || fetchUrl,
+          status: resp.status,
+          contentType: ct,
+          reason: bufCheck.reason || 'Corrupt or truncated model binary.',
+        });
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 350));
+          continue;
+        }
+        return undefined;
+      }
+      if (typeof caches !== 'undefined') {
+        try {
+          const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
+          await cache.put(
+            url,
+            new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+          );
+        } catch {
+          // ignore quota/private mode errors
+        }
+      }
+      clearFailure();
+      return buf;
+    } catch (err) {
+      recordFailure({
+        url,
+        reason: err instanceof Error ? err.message : 'Network error loading model.',
+      });
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 350));
       }
     }
-    return buf;
-  } catch {
-    return undefined;
   }
+  return undefined;
 }
 
 async function initSlot(
@@ -812,7 +905,7 @@ async function ensureWorkerPool(
       } catch (finalErr) {
         terminatePoolSlots();
         const raw = finalErr instanceof Error ? finalErr.message : firstErr instanceof Error ? firstErr.message : String(finalErr);
-        throw new Error(formatFriendlyEngineError(raw));
+        throw new Error(formatFriendlyEngineError(raw, lastModelLoadErrors.length > 0 ? lastModelLoadErrors : undefined));
       }
     }
   }

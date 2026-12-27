@@ -164,6 +164,62 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AnalyticsSession": {
+      "title": "Consented Usage Analytics Session",
+      "description": "Opt-in session telemetry with NO photos, faces, embeddings, or file names.",
+      "type": "object",
+      "properties": {
+        "visitorId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "ownerUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "isSignedIn": { "type": "boolean" },
+        "ipAddress": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "userAgentKind": { "type": "string", "enum": ["desktop", "android", "ios", "other"] },
+        "featuresUsed": { "type": "array" },
+        "activeSeconds": { "type": "object" },
+        "uploads": { "type": "object" },
+        "totalUploadCount": { "type": "number" },
+        "visitedAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "visitorId",
+        "ownerUid",
+        "isSignedIn",
+        "ipAddress",
+        "userAgentKind",
+        "featuresUsed",
+        "activeSeconds",
+        "uploads",
+        "totalUploadCount",
+        "visitedAt",
+        "lastActiveAt",
+        "expiresAt"
+      ]
+    },
+    "AnalyticsConfig": {
+      "title": "Analytics Retention Configuration",
+      "description": "Owner-configured retention period in days for consented analytics records.",
+      "type": "object",
+      "properties": {
+        "retentionDays": { "type": "number" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["retentionDays", "updatedBy", "updatedAt"]
+    },
+    "DeletionRequest": {
+      "title": "Anonymous Analytics Deletion Request",
+      "description": "Request submitted by an anonymous visitor asking the owner to delete prior analytics sessions.",
+      "type": "object",
+      "properties": {
+        "visitorId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "ownerUid": { "type": "string", "minLength": 0, "maxLength": 128 },
+        "requestedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["pending", "completed"] }
+      },
+      "required": ["visitorId", "ownerUid", "requestedAt", "status"]
     }
   },
   "firestore": {
@@ -178,6 +234,18 @@
     "/users/{userId}/knownPeople/{personId}": {
       "schema": { "$ref": "#/entities/CloudKnownPerson" },
       "description": "Per-user remembered named people synced across devices."
+    },
+    "/analyticsSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/AnalyticsSession" },
+      "description": "Opt-in consented usage analytics sessions. Readable only by verified app owner or matching signed-in ownerUid."
+    },
+    "/analyticsConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AnalyticsConfig" },
+      "description": "Publicly readable retention window; writable only by verified app owner."
+    },
+    "/deletionRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/DeletionRequest" },
+      "description": "Visitor deletion requests; readable and manageable only by verified app owner."
     }
   }
 }

@@ -95,6 +95,7 @@ import {
   snapshotLearningState,
 } from '../utils/learnerWorkerClient';
 import type { LocalLearningState, RejectReason } from '../utils/localLearner';
+import { recordUploadAnalytics } from '../services/usageAnalytics';
 import { ProgressPanel } from './ProgressPanel';
 
 interface FindPeopleViewProps {
@@ -267,6 +268,19 @@ export function FindPeopleView({
   const [newPersonName, setNewPersonName] = useState('');
   const [pendingRefQueue, setPendingRefQueue] = useState<PendingRefPicker[]>([]);
   const [addingRefFor, setAddingRefFor] = useState<string | null>(null);
+  const [refUploadProgress, setRefUploadProgress] = useState<{
+    done: number;
+    total: number;
+    currentName: string;
+    stage: string;
+  } | null>(null);
+  const [searchUploadProgress, setSearchUploadProgress] = useState<{
+    done: number;
+    total: number;
+    currentName: string;
+    stage: string;
+  } | null>(null);
+  const [isDragOverSearch, setIsDragOverSearch] = useState(false);
 
   const [queuedFiles, setQueuedFiles] = useState<QueuedSearchFile[]>([]);
   const [crowdTilesEnabled, setCrowdTilesEnabled] = useState(true);
@@ -830,31 +844,64 @@ export function FindPeopleView({
     files: File[],
     isNewPerson = false
   ) => {
-    const valid = files.filter((f) => isImageFile(f));
+    const emptyFiles = files.filter((f) => f.size === 0);
+    const nonEmpty = files.filter((f) => f.size > 0);
+    const unsupported = nonEmpty.filter((f) => !isImageFile(f));
+    const valid = nonEmpty.filter((f) => isImageFile(f));
     if (valid.length === 0) {
-      setError('Please pick image files (JPG, PNG, WEBP, or HEIC) for reference photos.');
+      const reasons: string[] = [];
+      if (emptyFiles.length > 0) reasons.push(`${emptyFiles.length} empty file(s)`);
+      if (unsupported.length > 0) reasons.push(`${unsupported.length} unsupported file(s)`);
+      setError(
+        `Please pick valid image files (JPG, PNG, WEBP, or HEIC) for reference photos${
+          reasons.length > 0 ? ` — skipped ${reasons.join(', ')}` : ''
+        }.`
+      );
       return;
     }
     setError(null);
     setAddingRefFor(personId);
+    setRefUploadProgress({
+      done: 0,
+      total: valid.length,
+      currentName: valid[0]?.name || '',
+      stage: 'Starting face engine...',
+    });
     try {
       const pool = await ensureFindPeopleWorkerPool('responsive', 'mbf');
       const slot = pool.slots[0];
       const addedRefs: FindPersonRef[] = [];
       const pickersToShow: PendingRefPicker[] = [];
+      const fileErrors: string[] = [];
       let noFaceCount = 0;
       let blurryWarnCount = 0;
+      let totalRefBytes = 0;
 
-      for (const file of valid) {
-        const res = await analyzeBlobWithSlot(slot, file, {
-          name: file.name,
-          inputSize: 640,
-          maxDecodeSide: 1280,
-          crowdMode: false,
-          detScoreThreshold: 0.4,
-          retryCloseup: true,
-          useCache: true,
+      for (let idx = 0; idx < valid.length; idx += 1) {
+        const file = valid[idx];
+        totalRefBytes += file.size;
+        setRefUploadProgress({
+          done: idx,
+          total: valid.length,
+          currentName: file.name,
+          stage: `Analyzing reference ${idx + 1} of ${valid.length}`,
         });
+        let res: Awaited<ReturnType<typeof analyzeBlobWithSlot>>;
+        try {
+          res = await analyzeBlobWithSlot(slot, file, {
+            name: file.name,
+            inputSize: 640,
+            maxDecodeSide: 1280,
+            crowdMode: false,
+            detScoreThreshold: 0.4,
+            retryCloseup: true,
+            useCache: true,
+          });
+        } catch (fileErr) {
+          const reason = fileErr instanceof Error ? fileErr.message : 'could not decode image';
+          fileErrors.push(`${file.name}: ${reason}`);
+          continue;
+        }
         const detected = normalizeDetectedFaces(res.faces, res.width, res.height);
         if (detected.length === 0) {
           noFaceCount += 1;
@@ -868,7 +915,7 @@ export function FindPeopleView({
           const previewUrl = URL.createObjectURL(file);
           previewUrlsToRevokeRef.current.push(previewUrl);
           const choices: PendingRefFaceChoice[] = await Promise.all(
-            detected.map(async (face, idx) => {
+            detected.map(async (face, fIdx) => {
               const q = assessFaceQuality(face);
               let cropDataUrl: string | undefined;
               try {
@@ -879,7 +926,7 @@ export function FindPeopleView({
               return {
                 face,
                 selected: true,
-                name: idx === 0 ? personName : `${personName} ${idx + 1}`,
+                name: fIdx === 0 ? personName : `${personName} ${fIdx + 1}`,
                 cropDataUrl,
                 warnings: q.warnings,
               };
@@ -895,6 +942,14 @@ export function FindPeopleView({
           });
         }
       }
+
+      setRefUploadProgress({
+        done: valid.length,
+        total: valid.length,
+        currentName: '',
+        stage: 'Done',
+      });
+      recordUploadAnalytics('image', valid.length, totalRefBytes);
 
       if (addedRefs.length > 0) {
         setPeople((prev) =>
@@ -917,11 +972,21 @@ export function FindPeopleView({
       }
       if (blurryWarnCount > 0) msgs.push(`${blurryWarnCount} reference(s) look blurry/small/side — consider adding a sharper front shot.`);
       if (noFaceCount > 0) msgs.push(`No face found in ${noFaceCount} photo(s).`);
+      if (emptyFiles.length > 0) msgs.push(`Skipped ${emptyFiles.length} empty file(s).`);
+      if (unsupported.length > 0) msgs.push(`Skipped ${unsupported.length} unsupported file(s).`);
       if (msgs.length > 0) setNotice(msgs.join(' '));
+      if (fileErrors.length > 0) {
+        setError(
+          `Could not read ${fileErrors.length} reference photo(s): ${fileErrors.slice(0, 3).join(' · ')}${
+            fileErrors.length > 3 ? ` (+${fileErrors.length - 3} more)` : ''
+          }`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not analyze reference photo(s).');
     } finally {
       setAddingRefFor(null);
+      setRefUploadProgress(null);
     }
   };
 
@@ -1048,30 +1113,72 @@ export function FindPeopleView({
     setPendingRefQueue((prev) => prev.slice(1));
   };
 
-  const appendSearchFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    const rawFiles = Array.from(fileList);
+  const appendSearchFiles = async (fileList: FileList | File[] | null) => {
+    if (!fileList) return;
+    const rawFiles = Array.isArray(fileList) ? fileList : Array.from(fileList);
+    if (rawFiles.length === 0) return;
+
+    setError(null);
     let workingFiles = rawFiles;
     let zipSummary: string | null = null;
-    if (rawFiles.some((f) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip')) {
-      setError(null);
-      setNotice('Opening ZIP safely on your device...');
+    const zipFiles = rawFiles.filter(
+      (f) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip'
+    );
+
+    if (zipFiles.length > 0) {
+      const zipBytes = zipFiles.reduce((sum, f) => sum + f.size, 0);
+      recordUploadAnalytics('zip', zipFiles.length, zipBytes);
+      setSearchUploadProgress({
+        done: 0,
+        total: zipFiles.length,
+        currentName: zipFiles[0].name,
+        stage: 'Opening ZIP safely on your device...',
+      });
       try {
         const expanded = await expandZipFiles(rawFiles, ['images', 'pdfs', 'videos'], (p) => {
-          setNotice(`Unpacking ${p.zipName} (${p.done}/${Math.max(1, p.total)}): ${p.currentName}`);
+          setSearchUploadProgress({
+            done: p.done,
+            total: Math.max(1, p.total),
+            currentName: p.currentName,
+            stage: `Unpacking ${p.zipName}`,
+          });
         });
         workingFiles = expanded.files;
         zipSummary = formatZipExpandSummary(expanded);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Could not open ZIP file.');
+        setSearchUploadProgress(null);
+        setError(
+          `Could not open ZIP archive: ${err instanceof Error ? err.message : 'invalid or corrupt ZIP file.'}`
+        );
         return;
       }
     }
 
     const incoming: QueuedSearchFile[] = [];
-    for (const file of workingFiles) {
+    let emptyCount = 0;
+    let unsupportedCount = 0;
+    let imgBytes = 0;
+    let imgCount = 0;
+    let pdfBytes = 0;
+    let pdfCount = 0;
+    let vidBytes = 0;
+    let vidCount = 0;
+
+    setSearchUploadProgress({
+      done: 0,
+      total: Math.max(1, workingFiles.length),
+      currentName: '',
+      stage: 'Checking files...',
+    });
+
+    for (let i = 0; i < workingFiles.length; i++) {
+      const file = workingFiles[i];
       const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
       if (rel.includes('FaceNest_Sorted')) continue;
+      if (file.size === 0) {
+        emptyCount += 1;
+        continue;
+      }
       if (isImageFile(file)) {
         incoming.push({
           id: `q_img_${file.name}_${file.size}_${file.lastModified}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1079,6 +1186,8 @@ export function FindPeopleView({
           relPath: rel,
           kind: 'image',
         });
+        imgCount += 1;
+        imgBytes += file.size;
       } else if (isPdfFile(file)) {
         incoming.push({
           id: `q_pdf_${file.name}_${file.size}_${file.lastModified}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1086,6 +1195,8 @@ export function FindPeopleView({
           relPath: rel,
           kind: 'pdf',
         });
+        pdfCount += 1;
+        pdfBytes += file.size;
       } else if (isVideoFile(file)) {
         incoming.push({
           id: `q_vid_${file.name}_${file.size}_${file.lastModified}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1093,24 +1204,55 @@ export function FindPeopleView({
           relPath: rel,
           kind: 'video',
         });
+        vidCount += 1;
+        vidBytes += file.size;
+      } else {
+        unsupportedCount += 1;
+      }
+      if (i % 50 === 0 || i === workingFiles.length - 1) {
+        setSearchUploadProgress({
+          done: i + 1,
+          total: workingFiles.length,
+          currentName: file.name,
+          stage: 'Adding to queue...',
+        });
       }
     }
+
+    setSearchUploadProgress(null);
+
+    if (imgCount > 0) recordUploadAnalytics('image', imgCount, imgBytes);
+    if (pdfCount > 0) recordUploadAnalytics('pdf', pdfCount, pdfBytes);
+    if (vidCount > 0) recordUploadAnalytics('video', vidCount, vidBytes);
+
     if (incoming.length === 0) {
-      setNotice(
-        zipSummary
-          ? `${zipSummary} No supported images, PDFs, or videos found.`
-          : 'No supported images, PDFs, or videos found in that selection.'
+      const skippedNote = [
+        emptyCount > 0 ? `${emptyCount} empty` : '',
+        unsupportedCount > 0 ? `${unsupportedCount} unsupported` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
+      setError(
+        `No supported images, PDFs, or videos found${skippedNote ? ` (${skippedNote} skipped)` : ''}.${
+          zipSummary ? ` ${zipSummary}` : ''
+        }`
       );
       return;
     }
+
     setQueuedFiles((prev) => {
       const existingKeys = new Set(prev.map((q) => `${q.relPath}|${q.file.size}|${q.file.lastModified}`));
       const deduped = incoming.filter(
         (q) => !existingKeys.has(`${q.relPath}|${q.file.size}|${q.file.lastModified}`)
       );
-      if (deduped.length > 0) {
-        setNotice(`Added ${deduped.length} item(s) to search queue.${zipSummary ? ` ${zipSummary}` : ''}`);
-      }
+      const duplicateCount = incoming.length - deduped.length;
+      const notes: string[] = [];
+      if (deduped.length > 0) notes.push(`Added ${deduped.length} item(s) to search queue.`);
+      if (duplicateCount > 0) notes.push(`${duplicateCount} duplicate(s) already in queue.`);
+      if (emptyCount > 0) notes.push(`${emptyCount} empty file(s) skipped.`);
+      if (unsupportedCount > 0) notes.push(`${unsupportedCount} unsupported file(s) skipped.`);
+      if (zipSummary) notes.push(zipSummary);
+      if (notes.length > 0) setNotice(notes.join(' '));
       return [...prev, ...deduped];
     });
   };
@@ -2593,6 +2735,35 @@ export function FindPeopleView({
           </button>
         </div>
 
+        {refUploadProgress && (
+          <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium inline-flex items-center gap-1.5">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--fn-accent)]" />
+                {refUploadProgress.stage}
+              </span>
+              <span className="tabular-nums text-[var(--fn-muted)]">
+                {refUploadProgress.done}/{refUploadProgress.total}
+              </span>
+            </div>
+            <div className="h-1.5 bg-[var(--fn-border)] overflow-hidden">
+              <div
+                className="h-full bg-[var(--fn-accent)] fn-transition"
+                style={{
+                  width: `${Math.round(
+                    (refUploadProgress.done / Math.max(1, refUploadProgress.total)) * 100
+                  )}%`,
+                }}
+              />
+            </div>
+            {refUploadProgress.currentName && (
+              <p className="text-[11px] text-[var(--fn-muted)] truncate">
+                {refUploadProgress.currentName}
+              </p>
+            )}
+          </div>
+        )}
+
         {people.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {people.map((person) => {
@@ -2712,13 +2883,58 @@ export function FindPeopleView({
 
       {/* 2. Search In + Options */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-7 fn-card p-6 space-y-5">
+        <div
+          className={`lg:col-span-7 fn-card p-6 space-y-5 fn-transition ${
+            isDragOverSearch ? 'border-[var(--fn-accent)] bg-[var(--fn-accent)]/5' : ''
+          }`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!isDragOverSearch) setIsDragOverSearch(true);
+          }}
+          onDragLeave={() => setIsDragOverSearch(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragOverSearch(false);
+            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              void appendSearchFiles(e.dataTransfer.files);
+            }
+          }}
+        >
           <div className="space-y-1">
             <h2 className="fn-serif text-xl font-medium">2. Search in</h2>
             <p className="text-xs text-[var(--fn-muted)]">
-              Combine photos, entire folders, PDFs (every page), and videos (or video folders) in one search.
+              Pick or drag-and-drop photos, folders, PDFs (every page), videos, or ZIP archives in one search.
             </p>
           </div>
+
+          {searchUploadProgress && (
+            <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium inline-flex items-center gap-1.5">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--fn-accent)]" />
+                  {searchUploadProgress.stage}
+                </span>
+                <span className="tabular-nums text-[var(--fn-muted)]">
+                  {searchUploadProgress.done}/{searchUploadProgress.total}
+                </span>
+              </div>
+              <div className="h-1.5 bg-[var(--fn-border)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--fn-accent)] fn-transition"
+                  style={{
+                    width: `${Math.round(
+                      (searchUploadProgress.done / Math.max(1, searchUploadProgress.total)) * 100
+                    )}%`,
+                  }}
+                />
+              </div>
+              {searchUploadProgress.currentName && (
+                <p className="text-[11px] text-[var(--fn-muted)] truncate">
+                  {searchUploadProgress.currentName}
+                </p>
+              )}
+            </div>
+          )}
 
           <input
             ref={photosInputRef}

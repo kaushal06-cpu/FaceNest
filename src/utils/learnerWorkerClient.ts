@@ -13,12 +13,22 @@ import type { TrainResponse } from '../workers/learnerWorker';
 let activeTimer: number | null = null;
 let activeIdleHandle: number | null = null;
 
-/**
- * Schedules background training strictly when the browser is idle (requestIdleCallback,
- * with setTimeout fallback) so there are zero user steps and zero UI stutters.
- */
-export function scheduleBackgroundTraining(delayMs = 1200): void {
+export const LEARNING_UPDATED_EVENT = 'facenest:learning-updated';
+
+function emitLearningUpdated(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(LEARNING_UPDATED_EVENT));
+  }
+}
+
+let pendingTrigger: 'confirm' | 'reject' | 'merge' | 'move' | 'rename' | 'split' | 'upload' | 'manual' = 'manual';
+
+export function scheduleBackgroundTraining(
+  delayMs = 1200,
+  trigger?: 'confirm' | 'reject' | 'merge' | 'move' | 'rename' | 'split' | 'upload' | 'manual'
+): void {
   if (typeof window === 'undefined') return;
+  if (trigger) pendingTrigger = trigger;
   if (activeTimer !== null) window.clearTimeout(activeTimer);
   const idleCancel = (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
   if (activeIdleHandle !== null && idleCancel) {
@@ -26,8 +36,11 @@ export function scheduleBackgroundTraining(delayMs = 1200): void {
     activeIdleHandle = null;
   }
   const runTraining = () => {
-    void trainLearningStateInWorker(loadLocalLearningState()).then((next) => {
+    const tr = pendingTrigger;
+    pendingTrigger = 'manual';
+    void trainLearningStateInWorker(loadLocalLearningState(), tr).then((next) => {
       saveLocalLearningState(next);
+      emitLearningUpdated();
     });
   };
   activeTimer = window.setTimeout(() => {
@@ -49,10 +62,11 @@ export function scheduleBackgroundTraining(delayMs = 1200): void {
 }
 
 export async function trainLearningStateInWorker(
-  state: LocalLearningState
+  state: LocalLearningState,
+  trigger?: 'confirm' | 'reject' | 'merge' | 'move' | 'rename' | 'split' | 'upload' | 'manual'
 ): Promise<LocalLearningState> {
   if (typeof Worker === 'undefined') {
-    return trainMatchScorer(state);
+    return trainMatchScorer(state, { trigger });
   }
   return new Promise<LocalLearningState>((resolve) => {
     let worker: Worker;
@@ -61,7 +75,7 @@ export async function trainLearningStateInWorker(
         type: 'module',
       });
     } catch {
-      resolve(trainMatchScorer(state));
+      resolve(trainMatchScorer(state, { trigger }));
       return;
     }
     const id = `tr_${Date.now().toString(36)}`;
@@ -79,9 +93,9 @@ export async function trainLearningStateInWorker(
     };
     worker.onerror = () => {
       cleanup();
-      resolve(trainMatchScorer(state));
+      resolve(trainMatchScorer(state, { trigger }));
     };
-    worker.postMessage({ id, state });
+    worker.postMessage({ id, state, trigger });
   });
 }
 
@@ -110,6 +124,7 @@ export function snapshotLearningState(): LocalLearningState {
 export function restoreLearningState(snapshot: LocalLearningState): void {
   cancelBackgroundTraining();
   saveLocalLearningState(snapshot);
+  emitLearningUpdated();
 }
 
 export function recordUserLearningFeedback(input: {
@@ -130,7 +145,8 @@ export function recordUserLearningFeedback(input: {
 }): LocalLearningState {
   const next = recordFeedbackInState(loadLocalLearningState(), input);
   saveLocalLearningState(next);
-  scheduleBackgroundTraining();
+  emitLearningUpdated();
+  scheduleBackgroundTraining(1200, input.action);
   return next;
 }
 
@@ -157,7 +173,8 @@ export function recordBulkUserLearningFeedback(
     next = recordFeedbackInState(next, input);
   }
   saveLocalLearningState(next);
-  if (inputs.length > 0) scheduleBackgroundTraining();
+  emitLearningUpdated();
+  if (inputs.length > 0) scheduleBackgroundTraining(1200, inputs[0].action);
   return next;
 }
 
@@ -179,4 +196,9 @@ export function recordSafeUploadSignals(input: {
 }): void {
   const next = recordSafeUploadSignalsInState(loadLocalLearningState(), input);
   saveLocalLearningState(next);
+  emitLearningUpdated();
+  if ((input.confidentMatches?.length ?? 0) > 0) {
+    scheduleBackgroundTraining(2500, 'upload');
+  }
 }
+

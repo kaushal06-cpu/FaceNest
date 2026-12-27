@@ -11,6 +11,17 @@ import { VideoExtractView } from './components/VideoExtractView';
 import { StudioView } from './components/StudioView';
 import { HistoryView } from './components/HistoryView';
 import { ExtrasView } from './components/ExtrasView';
+import { TrainingDashboard } from './components/TrainingDashboard';
+import { PrivacyConsentModal } from './components/PrivacyConsentModal';
+import { OwnerDashboard } from './components/OwnerDashboard';
+import {
+  addFeatureActiveSeconds,
+  flushAnalyticsSession,
+  getAnalyticsConsent,
+  initializeConsentedSession,
+  trackFeatureVisit,
+  type TrackedFeature,
+} from './services/usageAnalytics';
 import {
   saveBrowserRun,
   type MediaHistoryRecord,
@@ -32,6 +43,7 @@ const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'find', label: 'Find People' },
   { id: 'video', label: 'Video' },
   { id: 'studio', label: 'Studio' },
+  { id: 'training', label: 'Training' },
   { id: 'history', label: 'History' },
   { id: 'extras', label: 'Extras' },
 ];
@@ -39,7 +51,7 @@ const TABS: Array<{ id: AppTab; label: string }> = [
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     const saved = localStorage.getItem('facenest_tab');
-    return saved && ['sort', 'find', 'video', 'studio', 'history', 'extras'].includes(saved)
+    return saved && ['sort', 'find', 'video', 'studio', 'training', 'history', 'extras'].includes(saved)
       ? (saved as AppTab)
       : 'sort';
   });
@@ -62,6 +74,8 @@ export default function App() {
     return 'woven';
   });
   const [showLogoPanel, setShowLogoPanel] = useState(false);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [showOwnerDashboard, setShowOwnerDashboard] = useState(false);
 
   const [health, setHealth] = useState<BackendHealth | null>(null);
   const [activeResult, setActiveResult] = useState<EngineImportResult | null>(null);
@@ -86,10 +100,44 @@ export default function App() {
   }, []);
   useEffect(() => {
     localStorage.setItem('facenest_tab', activeTab);
+    trackFeatureVisit(activeTab as TrackedFeature);
   }, [activeTab]);
   useEffect(() => {
     if (activeRunId) localStorage.setItem('facenest_run', activeRunId);
   }, [activeRunId]);
+
+  // Consent-gated usage analytics: zero network/Firestore writes unless user explicitly opted in.
+  useEffect(() => {
+    if (getAnalyticsConsent() === 'granted') {
+      void initializeConsentedSession(activeTab as TrackedFeature);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const activeTabRef = { current: activeTab as TrackedFeature };
+    activeTabRef.current = activeTab as TrackedFeature;
+    const tick = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && getAnalyticsConsent() === 'granted') {
+        addFeatureActiveSeconds(activeTabRef.current, 10);
+      }
+    }, 10000);
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushAnalyticsSession();
+      }
+    };
+    const onUnload = () => {
+      void flushAnalyticsSession();
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.clearInterval(tick);
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('beforeunload', onUnload);
+    };
+  }, [activeTab]);
   const [undoDepth, setUndoDepth] = useState(0);
 
   // Reopen triggers for Video extraction sessions, Studio exports & Find My People runs stored in History
@@ -385,6 +433,10 @@ export default function App() {
           />
         </div>
 
+        <div className={activeTab === 'training' ? '' : 'hidden'} aria-hidden={activeTab !== 'training'}>
+          <TrainingDashboard />
+        </div>
+
         <div className={activeTab === 'history' ? '' : 'hidden'} aria-hidden={activeTab !== 'history'}>
           <HistoryView
             health={health}
@@ -468,15 +520,40 @@ export default function App() {
       <footer className="border-t border-[var(--fn-border)] py-6 px-4 sm:px-8">
         <div className="max-w-[1280px] mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[var(--fn-muted)]">
           <span>FaceNest — Private, on-device photo sorting · Originals never modified</span>
-          <span>
-            {health?.engine_ready
-              ? `Optional local speed boost connected (${health.active_provider})`
-              : 'Works online or offline · Saved privately on your device'}
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            <span>
+              {health?.engine_ready
+                ? `Optional local speed boost connected (${health.active_provider})`
+                : 'Works online or offline · Saved privately on your device'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowPrivacyModal(true)}
+              className="underline hover:text-[var(--fn-ink)] cursor-pointer"
+            >
+              Privacy
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowOwnerDashboard(true)}
+              className="underline hover:text-[var(--fn-ink)] cursor-pointer"
+            >
+              Owner
+            </button>
+          </div>
         </div>
       </footer>
 
       <OfflineIndicator />
+
+      <PrivacyConsentModal
+        forceOpen={showPrivacyModal}
+        onClose={() => setShowPrivacyModal(false)}
+      />
+
+      {showOwnerDashboard && (
+        <OwnerDashboard onClose={() => setShowOwnerDashboard(false)} />
+      )}
 
       {showLogoPanel && (
         <LogoOptionsPanel

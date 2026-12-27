@@ -255,6 +255,13 @@ export async function deleteCachedEngineUrls(urls: string[]): Promise<number> {
   return removed;
 }
 
+export interface EngineAssetFailure {
+  url: string;
+  status?: number;
+  contentType?: string;
+  reason: string;
+}
+
 /**
  * Lightweight preflight check verifying the required engine/model files serve
  * valid binary bytes (not HTML/text 404 replies). Uses streaming header reads
@@ -265,20 +272,22 @@ export async function preflightVerifyEngineAssets(
   options?: { bypassCache?: boolean }
 ): Promise<{
   ok: boolean;
-  failed: Array<{ url: string; reason: string }>;
+  failed: EngineAssetFailure[];
   clearedCount: number;
 }> {
   const clearedCount = await scrubPoisonedEngineCaches(urls);
-  const failed: Array<{ url: string; reason: string }> = [];
+  const failed: EngineAssetFailure[] = [];
 
   for (const url of urls) {
     try {
+      const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const fetchUrl = options?.bypassCache
-        ? `${url}${url.includes('?') ? '&' : '?'}fncheck=${Date.now()}`
+        ? `${url}${url.includes('?') ? '&' : '?'}fncheck=${nonce}`
         : url;
       const resp = await fetch(fetchUrl, {
-        cache: options?.bypassCache ? 'reload' : 'default',
+        cache: options?.bypassCache ? 'no-store' : 'default',
       });
+      const contentType = resp.headers.get('content-type') || undefined;
       const check = await isValidAssetResponse(url, resp);
       // Immediately cancel body stream after header check to avoid buffering 30+ MB.
       try {
@@ -287,11 +296,17 @@ export async function preflightVerifyEngineAssets(
         // ignore
       }
       if (!check.ok) {
-        failed.push({ url, reason: check.reason || 'Invalid engine file.' });
+        failed.push({
+          url: resp.url || url,
+          status: resp.status,
+          contentType,
+          reason: check.reason || 'Invalid engine file.',
+        });
       }
     } catch (err) {
       failed.push({
         url,
+        status: undefined,
         reason: err instanceof Error ? err.message : 'Network error loading engine file.',
       });
     }
@@ -300,25 +315,36 @@ export async function preflightVerifyEngineAssets(
   return { ok: failed.length === 0, failed, clearedCount };
 }
 
-export function formatFriendlyEngineError(rawMessage: string, failedAssets?: Array<{ url: string; reason: string }>): string {
+export function formatAssetFailureDetail(f: EngineAssetFailure): string {
+  const statusPart = typeof f.status === 'number' ? `HTTP ${f.status}` : 'network/no status';
+  const typePart = f.contentType ? `, content-type: ${f.contentType}` : '';
+  return `${f.url} [${statusPart}${typePart}] — ${f.reason}`;
+}
+
+export function formatFriendlyEngineError(
+  rawMessage: string,
+  failedAssets?: EngineAssetFailure[]
+): string {
   const lower = (rawMessage || '').toLowerCase();
+  if (failedAssets && failedAssets.length > 0) {
+    const details = failedAssets.slice(0, 3).map(formatAssetFailureDetail).join(' | ');
+    const names = failedAssets
+      .map((f) => f.url.split('?')[0].split('/').pop() || f.url)
+      .slice(0, 3)
+      .join(', ');
+    return `Could not load face engine file(s) (${names}). Details: ${details}. Failed responses were not cached. Your saved results are safe — check your connection and tap Retry.`;
+  }
   if (
     lower.includes('magic word') ||
     lower.includes('4d 69 73 73') ||
     lower.includes('missing ort') ||
-    lower.includes('wasm') && lower.includes('expected') ||
-    (failedAssets && failedAssets.length > 0)
+    (lower.includes('wasm') && lower.includes('expected'))
   ) {
-    const names = failedAssets
-      ?.map((f) => f.url.split('/').pop() || f.url)
-      .slice(0, 3)
-      .join(', ');
-    return names
-      ? `The face engine files could not load properly (${names}). Your saved results are safe. Check your connection and tap Retry.`
-      : 'The face engine files did not load properly (a bad or incomplete file was received). Your saved results are safe. Check your connection and tap Retry.';
+    return `${rawMessage}. The face engine files did not load properly (invalid or incomplete reply; failed responses were not cached). Your saved results are safe — tap Retry.`;
   }
   if (lower.includes('failed to fetch') || lower.includes('network')) {
-    return 'Could not download the on-device face engine. Your saved results are safe. Check your connection and tap Retry.';
+    return `Could not download the on-device face engine (${rawMessage}). Failed responses were not cached. Your saved results are safe — check your connection and tap Retry.`;
   }
   return `${rawMessage} Your saved results are safe — tap Retry to try again.`;
 }
+

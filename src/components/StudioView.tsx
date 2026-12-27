@@ -20,14 +20,17 @@ import {
 } from 'lucide-react';
 import { backendApi, mediaDownloadUrl } from '../api/backendClient';
 import {
-  ROYALTY_FREE_TRACKS,
   TRACK_CATEGORIES,
-  filterRoyaltyFreeTracks,
-  loadRoyaltyFreeTrackAsFile,
-  type RoyaltyFreeTrack,
   type TrackCategory,
 } from '../data/royaltyFreeTracks';
-import { publicAssetUrl } from '../utils/assetUrl';
+import {
+  ALL_MUSIC_TRACKS,
+  filterAllMusicTracks,
+  getMusicTrackPreviewUrl,
+  loadAnyMusicTrackAsFile,
+  type MusicLibraryTrack,
+  type TrackSourceFilter,
+} from '../data/extendedMusicLibrary';
 import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
 import type { BackendHealth } from '../types/facenest';
 import {
@@ -97,8 +100,11 @@ export function StudioView({
   const [previewingAudio, setPreviewingAudio] = useState(false);
   const [trackSearch, setTrackSearch] = useState('');
   const [trackCategory, setTrackCategory] = useState<'All' | TrackCategory>('All');
+  const [trackSourceFilter, setTrackSourceFilter] = useState<TrackSourceFilter>('all');
+  const [loadedTrackIds, setLoadedTrackIds] = useState<Record<string, boolean>>({});
   const [previewingTrackId, setPreviewingTrackId] = useState<string | null>(null);
   const catalogPreviewRef = useRef<HTMLAudioElement | null>(null);
+  const catalogPreviewObjectUrlRef = useRef<string | null>(null);
 
   // Live slideshow preview player state
   const [isPlayingPreview, setIsPlayingPreview] = useState(false);
@@ -562,38 +568,46 @@ export function StudioView({
       catalogPreviewRef.current.src = '';
       catalogPreviewRef.current = null;
     }
+    if (catalogPreviewObjectUrlRef.current) {
+      URL.revokeObjectURL(catalogPreviewObjectUrlRef.current);
+      catalogPreviewObjectUrlRef.current = null;
+    }
     setPreviewingTrackId(null);
   };
 
-  const toggleCatalogPreview = (track: RoyaltyFreeTrack) => {
+  const toggleCatalogPreview = (track: MusicLibraryTrack) => {
     if (previewingTrackId === track.id) {
       stopCatalogPreview();
       return;
     }
     stopAudioPreview();
     stopCatalogPreview();
-    const audio = new Audio(publicAssetUrl(track.assetPath));
+    const { url, revoke } = getMusicTrackPreviewUrl(track);
+    if (revoke) catalogPreviewObjectUrlRef.current = url;
+    const audio = new Audio(url);
     audio.volume = Math.max(0.2, Math.min(1, musicVolume));
-    audio.onended = () => setPreviewingTrackId(null);
+    audio.onended = () => stopCatalogPreview();
     audio.onerror = () => {
-      setPreviewingTrackId(null);
+      stopCatalogPreview();
       setError(`Could not preview "${track.title}".`);
     };
     catalogPreviewRef.current = audio;
     setPreviewingTrackId(track.id);
+    setLoadedTrackIds((prev) => ({ ...prev, [track.id]: true }));
     void audio.play().catch(() => {
-      setPreviewingTrackId(null);
+      stopCatalogPreview();
     });
   };
 
-  const handleSelectBuiltInTrack = async (track: RoyaltyFreeTrack) => {
+  const handleSelectBuiltInTrack = async (track: MusicLibraryTrack) => {
     stopCatalogPreview();
     setError(null);
     setLoadingAudio(true);
     try {
-      const file = await loadRoyaltyFreeTrackAsFile(track);
-      await applyMusicFile(file, `${track.title} (CC0)`, track.id);
-      setNotice(`Loaded built-in track "${track.title}". Trim, adjust volume, or preview below.`);
+      const file = await loadAnyMusicTrackAsFile(track);
+      setLoadedTrackIds((prev) => ({ ...prev, [track.id]: true }));
+      await applyMusicFile(file, `${track.title} (${track.licenseName})`, track.id);
+      setNotice(`Loaded "${track.title}" (${track.credit}). Trim, adjust volume, or preview below.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load built-in track.');
     } finally {
@@ -882,8 +896,8 @@ export function StudioView({
 
   const estDuration = selectedPhotos.length * secondsPerImage;
   const activePreviewPhoto = selectedPhotos[previewIdx] ?? selectedPhotos[0] ?? null;
-  const selectedTrack = ROYALTY_FREE_TRACKS.find((t) => t.id === selectedTrackId) ?? null;
-  const filteredTracks = filterRoyaltyFreeTracks(trackSearch, trackCategory);
+  const selectedTrack = ALL_MUSIC_TRACKS.find((t) => t.id === selectedTrackId) ?? null;
+  const filteredTracks = filterAllMusicTracks(trackSearch, trackCategory, trackSourceFilter);
 
   return (
     <div className="space-y-10">
@@ -930,7 +944,7 @@ export function StudioView({
           Preview, reorder, add audio, then export.
         </h1>
         <p className="text-sm sm:text-[15px] text-[var(--fn-muted)] mt-3 leading-relaxed">
-          Pick or drag photos onto the studio, search {ROYALTY_FREE_TRACKS.length} built-in CC0 soundtracks (or add your own audio / extract from a video), then export a seekable MP4 with sound for phones and PCs. Saved drafts and exports reopen right here.
+          Pick or drag photos onto the studio, search {ALL_MUSIC_TRACKS.length} CC0 soundtracks (downloaded only when used — or add your own audio / extract from a video), then export a seekable MP4 with sound for phones and PCs. Saved drafts and exports reopen right here.
         </p>
       </section>
 
@@ -1240,7 +1254,7 @@ export function StudioView({
           <div className="space-y-3 pt-3 border-t border-[var(--fn-border)]">
             <div className="flex items-center justify-between gap-2">
               <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-muted)] font-medium">
-                Soundtrack ({ROYALTY_FREE_TRACKS.length} CC0 tracks)
+                Soundtrack ({filteredTracks.length} / {ALL_MUSIC_TRACKS.length} CC0 tracks)
               </p>
               <a
                 href="https://creativecommons.org/publicdomain/zero/1.0/"
@@ -1251,6 +1265,9 @@ export function StudioView({
                 CC0 1.0 Licence
               </a>
             </div>
+            <p className="text-[10px] text-[var(--fn-muted)] leading-snug">
+              Every track is CC0 1.0 Public Domain. Audio downloads or synthesizes only when you preview or select it.
+            </p>
 
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-[var(--fn-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1258,10 +1275,36 @@ export function StudioView({
                 type="search"
                 value={trackSearch}
                 onChange={(e) => setTrackSearch(e.target.value)}
-                placeholder="Search tracks (e.g. piano, travel, calm, lofi)..."
-                aria-label="Search royalty-free tracks"
+                placeholder="Search title, mood, tag, or credit (e.g. piano, travel, lofi)..."
+                aria-label="Search CC0 music library"
                 className="w-full bg-[var(--fn-bg)] border border-[var(--fn-border)] pl-8 pr-3 py-1.5 text-xs focus:outline-none focus:border-[var(--fn-accent)]"
               />
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'all', label: `All (${ALL_MUSIC_TRACKS.length})` },
+                  { id: 'studio-mp3', label: 'Studio MP3 (40)' },
+                  { id: 'synth-cc0', label: 'On-Demand CC0 (60)' },
+                ] as const
+              ).map((src) => {
+                const active = trackSourceFilter === src.id;
+                return (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => setTrackSourceFilter(src.id)}
+                    className={`px-2 py-0.5 border text-[10px] font-medium cursor-pointer ${
+                      active
+                        ? 'border-[var(--fn-ink)] bg-[var(--fn-ink)] text-[var(--fn-bg)]'
+                        : 'border-[var(--fn-border)] text-[var(--fn-muted)] hover:border-[var(--fn-ink)]'
+                    }`}
+                  >
+                    {src.label}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="flex flex-wrap gap-1.5">
@@ -1284,7 +1327,7 @@ export function StudioView({
               })}
             </div>
 
-            <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+            <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
               {filteredTracks.length === 0 ? (
                 <p className="text-xs text-[var(--fn-muted)] py-3 text-center">
                   No tracks match &ldquo;{trackSearch}&rdquo;.
@@ -1293,6 +1336,7 @@ export function StudioView({
                 filteredTracks.map((track) => {
                   const active = selectedTrackId === track.id;
                   const isPreviewing = previewingTrackId === track.id;
+                  const isLoaded = Boolean(loadedTrackIds[track.id] || active);
                   return (
                     <div
                       key={track.id}
@@ -1323,11 +1367,14 @@ export function StudioView({
                         <span className="font-medium block truncate">
                           {track.title}{' '}
                           <span className="text-[10px] font-normal text-[var(--fn-muted)]">
-                            · {track.category}
+                            · {track.category} · {track.durationSeconds}s · {track.bpm} BPM
                           </span>
                         </span>
                         <span className="text-[10px] text-[var(--fn-muted)] block truncate">
-                          {track.mood} · {track.durationSeconds}s · {track.licenseName}
+                          {track.mood} · {track.credit}
+                        </span>
+                        <span className="text-[10px] text-[var(--fn-muted)] block truncate">
+                          Licence: {track.licenseName} · {isLoaded ? 'Loaded' : track.sourceKind === 'synth-cc0' ? 'Generated on demand' : 'Downloads on use'}
                         </span>
                       </button>
                     </div>
