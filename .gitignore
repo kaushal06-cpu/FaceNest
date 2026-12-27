@@ -7,3 +7,17 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Prevent accidental commits of personal photos, screenshots, or uploads
+public/assets/aistudio/
+**/aistudio/
+**/uploads/
+**/screenshots/
+**/private_photos/
+**/private-photos/
+**/personal_photos/
+**/personal-photos/
+**/test_uploads/
+**/test-uploads/
+**/user_uploads/
+**/user-uploads/
