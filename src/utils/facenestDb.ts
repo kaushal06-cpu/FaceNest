@@ -283,6 +283,8 @@ export interface FindPeopleHistoryPayload {
     score: number;
     tier: 'confident' | 'possible';
     thumbDataUrl?: string;
+    previewDataUrl?: string;
+    decision?: 'confirmed' | 'rejected' | 'none';
   }>;
 }
 

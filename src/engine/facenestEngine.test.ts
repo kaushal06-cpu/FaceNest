@@ -733,3 +733,45 @@ test('resolveScanSettings handles all 16 combinations of scan toggles consistent
   }
 });
 
+test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People', async () => {
+  const { sharedFaceCacheKey, getCandidateCacheKeys } = await import('../utils/browserFaceClient');
+  const hash = 'abc123def456';
+  const sortKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
+  const findKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
+  assert.equal(sortKey, findKey);
+  assert.ok(sortKey.endsWith(':v4'));
+
+  const cands = getCandidateCacheKeys(hash, 480, 'mbf', false);
+  assert.equal(cands[0], sharedFaceCacheKey(hash, 480, 'mbf', false));
+  assert.ok(cands.includes(sharedFaceCacheKey(hash, 640, 'mbf', false)), 'Should reuse higher-res 640px Sort scan in 480px Find People');
+  assert.ok(cands.includes(sharedFaceCacheKey(hash, 480, 'mbf', true)), 'Non-crowd scan should reuse higher-recall crowd scan');
+  assert.ok(cands.includes(`${hash}:480:mbf:std:cpu3`), 'Should still read legacy Sort cache');
+  assert.ok(cands.includes(`${hash}:480:mbf:std:fp1`), 'Should still read legacy Find People cache');
+
+  const crowdCands = getCandidateCacheKeys(hash, 640, 'mbf', true);
+  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v4`), 'Crowd mode must not silently reuse lower-recall standard scan');
+});
+
+test('matchResumedItems skips finished items after reload by id, relPath, or name', async () => {
+  const { matchResumedItems } = await import('../utils/browserFaceClient');
+  const reselected = [
+    { id: 'img_new_0_a.jpg', relPath: 'trip/a.jpg', name: 'a.jpg' },
+    { id: 'img_1_b.jpg', relPath: 'trip/b.jpg', name: 'b.jpg' },
+    { id: 'img_2_c.jpg', relPath: 'trip/c.jpg', name: 'c.jpg' },
+    { id: 'img_3_d.jpg', relPath: 'other/d.jpg', name: 'd.jpg' },
+  ];
+  const res = matchResumedItems(
+    reselected,
+    ['img_0_a.jpg', 'img_1_b.jpg'],
+    [
+      { id: 'img_0_a.jpg', relPath: 'trip/a.jpg', name: 'a.jpg' },
+      { id: 'img_1_b.jpg', relPath: 'trip/b.jpg', name: 'b.jpg' },
+      { id: 'old_d', relPath: 'folder/d.jpg', name: 'd.jpg' },
+    ]
+  );
+  assert.deepEqual(
+    res.pendingItems.map((it) => it.name),
+    ['c.jpg']
+  );
+  assert.equal(res.matchedCompletedIds.size, 3);
+});

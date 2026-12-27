@@ -51,6 +51,7 @@ import {
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import {
   buildResultFromObservations,
+  matchResumedItems,
   runBrowserFaceSort,
   type BrowserSortController,
   type BrowserSortInputItem,
@@ -58,6 +59,8 @@ import {
   type SortCheckpointState,
   type SpeedProfile,
 } from '../utils/browserFaceClient';
+import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
+import { recordUserLearningFeedback } from '../utils/learnerWorkerClient';
 import {
   clearAllBrowserData,
   clearFaceCache,
@@ -329,6 +332,7 @@ export function SortView({
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const photosInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
   const controllerRef = useRef<BrowserSortController | null>(null);
   const autoPausedByBgRef = useRef(false);
   const wasRunningRef = useRef(false);
@@ -547,7 +551,36 @@ export function SortView({
     if (rawFiles.length === 0) return;
     cancelLoadRef.current = false;
 
-    const stats = classifyUploadedFiles(rawFiles);
+    let workingFiles = rawFiles;
+    let zipSummary: string | null = null;
+    if (rawFiles.some((f) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip')) {
+      setLoadProgress({
+        label: 'Opening ZIP',
+        message: 'Checking files safely inside ZIP...',
+        done: 0,
+        total: rawFiles.length,
+        etaSeconds: null,
+      });
+      try {
+        const expanded = await expandZipFiles(rawFiles, ['images', 'pdfs'], (p) => {
+          setLoadProgress({
+            label: 'Opening ZIP',
+            message: `Unpacking ${p.zipName}: ${p.currentName}`,
+            done: p.done,
+            total: Math.max(1, p.total),
+            etaSeconds: null,
+          });
+        });
+        workingFiles = expanded.files;
+        zipSummary = formatZipExpandSummary(expanded);
+      } catch (err) {
+        setLoadProgress(null);
+        setError(err instanceof Error ? err.message : 'Could not open ZIP file.');
+        return;
+      }
+    }
+
+    const stats = classifyUploadedFiles(workingFiles);
     setUploadStats(stats);
 
     const startMs = performance.now();
@@ -640,7 +673,9 @@ export function SortView({
     setPickedItems(nextItems);
     setPickedVisibleCount(36);
     setCheckedIds(new Set(nextItems.map((p) => p.id)));
-    setSavedDraft(null);
+    if (!savedDraft?.pendingJob) {
+      setSavedDraft(null);
+    }
 
     let label: string;
     if (fromFolder) {
@@ -658,9 +693,24 @@ export function SortView({
     }
     setSourceLabel(label);
 
+    const resumeHint = savedDraft?.pendingJob
+      ? (() => {
+          const matched = matchResumedItems(
+            nextItems,
+            savedDraft.pendingJob.completedIds,
+            savedDraft.pendingJob.storedItems
+          );
+          return matched.matchedCompletedIds.size > 0
+            ? ` ${matched.matchedCompletedIds.size} already finished — tap Resume sort to finish the remaining ${matched.pendingItems.length}.`
+            : '';
+        })()
+      : '';
+
     setNotice(
       `Ready to sort ${nextItems.length} item${nextItems.length === 1 ? '' : 's'} right on your device` +
         (stats.videos.count > 0 ? ` (${stats.videos.count} video(s) skipped — open Video tab for frames)` : '') +
+        (zipSummary ? ` ${zipSummary}` : '') +
+        resumeHint +
         '.'
     );
   };
@@ -709,9 +759,51 @@ export function SortView({
 
   const checkedItems = pickedItems.filter((p) => checkedIds.has(p.id));
 
+  const handleShowSavedCheckpointResults = (cp: SortCheckpointState) => {
+    const elapsedSec = Math.max(0.1, cp.elapsedBeforeMs / 1000);
+    const doneCount = Math.max(cp.storedItems.length, cp.completedIds.length);
+    const rebuilt = buildResultFromObservations(
+      cp.runId,
+      sourceLabel ?? 'Resumed sort (partial)',
+      cp.allFaces,
+      cp.noFacePaths,
+      cp.unreadableFiles,
+      doneCount,
+      matchThreshold,
+      'On-device (partial)',
+      cp.cacheHits,
+      elapsedSec
+    );
+    const runRecord: StoredBrowserRun = {
+      id: cp.runId,
+      name: sourceLabel ? `${sourceLabel} (partial)` : `Partial sort (${doneCount})`,
+      runType: 'photos',
+      sourceLabel: sourceLabel ?? 'Saved checkpoint',
+      createdAt: Date.now(),
+      matchThreshold,
+      provider: 'On-device (partial)',
+      elapsedSeconds: Number(elapsedSec.toFixed(2)),
+      imagesPerSec: doneCount > 0 ? Number((doneCount / elapsedSec).toFixed(2)) : 0,
+      cacheHits: cp.cacheHits,
+      result: rebuilt,
+      undoStack: [],
+      items: cp.storedItems,
+      thumbnails: cp.thumbnails,
+    };
+    onBrowserRunReady(runRecord);
+    setSelectedClusterId(rebuilt.clusters[0]?.cluster_id ?? null);
+    setNotice(`Showing ${rebuilt.clusters.length} people from ${doneCount} saved photo(s). Reselect the folder anytime to finish the rest.`);
+  };
+
   const runSortWithOptionalResume = async (checkpoint: SortCheckpointState | null) => {
     if (checkedItems.length === 0) {
-      setError('Choose photos, a folder, or a PDF first.');
+      if (checkpoint) {
+        setError(
+          `Your browser cleared the selected file handles on reload. Reselect the same folder, photos, or ZIP and FaceNest will skip all ${checkpoint.completedIds.length} finished item(s) automatically — or tap "Show finished results so far".`
+        );
+      } else {
+        setError('Choose photos, a folder, a PDF, or a ZIP first.');
+      }
       return;
     }
     setError(null);
@@ -1031,6 +1123,15 @@ export function SortView({
       if (activeCluster.centroid?.length) {
         const updatedKnown = rememberKnownPerson(trimmed, activeCluster.centroid, activeCluster.face_ids.length);
         setKnownPeople(updatedKnown);
+        recordUserLearningFeedback({
+          action: 'rename',
+          label: 1,
+          sourceRunId: activeBrowserRun.id,
+          personId: activeCluster.cluster_id,
+          personName: trimmed,
+          similarity: 0.9,
+          embedding: activeCluster.centroid,
+        });
       }
       const next = renameEngineCluster(activeBrowserRun.result, activeCluster.cluster_id, trimmed);
       applyBrowserMutation(`Rename to ${trimmed}`, next);
@@ -1064,6 +1165,16 @@ export function SortView({
       .map(faceConstraintKey);
     const nextConstraints = recordClusterPairCannotLink(keysA, keysB);
     updateConstraints(nextConstraints);
+    recordUserLearningFeedback({
+      action: 'split',
+      label: 0,
+      sourceRunId: activeBrowserRun.id,
+      personId: cA.cluster_id,
+      personName: cA.name,
+      faceAKey: keysA[0],
+      faceBKey: keysB[0],
+      similarity: cA.centroid && cB.centroid ? cosineSimilarity(cA.centroid, cB.centroid) : 0.4,
+    });
     // Record an Undo entry so "Not the same person" can also be undone in one click.
     applyBrowserMutation(`Mark "${cA.name}" ≠ "${cB.name}"`, activeBrowserRun.result, prevConstraints);
     setComparePair(null);
@@ -1090,6 +1201,21 @@ export function SortView({
         .map(faceConstraintKey);
       const updatedConstraints = recordMergeConstraint(targetKeys, sourceKeys);
       updateConstraints(updatedConstraints);
+      recordUserLearningFeedback({
+        action: 'merge',
+        label: 1,
+        bulk: false,
+        sourceRunId: activeBrowserRun.id,
+        personId: targetCluster.cluster_id,
+        personName: targetCluster.name,
+        faceAKey: targetKeys[0],
+        faceBKey: sourceKeys[0],
+        similarity:
+          targetCluster.centroid && sourceCluster.centroid
+            ? cosineSimilarity(targetCluster.centroid, sourceCluster.centroid)
+            : 0.5,
+        embedding: sourceCluster.centroid,
+      });
       const next = mergeEngineClusters(activeBrowserRun.result, targetId, sourceId);
       applyBrowserMutation(label, next, prevConstraints);
       setComparePair(null);
@@ -1116,6 +1242,15 @@ export function SortView({
       let latestConstraints = prevConstraints;
       for (const rec of outcome.constraintRecords) {
         latestConstraints = recordMergeConstraint(rec.targetKeys, rec.sourceKeys);
+        recordUserLearningFeedback({
+          action: 'merge',
+          label: 1,
+          bulk: true,
+          sourceRunId: activeBrowserRun.id,
+          faceAKey: rec.targetKeys[0],
+          faceBKey: rec.sourceKeys[0],
+          similarity: Math.max(0.35, matchThreshold),
+        });
       }
       updateConstraints(latestConstraints);
       applyBrowserMutation(
@@ -1609,7 +1744,7 @@ export function SortView({
       <input
         ref={photosInputRef}
         type="file"
-        accept="image/*,application/pdf"
+        accept="image/*,application/pdf,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose photos input"
@@ -1626,6 +1761,19 @@ export function SortView({
         multiple
         className="sr-only"
         aria-label="Choose PDFs input"
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.currentTarget.value = '';
+          void ingestFiles(files, false);
+        }}
+      />
+      <input
+        ref={zipInputRef}
+        type="file"
+        accept=".zip,application/zip"
+        multiple
+        className="sr-only"
+        aria-label="Choose ZIP input"
         onChange={(e) => {
           const files = e.target.files ? Array.from(e.target.files) : [];
           e.currentTarget.value = '';
@@ -1692,17 +1840,39 @@ export function SortView({
           <div className="text-xs space-y-0.5">
             <p className="font-medium text-sm">Unfinished sort saved</p>
             <p className="text-[var(--fn-muted)] tabular-nums">
-              {pendingJob.completedIds.length} of {pendingJob.total} items completed before closing. Pick up right where you left off.
+              {pendingJob.completedIds.length} of {pendingJob.total} items finished before closing.{' '}
+              {checkedItems.length === 0
+                ? 'Reselect the same photos/folder/ZIP to skip finished items and continue, or view finished results right now.'
+                : 'Ready to skip finished items and finish the rest.'}
             </p>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void runSortWithOptionalResume(pendingJob)}
-              className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Play className="w-3.5 h-3.5" /> Resume sort
-            </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {checkedItems.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => folderInputRef.current?.click()}
+                className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" /> Reselect &amp; resume
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void runSortWithOptionalResume(pendingJob)}
+                className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" /> Resume sort
+              </button>
+            )}
+            {pendingJob.allFaces.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleShowSavedCheckpointResults(pendingJob)}
+                className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium cursor-pointer"
+              >
+                Show finished results
+              </button>
+            )}
             <button
               type="button"
               onClick={async () => {
@@ -1768,6 +1938,14 @@ export function SortView({
                 >
                   <FileText className="w-4 h-4" />
                   Choose PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => zipInputRef.current?.click()}
+                  className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" />
+                  Choose ZIP
                 </button>
               </div>
               <p className="text-[11px] text-[var(--fn-muted)]">

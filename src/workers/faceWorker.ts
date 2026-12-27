@@ -256,17 +256,17 @@ async function inspectWebGpuSupport(): Promise<{ ok: boolean; reason: string | n
   try {
     const nav = self.navigator as Navigator & { gpu?: { requestAdapter: () => Promise<unknown | null> } };
     if (!nav?.gpu) {
-      return { ok: false, reason: 'This browser does not expose WebGPU (navigator.gpu missing).' };
+      return { ok: false, reason: 'This browser does not support graphics speedup, so FaceNest is using regular device mode.' };
     }
     const adapter = await nav.gpu.requestAdapter();
     if (!adapter) {
-      return { ok: false, reason: 'No compatible WebGPU graphics adapter found on this device.' };
+      return { ok: false, reason: 'No supported graphics chip was found on this device, so FaceNest is using regular device mode.' };
     }
     return { ok: true, reason: null };
   } catch (err) {
     return {
       ok: false,
-      reason: `WebGPU adapter check failed: ${err instanceof Error ? err.message : String(err)}`,
+      reason: `Graphics speedup could not start (${err instanceof Error ? err.message : String(err)}), so FaceNest is using regular device mode.`,
     };
   }
 }
@@ -509,16 +509,16 @@ async function ensureInitialized(
           await releaseSessionSafe(detGpu);
           await releaseSessionSafe(recGpu);
           gpuStatus = 'fallback';
-          gpuReason = `Self-test mismatch: ${parity.reason}. Using CPU.`;
-          const gpuNote = `Graphics acceleration did not match CPU (${parity.reason}). Using verified CPU mode.`;
+          gpuReason = `Graphics speedup did not match regular mode (${parity.reason}). Using regular mode instead.`;
+          const gpuNote = `Graphics speedup did not match regular device mode (${parity.reason}), so FaceNest switched to regular mode for accurate results.`;
           fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
         } catch (gpuErr) {
           await releaseSessionSafe(detGpu);
           await releaseSessionSafe(recGpu);
           const msg = gpuErr instanceof Error ? gpuErr.message : String(gpuErr);
           gpuStatus = 'fallback';
-          gpuReason = `Failed to start WebGPU: ${msg}. Using CPU.`;
-          const gpuNote = `Graphics acceleration unavailable (${msg}). Using verified CPU mode.`;
+          gpuReason = `Graphics speedup could not start (${msg}). Using regular mode instead.`;
+          const gpuNote = `Graphics speedup is unavailable right now (${msg}), so FaceNest switched to regular mode.`;
           fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
         }
       }
@@ -865,17 +865,21 @@ self.onmessage = async (event: MessageEvent) => {
             const dets270 = (await detectOnRgba(rot270.rgba, rot270.width, rot270.height, inputSize, scoreThresh)).filter(
               (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
             );
-            const rot90 = rotateRgbaQuarterTurn(rgba, msg.width, msg.height, 90);
-            const dets90 = (await detectOnRgba(rot90.rgba, rot90.width, rot90.height, inputSize, scoreThresh)).filter(
-              (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
-            );
+            // Skip the second 90° pass when 270° already found clear human faces.
+            const rot270Clear = dets270.length > 0 && dets270.every((d) => d.score >= 0.72);
+            const rot90 = rot270Clear ? null : rotateRgbaQuarterTurn(rgba, msg.width, msg.height, 90);
+            const dets90 = rot90
+              ? (await detectOnRgba(rot90.rgba, rot90.width, rot90.height, inputSize, scoreThresh)).filter(
+                  (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
+                )
+              : [];
             if (dets270.length >= dets90.length && dets270.length > 0) {
               workRgba = rot270.rgba;
               workW = rot270.width;
               workH = rot270.height;
               appliedRotation = 270;
               dets = dets270;
-            } else if (dets90.length > 0) {
+            } else if (rot90 && dets90.length > 0) {
               workRgba = rot90.rgba;
               workW = rot90.width;
               workH = rot90.height;

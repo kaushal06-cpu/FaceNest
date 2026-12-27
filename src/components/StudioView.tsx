@@ -28,6 +28,7 @@ import {
   type TrackCategory,
 } from '../data/royaltyFreeTracks';
 import { publicAssetUrl } from '../utils/assetUrl';
+import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
 import type { BackendHealth } from '../types/facenest';
 import {
   getDraftRecord,
@@ -470,12 +471,31 @@ export function StudioView({
     setNotice(label ?? `Loaded ${items.length} photo(s). Preview, reorder, or export below.`);
   };
 
-  const ingestImages = (files: File[]) => {
+  const ingestImages = async (files: File[]) => {
     setError(null);
     setNotice(null);
-    const images = files.filter(isImageFile);
+    let working = files;
+    let zipSummary: string | null = null;
+    if (files.some((f) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip')) {
+      setNotice('Opening ZIP safely on your device...');
+      try {
+        const expanded = await expandZipFiles(files, ['images', 'audio'], (p) => {
+          setNotice(`Unpacking ${p.zipName} (${p.done}/${Math.max(1, p.total)}): ${p.currentName}`);
+        });
+        working = expanded.files;
+        zipSummary = formatZipExpandSummary(expanded);
+        const zipAudio = working.find(isAudioFile);
+        if (zipAudio) {
+          void applyMusicFile(zipAudio, zipAudio.name, null);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not open ZIP file.');
+        return;
+      }
+    }
+    const images = working.filter(isImageFile);
     if (images.length === 0) {
-      setError('No supported images found in your selection.');
+      setError(`${zipSummary ? `${zipSummary} ` : ''}No supported images found in your selection.`);
       return;
     }
     const items: StudioPhoto[] = images.map((file, idx) => ({
@@ -484,7 +504,7 @@ export function StudioView({
       name: file.name,
       previewUrl: URL.createObjectURL(file),
     }));
-    replacePhotos(items);
+    replacePhotos(items, zipSummary ? `Loaded ${items.length} photo(s). ${zipSummary}` : undefined);
   };
 
   const loadFromActiveRun = () => {
@@ -501,13 +521,13 @@ export function StudioView({
   const handleFolderPicked = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     e.currentTarget.value = '';
-    if (files.length) ingestImages(files);
+    if (files.length) void ingestImages(files);
   };
 
   const handlePhotosPicked = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     e.currentTarget.value = '';
-    if (files.length) ingestImages(files);
+    if (files.length) void ingestImages(files);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -515,12 +535,12 @@ export function StudioView({
     setIsDraggingOver(false);
     const files = Array.from(e.dataTransfer.files ?? []);
     const audio = files.find(isAudioFile);
-    if (audio && !files.some(isImageFile)) {
+    if (audio && !files.some(isImageFile) && !files.some((f) => f.name.toLowerCase().endsWith('.zip'))) {
       void applyMusicFile(audio, audio.name, null);
       setNotice(`Selected audio: ${audio.name}`);
       return;
     }
-    if (files.length) ingestImages(files);
+    if (files.length) void ingestImages(files);
   };
 
   const handleMusicPicked = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -879,7 +899,7 @@ export function StudioView({
       <input
         ref={photosInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose slideshow photos input"

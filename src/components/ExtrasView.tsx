@@ -23,6 +23,7 @@ import { recordMergeConstraint } from '../utils/clusteringConstraints';
 import { rememberKnownPerson } from '../utils/knownPeople';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import { analyzeSingleImageInBrowser } from '../utils/browserFaceClient';
+import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
 import {
   getBrowserRun,
   getDraftRecord,
@@ -401,9 +402,26 @@ export function ExtrasView({
     setNotice(null);
     setDupScanNote(null);
     clearDupPreviews();
-    const images = files.filter(isImageFile);
+    let working = files;
+    let zipSummary: string | null = null;
+    if (files.some((f) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip')) {
+      setNotice('Opening ZIP safely on your device...');
+      try {
+        const expanded = await expandZipFiles(files, ['images'], (p) => {
+          setNotice(`Unpacking ${p.zipName} (${p.done}/${Math.max(1, p.total)}): ${p.currentName}`);
+        });
+        working = expanded.files;
+        zipSummary = formatZipExpandSummary(expanded);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not open ZIP file.';
+        setDupScanError(msg);
+        setError(msg);
+        return;
+      }
+    }
+    const images = working.filter(isImageFile);
     if (images.length === 0) {
-      const msg = 'No supported images found in your selection.';
+      const msg = `${zipSummary ? `${zipSummary} ` : ''}No supported images found in your selection.`;
       setDupScanError(msg);
       setError(msg);
       return;
@@ -627,18 +645,33 @@ export function ExtrasView({
     setNotice('Restored excluded blurry photos back into the run.');
   };
 
-  const handlePdfFilesPicked = (e: ChangeEvent<HTMLInputElement>) => {
+  const handlePdfFilesPicked = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
     e.currentTarget.value = '';
     if (files.length === 0) return;
-    const imgs = files.filter(isImageFile);
+    let working = files;
+    let zipSummary: string | null = null;
+    if (files.some((f) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip')) {
+      setNotice('Opening ZIP safely on your device...');
+      try {
+        const expanded = await expandZipFiles(files, ['images'], (p) => {
+          setNotice(`Unpacking ${p.zipName} (${p.done}/${Math.max(1, p.total)}): ${p.currentName}`);
+        });
+        working = expanded.files;
+        zipSummary = formatZipExpandSummary(expanded);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not open ZIP file.');
+        return;
+      }
+    }
+    const imgs = working.filter(isImageFile);
     if (imgs.length === 0) {
-      setError('No supported images found for the PDF.');
+      setError(`${zipSummary ? `${zipSummary} ` : ''}No supported images found for the PDF.`);
       return;
     }
     setError(null);
     setPdfFiles(imgs);
-    setNotice(`Selected ${imgs.length} photo(s) for Contact Sheet PDF.`);
+    setNotice(`Selected ${imgs.length} photo(s) for Contact Sheet PDF.${zipSummary ? ` ${zipSummary}` : ''}`);
   };
 
   const handleContactSheetPdf = async () => {
@@ -855,7 +888,7 @@ export function ExtrasView({
       <input
         ref={dupPhotosRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose duplicate photos input"
@@ -868,11 +901,11 @@ export function ExtrasView({
       <input
         ref={pdfPhotosRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose PDF photos input"
-        onChange={handlePdfFilesPicked}
+        onChange={(e) => void handlePdfFilesPicked(e)}
       />
 
       <section className="pb-7 border-b border-[var(--fn-border)] flex flex-col sm:flex-row sm:items-end justify-between gap-4">

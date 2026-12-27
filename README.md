@@ -19,8 +19,17 @@ FaceNest sorts photos, PDF pages, and video frames by person **directly inside y
   - **Crowd / group mode**: adaptive overlapping multi-scale tiled detection (2×2 up to 4×4 + full-frame) with NMS deduplication supporting up to 2,000 faces per photo.
   - **Review gating & review screen**: blurry or low-confidence faces that sit close to multiple people are routed to **`Review/`** instead of guessing. A dedicated **Review** panel shows both Review faces and uncertain assigned matches for one-tap assign, move, or split.
   - **Remembered people across sorts**: custom names (ignoring generic `"Person N"`) and their blended embeddings are stored in `localStorage` and matched one-to-one on future sorts, with per-person **Forget** and **Forget all** controls.
-  - **Non-freezing phone folder loading & checkpointing**: files ingest in batches of 24 with yielding, and `thumbWorker.ts` generates compact JPEG thumbnails off the main thread for the visible slice only. Lightweight `sort_job_checkpoint` records persist every 10 items (or 2s) and **Find My People** saves `find_draft` and completed runs to History for reload resume and reopening.
+  - **Non-freezing phone folder loading & checkpointing**: files ingest in batches of 24 with yielding, and `thumbWorker.ts` generates compact JPEG thumbnails off the main thread for the visible slice only. Images decode and downscale once inside a worker (`decodeRgbaInWorker`), and **Sort** and **Find My People** share a `:v4` face cache (`sharedFaceCacheKey`) so nothing is scanned twice.
+  - **Reload resume & instant Pause**: lightweight `sort_job_checkpoint` records persist every 10 items (or 2s). After reload with no files selected, **Sort** lets you **Show finished results** immediately or **Reselect & resume** to skip already-finished items by ID, relative path, or name. **Pause** reacts immediately (< 1s) in both Sort and Find My People.
+  - **Plain wording & bulk Find My People controls**: uses `"How sure should FaceNest be?"` (`Show more matches` / `Only sure matches`), **`Sure`**, **`Maybe`**, **`Not found`**, and **Save ZIP + list**. Includes **Confirm all** / **Reject all** on **Sure**, **Maybe**, and a single one-click **Confirm all matches** / **Reject all matches** covering both with one **Undo**.
+  - **Safe worker ZIP upload in every tab**: **Sort**, **Find My People**, **Video**, **Studio**, and **Extras** unzip archives in `zipWorker.ts` (including subfolders, skipping unsupported files with a count, blocking path traversal, oversized archives, and zip bombs).
   - **Mobile previews & stability**: Object URLs are keyed to run ID/count instead of object identity, and broken preview URLs fall back cleanly to initials/filename badges instead of blank boxes.
+- **On-Device Automatic Learning (`Learned` tab)**
+  - **100% local (`localStorage`)** — zero network calls and no retraining of the face embedding model.
+  - Records every confirm, reject, merge, move, rename, and split with **single actions at full weight (`1.0`)** and **bulk actions at lighter weight (`0.35`)**, plus optional one-tap reject reasons (`Wrong person`, `Too blurry`, `Not a face`).
+  - Keeps **hard cannot-link pairs**, **diverse per-person references** (cap 12: front, side, blurred), and high-confidence provisional examples (`>= 0.72`) that user rejections always override.
+  - Trains a lightweight L2-regularized logistic scorer + per-person thresholds in `learnerWorker.ts` with **automatic version rollback** if weighted accuracy drops below the previous version.
+  - Deleting a saved run from History purges its learned entries, and **What FaceNest learned** includes **Update from my choices** and **Reset**.
 - **Rich Uploads & PDF Support**
   - Drag and drop photos, folders (`webkitdirectory` on PC browsers, multi-photo selection everywhere), PDFs, and videos.
   - Shows exact **counts and byte sizes** for Images, Videos, PDFs, and Unsupported files (with expandable list).
@@ -100,20 +109,20 @@ All 40 bundled stereo MP3 loops under `public/audio/` are released under **[CC0 
 - Retro: `rainy_notebook_lofi.mp3`, `retro_polaroid.mp3`, `midnight_train.mp3`, `tape_deck_memories.mp3`, `vinyl_sunday.mp3`, `city_lights_synth.mp3`, `cassette_window_lofi.mp3`
 - Celebration: `rooftop_confetti.mp3`, `birthday_sparkler.mp3`, `festival_drums.mp3`, `lantern_parade_beat.mp3`
 
-## Verified 276-Photo Benchmark (Node WASM, Single-Threaded)
+## Verified 276-Photo Benchmark (Node WASM)
 
 Measured on the 276 real JPGs in `public/assets/aistudio/` using the bundled `det_500m.onnx` (dynamic `[1, 3, "?", "?"]` input) and `w600k_mbf.onnx` models (match threshold `0.34`, blur floor `15`, min face `36 px`):
 
-| Run | Mode / Settings | Time | Speed | Total Faces | People (Multi / Solo) | Others | Review | No Face | Same-Photo Violations |
+| Run | Mode / Settings | Workers × Threads | Time | Speed | vs `2.9 img/s` | Total Faces | People | Others | Review |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Before (old defaults) | `0.45 / det 0.58 / blur 45 / 40 px` | — | — | — | 91 (43 / 48) | — | 287 | — | 0 |
-| Before (pre-`Others`) | Responsive (`640 / 960`) | 110.50 s | 2.50 img/s | — | 90 (49 / 41) | — | 231 | — | 0 |
-| Before (pre-`Others`) | Fast | 79.99 s | 3.45 img/s | — | — | — | — | — | 0 |
-| After (`v3.6`) | Responsive (`640 / 960 / det 0.42`) | **65.66 s** | **4.20 img/s** | 687 | **66 (61 / 5)** | **38** (24 photos) | **221** (66 photos) | 41 | **0** |
-| After (`v3.6`) | Fast profile (`480 / 768 / det 0.42`) | **51.08 s** | **5.40 img/s** | 623 | **51 (47 / 4)** | **26** (21 photos) | **222** (70 photos) | 47 | **0** |
-| After (`v3.6`) | Fast scan toggle (`320 / 640 / det 0.45`) | **37.84 s** | **7.29 img/s** | 552 | **38 (36 / 2)** | **23** (16 photos) | **203** (65 photos) | 57 | **0** |
+| Baseline (reported) | Pre-Phase 1 | — | — | 2.90 img/s | 1.00× | — | — | — | — |
+| Before (`v3.6`) | Responsive (`640 / 960 / det 0.42`) | 1w × 1t | 65.66 s | 4.20 img/s | 1.45× | 687 | 66 | 38 | 221 |
+| Phase 1 | Desktop (`960 / 640`, worker decode) | 1w × 1t | 60.75 s | 4.54 img/s | 1.57× | 670 | 69 | 40 | 193 |
+| Phase 1 | Phone-size (`640 / 480`) | 1w × 1t | 49.16 s | 5.61 img/s | 1.93× | 544 | 44 | 29 | 176 |
+| Phase 1 | Desktop (`960 / 640`, `< 4 cores`) | 3w × 1t | **41.76 s** | **6.61 img/s** | **2.28×** | 670 | 69 | 40 | 193 |
+| Phase 1 | Desktop Fast (`768 / 480`, `< 4 cores`) | 3w × 1t | **30.29 s** | **9.11 img/s** | **3.14×** | 607 | 53 | 28 | 200 |
 
-Top 10 cluster sizes (after, Responsive): `[66, 60, 47, 31, 20, 11, 9, 8, 8, 7]`. All 276 photos decoded with `0` unreadable errors.
+Single-worker desktop breakdown (`60.75 s`): decode `8.30 s`, detection `24.37 s`, alignment `0.75 s`, recognition `26.57 s`, clustering `0.50 s`. Multi-worker (`3w × 1t`) produced identical face/person/Others/Review counts (`670 / 69 / 40 / 193`). All 276 photos decoded with `0` unreadable errors.
 
 ## Known Limits
 
@@ -140,6 +149,13 @@ Please verify the following directly on a real Android phone (Chrome) and iPhone
 8. Offline PWA install and offline playback of all 40 CC0 audio tracks.
 
 ## Changelog
+
+- **v3.7 — Phase 1 Speed (2.28×–3.14×), Reload Resume, Safe ZIP Worker & On-Device Learning**
+  - **Speed**: moved image decode/downscale into `thumbWorker.ts`, added shared `:v4` face cache across Sort & Find People, maximized `workers × threads < cores` via `computeWorkerAndThreadPlan`, enforced COOP/COEP/CORP in `vite.config.ts`, `public/_headers`, and `src/sw.ts` (for GitHub Pages), and skipped redundant `rot90` retries when `rot270` finds a clear face. Reached **6.61 img/s** (`41.76 s`, 2.28×) and **9.11 img/s** (`30.29 s`, 3.14×) on 276 real photos vs `2.9 img/s` baseline.
+  - **Reliability & UX**: fixed Sort reload resume with **Show finished results** + **Reselect & resume** (`matchResumedItems`), made Pause react immediately (< 1s) in Sort & Find People, saved Find My People match previews + decisions to History for full reopen, added plain labels (`"How sure should FaceNest be?"`, `Sure`, `Maybe`, `Not found`, `Save ZIP + list`), added Confirm/Reject all on **Sure**, **Maybe**, and **All matches** with Undo.
+  - **Safe ZIP worker**: added `zipSecurity.ts`, `zipWorker.ts`, and `zipWorkerClient.ts` across all 5 tabs (subfolders, skip unsupported count, path traversal/zip bomb/size guards, zero new npm dependencies).
+  - **On-device learning**: added `localLearner.ts`, `learnerWorker.ts`, `learnerWorkerClient.ts`, and the **Learned** tab (`"What FaceNest learned"`) with single (`1.0`) vs bulk (`0.35`) feedback weights, optional reject reasons, hard cannot-link pairs, diverse per-person references (cap 12), provisional auto-examples (`>= 0.72`) overridden by user rejection, versioned scorer with automatic rollback, History delete cascade, and **Reset**.
+  - Updated `npm test` to include `zipSecurity.test.ts` and `localLearner.test.ts` (**63/63 passing**), and bumped mobile nav tap targets to `min-h-[44px]`.
 
 - **v3.6 — `Others` Folder, Find My People History & Resume, Strict Thread Budget, Worker Thumbnails & 40 CC0 Tracks**
   - Added `separateOthersFromClusters` (`src/engine/facenestEngine.ts`) to move unnamed single-face background/small (`< 85 px`) detections into **`Others/`**, wired through `browserFaceClient.ts`, `SortedResultsBrowser.tsx`, `SortView.tsx`, and ZIP exports.

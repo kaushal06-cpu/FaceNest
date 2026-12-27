@@ -19,6 +19,7 @@ import {
   type BrowserSortInputItem,
   type BrowserSortProgress,
 } from '../utils/browserFaceClient';
+import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
 import {
   clearVideoRunFrames,
   deleteDraftRecord,
@@ -577,17 +578,43 @@ export function VideoExtractView({
     }
   };
 
+  const handleVideoFileOrZip = async (file: File | null) => {
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith('.zip') || file.type === 'application/zip') {
+      setError(null);
+      setNotice('Opening ZIP safely on your device...');
+      try {
+        const res = await expandZipFiles([file], ['videos'], (p) => {
+          setNotice(`Unpacking ${p.zipName} (${p.done}/${Math.max(1, p.total)}): ${p.currentName}`);
+        });
+        const firstVideo = res.files.find(isVideoFile) ?? null;
+        const summary = formatZipExpandSummary(res);
+        if (!firstVideo) {
+          setError(`${summary ?? ''} No supported video found inside that ZIP.`.trim());
+          return;
+        }
+        setNotice(`${summary ?? 'ZIP opened.'} Loaded ${firstVideo.name}.`);
+        await ingestVideo(firstVideo);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not open ZIP file.');
+      }
+      return;
+    }
+    await ingestVideo(file);
+  };
+
   const handleVideoPicked = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] ?? null;
     e.currentTarget.value = '';
-    void ingestVideo(file);
+    void handleVideoFileOrZip(file);
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    const file = Array.from(e.dataTransfer.files ?? []).find(isVideoFile) ?? e.dataTransfer.files?.[0] ?? null;
-    void ingestVideo(file);
+    const all = Array.from(e.dataTransfer.files ?? []);
+    const file = all.find(isVideoFile) ?? all.find((f) => f.name.toLowerCase().endsWith('.zip')) ?? all[0] ?? null;
+    void handleVideoFileOrZip(file);
   };
 
   const activeDecoder: 'webcodecs' | 'ffmpeg-wasm' | 'browser-video' =
@@ -1072,7 +1099,7 @@ export function VideoExtractView({
       <input
         ref={videoInputRef}
         type="file"
-        accept="video/*"
+        accept="video/*,.zip,application/zip"
         className="sr-only"
         aria-label="Choose video input"
         onChange={handleVideoPicked}

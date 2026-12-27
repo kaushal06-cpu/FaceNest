@@ -11,6 +11,7 @@ import { VideoExtractView } from './components/VideoExtractView';
 import { StudioView } from './components/StudioView';
 import { HistoryView } from './components/HistoryView';
 import { ExtrasView } from './components/ExtrasView';
+import { LearnedPanel } from './components/LearnedPanel';
 import {
   saveBrowserRun,
   type MediaHistoryRecord,
@@ -34,6 +35,7 @@ const TABS: Array<{ id: AppTab; label: string }> = [
   { id: 'studio', label: 'Studio' },
   { id: 'history', label: 'History' },
   { id: 'extras', label: 'Extras' },
+  { id: 'learned', label: 'Learned' },
 ];
 
 export default function App() {
@@ -294,7 +296,7 @@ export default function App() {
           </div>
 
           <nav
-            className="sm:hidden flex items-center justify-between border-t border-[var(--fn-border)] -mx-4 px-4"
+            className="sm:hidden flex items-center gap-1 overflow-x-auto border-t border-[var(--fn-border)] -mx-4 px-4"
             aria-label="Mobile navigation"
           >
             {TABS.map((tab) => {
@@ -304,7 +306,7 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`text-[12px] font-medium min-h-[42px] px-2 py-2.5 border-b-2 fn-transition cursor-pointer whitespace-nowrap ${
+                  className={`text-[12px] font-medium min-h-[44px] px-2.5 py-2.5 border-b-2 fn-transition cursor-pointer whitespace-nowrap ${
                     active
                       ? 'text-[var(--fn-ink)] border-[var(--fn-accent)]'
                       : 'text-[var(--fn-muted)] hover:text-[var(--fn-ink)] border-transparent'
@@ -460,6 +462,12 @@ export default function App() {
             }}
           />
         </div>
+
+        {activeTab === 'learned' && (
+          <div>
+            <LearnedPanel />
+          </div>
+        )}
       </main>
 
       <footer className="border-t border-[var(--fn-border)] py-6 px-4 sm:px-8">

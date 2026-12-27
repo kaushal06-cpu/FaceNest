@@ -17,6 +17,7 @@ import {
 import { sanitizeFolderName } from '../engine/facenestEngine';
 import { clearClusteringConstraints } from '../utils/clusteringConstraints';
 import { clearKnownPeople } from '../utils/knownPeople';
+import { purgeLearningForRun, resetAllLearning } from '../utils/localLearner';
 import { clearAllOpfsVideos, deleteOpfsFile, getOpfsVideosTotalBytes } from '../utils/opfsStorage';
 import {
   clearAllBrowserData,
@@ -441,6 +442,7 @@ export function HistoryView({
 
   const handleDeleteBrowser = async (id: string) => {
     await deleteBrowserRun(id);
+    purgeLearningForRun(id);
     setBrowserRuns((prev) => prev.filter((r) => r.id !== id));
     setStorage(await getStorageEstimateInfo());
   };
@@ -451,6 +453,7 @@ export function HistoryView({
       await deleteOpfsFile(entry.opfsFileKey).catch(() => {});
     }
     await deleteMediaHistoryEntry(id);
+    purgeLearningForRun(id);
     setMediaHistory((prev) => prev.filter((m) => m.id !== id));
     setStorage(await getStorageEstimateInfo());
     setOpfsStats(await getOpfsVideosTotalBytes());
@@ -505,6 +508,7 @@ export function HistoryView({
                     await clearAllOpfsVideos();
                     clearClusteringConstraints();
                     clearKnownPeople();
+                    resetAllLearning();
                     onAllDataCleared();
                     setConfirmClearAll(false);
                     setNotice('Cleared all device data (runs, OPFS videos, people memory, cache, and frames). Cloud backups were not deleted.');

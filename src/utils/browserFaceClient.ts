@@ -40,6 +40,66 @@ import {
   isValidAssetResponse,
   preflightVerifyEngineAssets,
 } from './engineAssets';
+import { decodeRgbaInWorker } from './thumbWorkerClient';
+
+/**
+ * Shared cache key used by BOTH Sort and Find People so nothing is ever scanned twice.
+ */
+export function sharedFaceCacheKey(
+  sha256: string,
+  inputSize: number,
+  recModel: RecModelKind,
+  crowdMode: boolean
+): string {
+  return `${sha256}:${inputSize}:${recModel}:${crowdMode ? 'crowd' : 'std'}:v4`;
+}
+
+/**
+ * Ordered candidate cache keys for reading reusable embeddings across Sort and Find People
+ * (exact match first, then higher/other detector sizes and legacy keys from the same model).
+ */
+export function getCandidateCacheKeys(
+  sha256: string,
+  inputSize: number,
+  recModel: RecModelKind,
+  crowdMode: boolean
+): string[] {
+  const mode = crowdMode ? 'crowd' : 'std';
+  const sizes = Array.from(new Set([inputSize, 640, 480, 320]));
+  const keys: string[] = [];
+  for (const s of sizes) {
+    keys.push(`${sha256}:${s}:${recModel}:${mode}:v4`);
+  }
+  // If crowdMode wasn't cached, a non-crowd scan isn't high enough recall; conversely a crowd
+  // scan has strictly higher recall so non-crowd callers can safely reuse it.
+  if (!crowdMode) {
+    keys.push(`${sha256}:${inputSize}:${recModel}:crowd:v4`);
+  }
+  // Legacy keys so existing user caches aren't thrown away after upgrading.
+  keys.push(`${sha256}:${inputSize}:${recModel}:${mode}:cpu3`);
+  keys.push(`${sha256}:${inputSize}:${recModel}:${mode}:fp1`);
+  return keys;
+}
+
+async function lookupSharedFaceCache(
+  sha256: string,
+  inputSize: number,
+  recModel: RecModelKind,
+  crowdMode: boolean
+) {
+  const candidates = getCandidateCacheKeys(sha256, inputSize, recModel, crowdMode);
+  for (const key of candidates) {
+    const cached = await getCachedFaces(key);
+    if (
+      cached &&
+      isValidFaceCacheEntry(cached.faces) &&
+      hasValidNormalizedBoxes(cached.faces, cached.width, cached.height)
+    ) {
+      return cached;
+    }
+  }
+  return null;
+}
 
 export type RecModelKind = 'mbf' | 'r50';
 
@@ -837,6 +897,20 @@ async function decodeBlobToRgba(
   previewBlob: Blob;
   thumbBlob?: Blob;
 }> {
+  // Fast path: decode + downscale + optional 360px JPEG thumb off the main thread in thumbWorker.
+  if (!isHeicFileOrName({ name: fileName, mimeType: blob.type })) {
+    const workerDecoded = await decodeRgbaInWorker(blob, maxSide, options);
+    if (workerDecoded) {
+      return {
+        rgba: workerDecoded.rgba,
+        width: workerDecoded.width,
+        height: workerDecoded.height,
+        previewBlob: blob,
+        thumbBlob: workerDecoded.thumbBlob,
+      };
+    }
+  }
+
   const canvas = document.createElement('canvas');
   let srcW = 0;
   let srcH = 0;
@@ -1087,13 +1161,9 @@ export async function analyzeBlobWithSlot(
   if (useCache) {
     try {
       const hash = await fastSha256Blob(blob);
-      cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:fp1`;
-      const cached = await getCachedFaces(cacheKey);
-      if (
-        cached &&
-        isValidFaceCacheEntry(cached.faces) &&
-        hasValidNormalizedBoxes(cached.faces, cached.width, cached.height)
-      ) {
+      cacheKey = sharedFaceCacheKey(hash, inputSize, recModel, Boolean(options.crowdMode));
+      const cached = await lookupSharedFaceCache(hash, inputSize, recModel, Boolean(options.crowdMode));
+      if (cached) {
         return {
           provider: slot.provider || 'WASM',
           faces: hydrateNormalizedBoxes(cached.faces, cached.width, cached.height),
@@ -1286,6 +1356,39 @@ export interface SortCheckpointState {
   faceSeq: number;
 }
 
+/**
+ * Matches newly reselected items against a saved checkpoint's completed IDs/paths/names
+ * so resuming after a page reload skips finished photos reliably.
+ */
+export function matchResumedItems<T extends { id: string; relPath?: string; name?: string }>(
+  items: T[],
+  completedIds: string[],
+  completedStoredItems: Array<{ id: string; relPath?: string; name?: string }> = []
+): { pendingItems: T[]; matchedCompletedIds: Set<string> } {
+  const idSet = new Set(completedIds);
+  const relSet = new Set<string>();
+  const nameSet = new Set<string>();
+  for (const s of completedStoredItems) {
+    if (s.id) idSet.add(s.id);
+    if (s.relPath) relSet.add(s.relPath);
+    if (s.name) nameSet.add(s.name);
+  }
+  const matchedCompletedIds = new Set<string>();
+  const pendingItems: T[] = [];
+  for (const it of items) {
+    if (
+      idSet.has(it.id) ||
+      (it.relPath && relSet.has(it.relPath)) ||
+      (it.name && nameSet.has(it.name) && idSet.size > 0 && completedStoredItems.length > 0)
+    ) {
+      matchedCompletedIds.add(it.id);
+    } else {
+      pendingItems.push(it);
+    }
+  }
+  return { pendingItems, matchedCompletedIds };
+}
+
 export async function runBrowserFaceSort(
   items: BrowserSortInputItem[],
   options: {
@@ -1341,6 +1444,23 @@ export async function runBrowserFaceSort(
   const controller: BrowserSortController = {
     pause: () => {
       paused = true;
+      // Emit paused status immediately (< 1s) instead of waiting for an in-flight worker call.
+      if (!cancelled) {
+        options.onProgress({
+          status: 'paused',
+          provider: activeProvider === 'initializing' ? (sharedProvider ?? 'WASM') : activeProvider,
+          done: doneCount,
+          total: items.length,
+          percent: items.length ? (doneCount / items.length) * 100 : 0,
+          imagesPerSec: currentIps(),
+          elapsedSeconds: (baseElapsedMs + (performance.now() - startMs)) / 1000,
+          etaSeconds: null,
+          cacheHits,
+          currentName: '',
+          message: 'Paused. Tap Resume to continue sorting.',
+          ...runtimeMeta(),
+        });
+      }
     },
     resume: () => {
       paused = false;
@@ -1454,7 +1574,9 @@ export async function runBrowserFaceSort(
   const keepLocalCopy = Boolean(options.keepLocalCopy);
   let faceSeq = cp?.faceSeq ?? 0;
 
-  const pendingItems = items.filter((it) => !completedSet.has(it.id));
+  const { pendingItems } = cp
+    ? matchResumedItems(items, cp.completedIds, cp.storedItems)
+    : { pendingItems: items.filter((it) => !completedSet.has(it.id)) };
   let lastLivePhotoMs = 0;
   let cursor = 0;
 
@@ -1568,14 +1690,13 @@ export async function runBrowserFaceSort(
   const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
       const hash = await fastSha256Blob(item.blob);
-      const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:cpu3`;
-      const cached = await getCachedFaces(cacheKey);
-      const validCached =
-        cached &&
-        isValidFaceCacheEntry(cached.faces) &&
-        hasValidNormalizedBoxes(cached.faces, cached.width, cached.height)
-          ? cached
-          : null;
+      const cacheKey = sharedFaceCacheKey(hash, inputSize, recModel, Boolean(options.crowdMode));
+      const validCached = await lookupSharedFaceCache(
+        hash,
+        inputSize,
+        recModel,
+        Boolean(options.crowdMode)
+      );
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
       let directThumbBlob: Blob | undefined;
@@ -1601,6 +1722,8 @@ export async function runBrowserFaceSort(
           thumbMaxEdge: 360,
           thumbQuality: 0.76,
         });
+        await waitIfPaused();
+        if (cancelled) return;
         previewBlob = decoded.previewBlob;
         directThumbBlob = decoded.thumbBlob;
         decodedW = decoded.width;
