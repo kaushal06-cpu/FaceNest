@@ -76,34 +76,9 @@ export function getCandidateCacheKeys(
   if (!crowdMode) {
     keys.push(`${sha256}:${inputSize}:${recModel}:crowd:v4`);
   }
-  // Legacy keys exposed for older callers/tests.
+  // Legacy keys so existing user caches aren't thrown away after upgrading.
   keys.push(`${sha256}:${inputSize}:${recModel}:${mode}:cpu3`);
   keys.push(`${sha256}:${inputSize}:${recModel}:${mode}:fp1`);
-  return keys;
-}
-
-/**
- * Current-pipeline-only cache keys used at runtime by lookupSharedFaceCache so stored
- * embeddings produced by older pipelines (:cpu3, :fp1) or lower detector resolutions are
- * dropped and rebuilt automatically under :v4.
- */
-export function getCurrentPipelineCacheKeys(
-  sha256: string,
-  inputSize: number,
-  recModel: RecModelKind,
-  crowdMode: boolean
-): string[] {
-  const mode = crowdMode ? 'crowd' : 'std';
-  const sizes = Array.from(new Set([inputSize, ...([640].filter((s) => s > inputSize))]));
-  const keys: string[] = [];
-  for (const s of sizes) {
-    keys.push(`${sha256}:${s}:${recModel}:${mode}:v4`);
-  }
-  if (!crowdMode) {
-    for (const s of sizes) {
-      keys.push(`${sha256}:${s}:${recModel}:crowd:v4`);
-    }
-  }
   return keys;
 }
 
@@ -141,7 +116,7 @@ async function lookupSharedFaceCache(
   recModel: RecModelKind,
   crowdMode: boolean
 ) {
-  const candidates = getCurrentPipelineCacheKeys(sha256, inputSize, recModel, crowdMode);
+  const candidates = getCandidateCacheKeys(sha256, inputSize, recModel, crowdMode);
   const requestedKey = candidates[0];
   for (const key of candidates) {
     const cached = await getCachedFaces(key);

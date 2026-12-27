@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   ARCFACE_TEMPLATE_112,
   classifyUploadedFiles,
+  compareDetectorOutputTensors,
   compareProviderOutputs,
   computeBestShots,
   computeTogetherAlbums,
@@ -403,59 +404,6 @@ test('matchSelfieEmbedding matches all_faces and falls back to cluster centroids
   assert.equal(fb.matchedClusters[0].cluster_id, 'c2');
 });
 
-test('matchSelfieEmbedding ignores mixed-cluster centroids when all_faces exists and never steals labels in group photos', () => {
-  const mixed: EngineImportResult = {
-    run_id: 'r_mixed',
-    input_dir: 'in',
-    output_dir: 'out',
-    similarity_threshold: 0.45,
-    total_images_scanned: 2,
-    clusters: [
-      {
-        cluster_id: 'mixed1',
-        name: 'Person 2',
-        is_named: false,
-        face_ids: ['f_man'],
-        photo_paths: ['group.jpg', 'man.jpg'],
-        // Mixed centroid deliberately close to the query [0.7, 0.7, 0]
-        centroid: [0.71, 0.71, 0],
-      },
-    ],
-    all_faces: [
-      // Individual faces are far from [0.71, 0.71, 0] — mixed cluster centroid must NOT pull them in
-      { face_id: 'f_man', photo_path: 'group.jpg', det_score: 0.9, blur_score: 100, face_size_px: 90, embedding: [1, 0, 0] },
-      { face_id: 'f_review_match', photo_path: 'group.jpg', det_score: 0.85, blur_score: 90, face_size_px: 80, embedding: [0, 0, 1] },
-    ],
-    review_faces: [
-      { face_id: 'f_review_match', photo_path: 'group.jpg', det_score: 0.85, blur_score: 90, face_size_px: 80, embedding: [0, 0, 1] },
-    ],
-    no_face_paths: [],
-    unreadable_files: [],
-    copy_actions: [],
-  };
-
-  // Query close to the bogus mixed centroid [0.71, 0.71, 0], but far from both individual faces
-  const centroidPolluted = matchSelfieEmbedding([0.71, 0.71, 0], mixed, 0.75);
-  assert.equal(centroidPolluted.usedFallback, false);
-  assert.equal(centroidPolluted.matches.length, 0);
-  assert.equal(centroidPolluted.matchedClusters.length, 0);
-
-  // Query matches the unclustered Review face inside group.jpg — must find it WITHOUT labeling it "Person 2"
-  const reviewHit = matchSelfieEmbedding([0, 0, 1], mixed, 0.34);
-  assert.equal(reviewHit.matches.length, 1);
-  assert.equal(reviewHit.matches[0].photo_path, 'group.jpg');
-  assert.equal(reviewHit.matches[0].matched_face_id, 'f_review_match');
-  assert.equal(reviewHit.matches[0].person_name, undefined);
-  assert.equal(reviewHit.matches[0].cluster_id, undefined);
-  assert.equal(reviewHit.matches[0].tier, 'confident');
-  assert.equal(reviewHit.matchedClusters.length, 0);
-
-  // Lower similarity match lands in possible tier
-  const possibleHit = matchSelfieEmbedding([0, 0.92, 0.39], mixed, 0.34);
-  assert.equal(possibleHit.matches.length, 1);
-  assert.equal(possibleHit.matches[0].tier, 'possible');
-});
-
 test('rename, merge, split and clusterByAverageLink behave accurately and keep order independence', () => {
   const mkRes = (): EngineImportResult => ({
     run_id: 'r2',
@@ -527,6 +475,33 @@ test('compareProviderOutputs verifies GPU parity against CPU and catches NaN/mis
   assert.equal(compareProviderOutputs(gpuNaN, cpu).ok, false);
   assert.equal(compareProviderOutputs(gpuWrong, cpu).ok, false);
   assert.equal(compareProviderOutputs(gpuShort, cpu).ok, false);
+});
+
+test('compareDetectorOutputTensors tolerates tiny background score rounding drift but catches real mismatches', () => {
+  // Low-activation background score vector (mimics det_500m output "443" on a face-free probe: mean ~0.005)
+  const cpuBg = [0.004, 0.006, 0.002, 0.009, 0.003, 0.005, 0.001, 0.007];
+  const gpuBgTinyDrift = [0.006, 0.002, 0.005, 0.004, 0.006, 0.001, 0.004, 0.003];
+  const bgCheck = compareDetectorOutputTensors(gpuBgTinyDrift, cpuBg, 'score');
+  assert.equal(bgCheck.ok, true, 'Tiny rounding drift on near-zero background scores should pass');
+
+  // Corrupt background score (large shift / bogus detection) must still FAIL
+  const gpuBgBroken = [0.004, 0.006, 0.045, 0.009, 0.003, 0.005, 0.001, 0.007];
+  assert.equal(compareDetectorOutputTensors(gpuBgBroken, cpuBg, 'score').ok, false);
+  const gpuBgFakeFace = [0.004, 0.006, 0.25, 0.009, 0.003, 0.005, 0.001, 0.007];
+  assert.equal(compareDetectorOutputTensors(gpuBgFakeFace, cpuBg, 'score').ok, false);
+
+  // Active score vector (real face present, cpuMax >= 0.15) keeps strict cosine >= 0.99
+  const cpuActive = [0.005, 0.85, 0.01, 0.65];
+  const gpuActiveOk = [0.006, 0.84, 0.012, 0.66];
+  const gpuActiveShifted = [0.85, 0.005, 0.01, 0.65];
+  assert.equal(compareDetectorOutputTensors(gpuActiveOk, cpuActive, 'score').ok, true);
+  assert.equal(compareDetectorOutputTensors(gpuActiveShifted, cpuActive, 'score').ok, false);
+
+  // Bbox/kps tensors keep strict cosine >= 0.99 and maxAbsDiff <= 0.08
+  const cpuBox = [1.2, 2.5, 0.8, 1.9];
+  const gpuBoxShifted = [2.5, 1.2, 1.9, 0.8];
+  assert.equal(compareDetectorOutputTensors(gpuBoxShifted, cpuBox, 'box').ok, false);
+  assert.equal(compareDetectorOutputTensors([NaN, 2.5, 0.8, 1.9], cpuBox, 'box').ok, false);
 });
 
 test('isValidFaceCacheEntry rejects failed/corrupt/zero-norm scans and accepts valid embeddings', () => {

@@ -903,7 +903,6 @@ export interface SelfieSearchMatch {
   person_name?: string;
   cluster_id?: string;
   source: 'face' | 'centroid';
-  tier?: 'confident' | 'possible';
   matched_face_id?: string;
   bbox?: number[];
   bbox_norm?: [number, number, number, number];
@@ -929,21 +928,34 @@ function dotCosine(a: number[], b: number[]): number {
 
 /**
  * Matches a selfie embedding against all stored faces in a run, falling back
- * to cluster centroids only if individual face embeddings are unavailable
- * (e.g. cloud-restored runs with empty all_faces).
+ * to cluster centroids if individual face embeddings are unavailable (e.g. cloud-restored runs).
  */
 export function matchSelfieEmbedding(
   queryEmb: number[],
   result: EngineImportResult,
   threshold = 0.45
 ): { matches: SelfieSearchMatch[]; matchedClusters: Array<{ cluster_id: string; name: string; similarity: number }>; usedFallback: boolean } {
+  const photoToCluster = new Map<string, EnginePersonCluster>();
   const faceToCluster = new Map<string, EnginePersonCluster>();
   for (const c of result.clusters) {
     for (const fid of c.face_ids) faceToCluster.set(fid, c);
+    for (const p of c.photo_paths ?? []) {
+      if (!photoToCluster.has(p)) photoToCluster.set(p, c);
+    }
   }
 
-  const confidentCutoff = Math.min(0.85, Math.max(threshold + 0.08, 0.45));
   const matchedClustersMap = new Map<string, { cluster_id: string; name: string; similarity: number }>();
+  for (const c of result.clusters) {
+    if (!c.centroid || c.centroid.length === 0) continue;
+    const sim = dotCosine(queryEmb, c.centroid);
+    if (sim >= threshold) {
+      matchedClustersMap.set(c.cluster_id, {
+        cluster_id: c.cluster_id,
+        name: c.name,
+        similarity: sim,
+      });
+    }
+  }
 
   const allFaces = result.all_faces ?? [];
   if (allFaces.length > 0) {
@@ -956,9 +968,7 @@ export function matchSelfieEmbedding(
       if (!f.embedding || f.embedding.length === 0) continue;
       const sim = dotCosine(queryEmb, f.embedding);
       if (sim < threshold) continue;
-      // Only attribute a cluster when THIS exact face_id belongs to that cluster;
-      // never borrow another person's label from the same photo (protects Review & group faces).
-      const cluster = faceToCluster.get(f.face_id);
+      const cluster = faceToCluster.get(f.face_id) ?? photoToCluster.get(f.photo_path);
       const prev = bestByPhoto.get(f.photo_path);
       if (!prev || sim > prev.similarity) {
         bestByPhoto.set(f.photo_path, {
@@ -967,7 +977,6 @@ export function matchSelfieEmbedding(
           person_name: cluster?.name,
           cluster_id: cluster?.cluster_id,
           source: 'face',
-          tier: sim >= confidentCutoff ? 'confident' : 'possible',
           matched_face_id: f.face_id,
           bbox: f.bbox ? [...f.bbox] : undefined,
           bbox_norm: f.bbox_norm ? [...f.bbox_norm] as [number, number, number, number] : undefined,
@@ -995,17 +1004,6 @@ export function matchSelfieEmbedding(
   }
 
   // Fallback for runs that only have cluster centroids (no per-face embeddings)
-  for (const c of result.clusters) {
-    if (!c.centroid || c.centroid.length === 0) continue;
-    const sim = dotCosine(queryEmb, c.centroid);
-    if (sim >= threshold) {
-      matchedClustersMap.set(c.cluster_id, {
-        cluster_id: c.cluster_id,
-        name: c.name,
-        similarity: sim,
-      });
-    }
-  }
   const fallbackByPhoto = new Map<string, SelfieSearchMatch>();
   for (const c of result.clusters) {
     const cm = matchedClustersMap.get(c.cluster_id);
@@ -1020,7 +1018,6 @@ export function matchSelfieEmbedding(
           person_name: c.name,
           cluster_id: c.cluster_id,
           source: 'centroid',
-          tier: cm.similarity >= confidentCutoff ? 'confident' : 'possible',
         });
       }
     }
@@ -1094,10 +1091,79 @@ export function compareProviderOutputs(
       ok: false,
       maxAbsDiff,
       cosine,
-      reason: `cosine similarity ${cosine.toFixed(4)} below ${minCosine}`,
+      reason: `cosine similarity ${cosine.toFixed(4)} below ${minCosine} (max diff ${maxAbsDiff.toFixed(4)})`,
     };
   }
   return { ok: true, maxAbsDiff, cosine, reason: null };
+}
+
+/**
+ * Compares SCRFD detector output tensors between WebGPU and CPU WASM.
+ *
+ * On synthetic or face-free probes, SCRFD sigmoid score tensors ("443", "468", "493")
+ * sit near zero (mean ~0.005, max ~0.035), where tiny FP16/shader rounding (~0.003)
+ * causes raw cosine similarity to collapse even though every score stays far below
+ * detection thresholds. For low-activation score tensors (cpuMax < 0.15), enforce a
+ * tight absolute tolerance (maxAbsDiff <= 0.02 and gpuMax < 0.15) instead of unstable
+ * cosine; for active score tensors and all bbox/kps tensors, keep strict cosine parity.
+ */
+export function compareDetectorOutputTensors(
+  gpuVec: ArrayLike<number>,
+  cpuVec: ArrayLike<number>,
+  kind: 'score' | 'box'
+): ProviderParityResult {
+  if (kind === 'box') {
+    return compareProviderOutputs(gpuVec, cpuVec, 0.08, 0.99);
+  }
+  if (!gpuVec || !cpuVec || gpuVec.length === 0 || gpuVec.length !== cpuVec.length) {
+    return {
+      ok: false,
+      maxAbsDiff: Infinity,
+      cosine: 0,
+      reason: `output length mismatch (${gpuVec?.length ?? 0} vs ${cpuVec?.length ?? 0})`,
+    };
+  }
+  let maxAbsDiff = 0;
+  let cpuMax = 0;
+  let gpuMax = 0;
+  let dot = 0;
+  let ng = 0;
+  let nc = 0;
+  for (let i = 0; i < gpuVec.length; i++) {
+    const g = gpuVec[i];
+    const c = cpuVec[i];
+    if (!Number.isFinite(g) || !Number.isFinite(c)) {
+      return {
+        ok: false,
+        maxAbsDiff: Infinity,
+        cosine: 0,
+        reason: 'non-finite value (NaN/Infinity) detected',
+      };
+    }
+    const diff = Math.abs(g - c);
+    if (diff > maxAbsDiff) maxAbsDiff = diff;
+    if (c > cpuMax) cpuMax = c;
+    if (g > gpuMax) gpuMax = g;
+    dot += g * c;
+    ng += g * g;
+    nc += c * c;
+  }
+  const denom = Math.sqrt(ng) * Math.sqrt(nc);
+  const cosine = denom === 0 ? (maxAbsDiff <= 0.02 ? 1 : 0) : dot / denom;
+
+  if (cpuMax < 0.15) {
+    if (maxAbsDiff > 0.02 || gpuMax >= 0.15) {
+      return {
+        ok: false,
+        maxAbsDiff,
+        cosine,
+        reason: `score mismatch max diff ${maxAbsDiff.toFixed(4)} (gpu max ${gpuMax.toFixed(4)}, cpu max ${cpuMax.toFixed(4)}, cosine ${cosine.toFixed(4)})`,
+      };
+    }
+    return { ok: true, maxAbsDiff, cosine, reason: null };
+  }
+
+  return compareProviderOutputs(gpuVec, cpuVec, 0.08, 0.99);
 }
 
 /**

@@ -2,6 +2,7 @@
 import * as ort from 'onnxruntime-web';
 import { computeLaplacianVariance } from '../engine/facenestEngine';
 import {
+  compareDetectorOutputTensors,
   compareProviderOutputs,
   decodeScrfdStrides,
   generateCrowdTiles,
@@ -126,6 +127,8 @@ let detCpuFallbackSession: ort.InferenceSession | null = null;
 let recCpuFallbackSession: ort.InferenceSession | null = null;
 let activeRecModel: RecModelKind | null = null;
 let activeProvider: 'WebGPU' | 'WASM' = 'WASM';
+let detOnGpu = false;
+let detGpuSupports320 = true;
 let activeNumThreads = ort.env.wasm.numThreads || 1;
 let activeGpuStatus: GpuStatus = 'off';
 let activeGpuReason: string | null = 'Turned off (using CPU mode).';
@@ -310,25 +313,53 @@ async function releaseSessionSafe(sess: ort.InferenceSession | null): Promise<vo
   }
 }
 
-async function runGpuVsCpuSelfTest(
+async function compareDetectorAtSize(
   detGpu: ort.InferenceSession,
-  recGpu: ort.InferenceSession,
   detCpu: ort.InferenceSession,
-  recCpu: ort.InferenceSession
+  side: number
 ): Promise<{ ok: boolean; reason: string | null }> {
-  const detProbe = makeProbeTensor(320);
-  const recProbe = makeProbeTensor(112);
-
+  const detProbe = makeProbeTensor(side);
   const detGpuOut = await detGpu.run({ [detGpu.inputNames[0]]: detProbe });
   const detCpuOut = await detCpu.run({ [detCpu.inputNames[0]]: detProbe });
-  for (const name of detCpu.outputNames) {
+  for (let i = 0; i < detCpu.outputNames.length; i++) {
+    const name = detCpu.outputNames[i];
     const g = detGpuOut[name]?.data as Float32Array | undefined;
     const c = detCpuOut[name]?.data as Float32Array | undefined;
     if (!g || !c) return { ok: false, reason: `detector output "${name}" missing on WebGPU` };
-    const cmp = compareProviderOutputs(g, c, 0.08, 0.99);
-    if (!cmp.ok) return { ok: false, reason: `detector "${name}": ${cmp.reason}` };
+    // det_500m outputs are ordered [score8, score16, score32, bbox8, bbox16, bbox32, kps8, kps16, kps32].
+    const kind = i < 3 ? 'score' : 'box';
+    const cmp = compareDetectorOutputTensors(g, c, kind);
+    if (!cmp.ok) return { ok: false, reason: `detector "${name}" (${side}px): ${cmp.reason}` };
+  }
+  return { ok: true, reason: null };
+}
+
+async function runDetGpuVsCpuParity(
+  detGpu: ort.InferenceSession,
+  detCpu: ort.InferenceSession
+): Promise<{ ok: boolean; reason: string | null; supports320: boolean }> {
+  // Always probe det_500m at its native static-metadata shape (640x640) first so dynamic-shape
+  // mismatches on 320x320 do not falsely reject a healthy WebGPU detector.
+  const det640 = await compareDetectorAtSize(detGpu, detCpu, 640);
+  if (!det640.ok) return { ok: false, reason: det640.reason, supports320: false };
+
+  // Check whether 320x320 quick-pass also matches CPU on WebGPU; if not, run WebGPU strictly at 640x640.
+  let supports320 = false;
+  try {
+    const det320 = await compareDetectorAtSize(detGpu, detCpu, 320);
+    supports320 = det320.ok;
+  } catch {
+    supports320 = false;
   }
 
+  return { ok: true, reason: null, supports320 };
+}
+
+async function runRecGpuVsCpuParity(
+  recGpu: ort.InferenceSession,
+  recCpu: ort.InferenceSession
+): Promise<{ ok: boolean; reason: string | null }> {
+  const recProbe = makeProbeTensor(112);
   const recGpuOut = await recGpu.run({ [recGpu.inputNames[0]]: recProbe });
   const recCpuOut = await recCpu.run({ [recCpu.inputNames[0]]: recProbe });
   const recName = recCpu.outputNames[0];
@@ -337,8 +368,84 @@ async function runGpuVsCpuSelfTest(
   if (!gRec || !cRec) return { ok: false, reason: 'recognizer output missing on WebGPU' };
   const recCmp = compareProviderOutputs(l2NormalizeFloat32(gRec), l2NormalizeFloat32(cRec), 0.05, 0.995);
   if (!recCmp.ok) return { ok: false, reason: `recognizer: ${recCmp.reason}` };
-
   return { ok: true, reason: null };
+}
+
+type WebGpuAttempt = {
+  label: string;
+  options: ort.InferenceSession.SessionOptions;
+};
+
+const DET_WEBGPU_ATTEMPTS: WebGpuAttempt[] = [
+  { label: 'default/all', options: { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' } },
+  {
+    label: 'nhwc/all',
+    options: { executionProviders: [{ name: 'webgpu', preferredLayout: 'NHWC' }], graphOptimizationLevel: 'all' },
+  },
+  { label: 'default/basic', options: { executionProviders: ['webgpu'], graphOptimizationLevel: 'basic' } },
+  {
+    label: 'nchw/disabled',
+    options: { executionProviders: [{ name: 'webgpu', preferredLayout: 'NCHW' }], graphOptimizationLevel: 'disabled' },
+  },
+  {
+    label: 'nhwc/disabled',
+    options: { executionProviders: [{ name: 'webgpu', preferredLayout: 'NHWC' }], graphOptimizationLevel: 'disabled' },
+  },
+];
+
+const REC_WEBGPU_ATTEMPTS: WebGpuAttempt[] = [
+  { label: 'default/all', options: { executionProviders: ['webgpu'], graphOptimizationLevel: 'all' } },
+  {
+    label: 'nhwc/all',
+    options: { executionProviders: [{ name: 'webgpu', preferredLayout: 'NHWC' }], graphOptimizationLevel: 'all' },
+  },
+  { label: 'default/basic', options: { executionProviders: ['webgpu'], graphOptimizationLevel: 'basic' } },
+];
+
+async function tryCreateVerifiedDetGpu(
+  detBytes: ArrayBuffer,
+  detCpu: ort.InferenceSession
+): Promise<{ session: ort.InferenceSession | null; supports320: boolean; lastReason: string | null }> {
+  let lastReason: string | null = null;
+  for (const attempt of DET_WEBGPU_ATTEMPTS) {
+    let cand: ort.InferenceSession | null = null;
+    try {
+      cand = await ort.InferenceSession.create(detBytes, attempt.options);
+      const parity = await runDetGpuVsCpuParity(cand, detCpu);
+      if (parity.ok) {
+        return { session: cand, supports320: parity.supports320, lastReason: null };
+      }
+      lastReason = parity.reason;
+      await releaseSessionSafe(cand);
+    } catch (err) {
+      await releaseSessionSafe(cand);
+      lastReason = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return { session: null, supports320: false, lastReason };
+}
+
+async function tryCreateVerifiedRecGpu(
+  recBytes: ArrayBuffer,
+  recCpu: ort.InferenceSession
+): Promise<{ session: ort.InferenceSession | null; lastReason: string | null }> {
+  let lastReason: string | null = null;
+  for (const attempt of REC_WEBGPU_ATTEMPTS) {
+    let cand: ort.InferenceSession | null = null;
+    try {
+      cand = await ort.InferenceSession.create(recBytes, attempt.options);
+      const parity = await runRecGpuVsCpuParity(cand, recCpu);
+      if (parity.ok) {
+        return { session: cand, lastReason: null };
+      }
+      lastReason = parity.reason;
+      await releaseSessionSafe(cand);
+    } catch (err) {
+      await releaseSessionSafe(cand);
+      lastReason = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return { session: null, lastReason };
 }
 
 async function runCpuModelSelfTest(
@@ -455,6 +562,8 @@ async function ensureInitialized(
     recSession = null;
     detCpuFallbackSession = null;
     recCpuFallbackSession = null;
+    detOnGpu = false;
+    detGpuSupports320 = true;
     await Promise.all([
       releaseSessionSafe(oldDet),
       releaseSessionSafe(oldRec),
@@ -543,25 +652,34 @@ async function ensureInitialized(
         let detGpu: ort.InferenceSession | null = null;
         let recGpu: ort.InferenceSession | null = null;
         try {
-          detGpu = await ort.InferenceSession.create(detBytes, {
-            executionProviders: ['webgpu'],
-            graphOptimizationLevel: 'all',
-          });
-          recGpu = await ort.InferenceSession.create(recBytes, {
-            executionProviders: ['webgpu'],
-            graphOptimizationLevel: 'all',
-          });
-          const parity = await runGpuVsCpuSelfTest(detGpu, recGpu, detCpu, recCpu);
-          if (parity.ok) {
+          const recRes = await tryCreateVerifiedRecGpu(recBytes, recCpu);
+          recGpu = recRes.session;
+          const detRes = await tryCreateVerifiedDetGpu(detBytes, detCpu);
+          detGpu = detRes.session;
+
+          if (detGpu || recGpu) {
             detCpuFallbackSession = detCpu;
             recCpuFallbackSession = recCpu;
-            detSession = detGpu;
-            recSession = recGpu;
-            recSupportsBatch = detectDynamicBatchSupport(recGpu);
+            detSession = detGpu ?? detCpu;
+            recSession = recGpu ?? recCpu;
+            detOnGpu = Boolean(detGpu);
+            detGpuSupports320 = detGpu ? detRes.supports320 : true;
+            recSupportsBatch = detectDynamicBatchSupport(recSession);
             activeRecModel = actualModel;
             activeProvider = 'WebGPU';
             activeGpuStatus = 'active';
-            activeGpuReason = 'Active (matched CPU self-test).';
+            if (detGpu && recGpu) {
+              activeGpuReason = detRes.supports320
+                ? 'Active (matched CPU self-test).'
+                : 'Active at 640px (matched CPU self-test).';
+            } else if (recGpu) {
+              activeGpuReason =
+                'Active for face recognition (detector kept on CPU for accuracy).';
+            } else {
+              activeGpuReason = detRes.supports320
+                ? 'Active for face detection (recognition kept on CPU for accuracy).'
+                : 'Active for 640px detection (recognition kept on CPU for accuracy).';
+            }
             lastFallbackReason = fallbackReason;
             return {
               provider: activeProvider,
@@ -573,15 +691,20 @@ async function ensureInitialized(
               crossOriginIsolated: isCrossOrigin,
             };
           }
-          await releaseSessionSafe(detGpu);
-          await releaseSessionSafe(recGpu);
+
+          detOnGpu = false;
+          detGpuSupports320 = true;
+          const failParts = [detRes.lastReason, recRes.lastReason].filter(Boolean);
+          const failDetail = failParts.length > 0 ? failParts.join('; ') : 'output mismatch';
           gpuStatus = 'fallback';
-          gpuReason = `Graphics speedup did not match regular mode (${parity.reason}). Using regular mode instead.`;
-          const gpuNote = `Graphics speedup did not match regular device mode (${parity.reason}), so FaceNest switched to regular mode for accurate results.`;
+          gpuReason = `Graphics speedup did not match regular mode (${failDetail}). Using regular mode instead.`;
+          const gpuNote = `Graphics speedup did not match regular device mode (${failDetail}), so FaceNest switched to regular mode for accurate results.`;
           fallbackReason = fallbackReason ? `${fallbackReason} ${gpuNote}` : gpuNote;
         } catch (gpuErr) {
           await releaseSessionSafe(detGpu);
           await releaseSessionSafe(recGpu);
+          detOnGpu = false;
+          detGpuSupports320 = true;
           const msg = gpuErr instanceof Error ? gpuErr.message : String(gpuErr);
           gpuStatus = 'fallback';
           gpuReason = `Graphics speedup could not start (${msg}). Using regular mode instead.`;
@@ -593,6 +716,7 @@ async function ensureInitialized(
 
     detSession = detCpu;
     recSession = recCpu;
+    detOnGpu = false;
     recSupportsBatch = detectDynamicBatchSupport(recCpu);
     activeRecModel = actualModel;
     activeProvider = 'WASM';
@@ -839,6 +963,8 @@ self.onmessage = async (event: MessageEvent) => {
       detCpuFallbackSession = null;
       recCpuFallbackSession = null;
       activeProvider = 'WASM';
+      detOnGpu = false;
+      detGpuSupports320 = true;
       activeGpuStatus = 'fallback';
       activeGpuReason = reason;
       lastFallbackReason = reason;
@@ -894,7 +1020,10 @@ self.onmessage = async (event: MessageEvent) => {
         // Adaptive two-pass detection: on default 640px non-crowd photos, run a fast
         // 320px pass first and only escalate to 640px when faces are missing, small,
         // borderline-confidence, or numerous (group photos).
-        const canUseQuickPass = inputSize >= 640 && !msg.crowdMode;
+        const canUseQuickPass =
+          inputSize >= 640 &&
+          !msg.crowdMode &&
+          (!detOnGpu || detGpuSupports320);
         if (canUseQuickPass) {
           const quickThresh = Math.max(0.35, scoreThresh - 0.12);
           const quickDets = await detectOnRgba(workRgba, workW, workH, 320, quickThresh);
@@ -907,8 +1036,8 @@ self.onmessage = async (event: MessageEvent) => {
           dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
         }
 
-        // If WebGPU returned 0 faces, verify once on CPU WASM and switch permanently if CPU finds faces.
-        if (dets.length === 0 && activeProvider === 'WebGPU' && detCpuFallbackSession) {
+        // If WebGPU detector returned 0 faces, verify once on CPU WASM and switch permanently if CPU finds faces.
+        if (dets.length === 0 && detOnGpu && detCpuFallbackSession) {
           const savedDet = detSession;
           detSession = detCpuFallbackSession;
           try {

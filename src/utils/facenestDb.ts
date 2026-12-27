@@ -852,11 +852,18 @@ export async function makePreviewThumbnailBlob(
   };
 }
 
-export async function makeThumbnailDataUrl(blob: Blob, maxEdge = 128): Promise<string> {
+export async function makeThumbnailDataUrl(
+  blob: Blob,
+  maxEdge = 128,
+  name = 'thumb.jpg'
+): Promise<string> {
+  if (!blob || blob.size === 0) return '';
   if (typeof createImageBitmap === 'function') {
     const c = document.createElement('canvas');
     try {
-      const bmp = await createImageBitmap(blob);
+      const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() =>
+        createImageBitmap(blob)
+      );
       try {
         const scale = Math.min(1, maxEdge / Math.max(bmp.width || 1, bmp.height || 1));
         const w = Math.max(1, Math.round((bmp.width || 1) * scale));
@@ -865,17 +872,28 @@ export async function makeThumbnailDataUrl(blob: Blob, maxEdge = 128): Promise<s
         c.height = h;
         const ctx = c.getContext('2d');
         if (!ctx) return '';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
         ctx.drawImage(bmp, 0, 0, w, h);
         return c.toDataURL('image/jpeg', 0.72);
       } finally {
         bmp.close();
       }
+    } catch {
+      // Fall through to makePreviewThumbnailBlob (handles HEIC and HTMLImageElement fallback).
     } finally {
       c.width = 0;
       c.height = 0;
     }
   }
-  return '';
+  const fallback = await makePreviewThumbnailBlob(blob, name, maxEdge, 0.72);
+  if (!fallback.isPreviewable || fallback.blob.size === 0) return '';
+  return await new Promise<string>((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => resolve('');
+    reader.readAsDataURL(fallback.blob);
+  });
 }
 
 export async function sha256Blob(blob: Blob): Promise<string> {

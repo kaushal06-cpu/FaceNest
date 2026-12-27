@@ -802,26 +802,6 @@ test('shouldTrustCachedFaceEntry blocks empty results from legacy or lower-resol
   assert.equal(shouldTrustCachedFaceEntry(req640, req640, [{ det_score: 0.9, embedding: [0, 0] }]), false);
 });
 
-test('getCurrentPipelineCacheKeys drops legacy :cpu3/:fp1 keys and lower-resolution keys', async () => {
-  const { getCurrentPipelineCacheKeys } = await import('../utils/browserFaceClient');
-  const hash = 'cafebabe99';
-
-  const keys640Std = getCurrentPipelineCacheKeys(hash, 640, 'mbf', false);
-  assert.ok(keys640Std.includes(`${hash}:640:mbf:std:v4`));
-  assert.ok(keys640Std.includes(`${hash}:640:mbf:crowd:v4`));
-  assert.equal(keys640Std.some((k) => k.endsWith(':cpu3') || k.endsWith(':fp1')), false);
-  assert.equal(keys640Std.some((k) => k.includes(':480:') || k.includes(':320:')), false);
-
-  const keys480Std = getCurrentPipelineCacheKeys(hash, 480, 'mbf', false);
-  assert.ok(keys480Std.includes(`${hash}:480:mbf:std:v4`));
-  assert.ok(keys480Std.includes(`${hash}:640:mbf:std:v4`));
-  assert.ok(keys480Std.includes(`${hash}:640:mbf:crowd:v4`));
-  assert.equal(keys480Std.some((k) => k.includes(':320:')), false);
-
-  const keys640Crowd = getCurrentPipelineCacheKeys(hash, 640, 'mbf', true);
-  assert.deepEqual(keys640Crowd, [`${hash}:640:mbf:crowd:v4`]);
-});
-
 test('splitFaceToNewCluster assigns the smallest unused consecutive Person N label', () => {
   const base = {
     run_id: 'r1',

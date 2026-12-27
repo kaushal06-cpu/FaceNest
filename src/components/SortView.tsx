@@ -915,7 +915,7 @@ export function SortView({
           });
         },
         onFallbackNotice: (reason) => {
-          setError(reason);
+          setNotice(reason);
         },
         onCheckpoint: async (cp) => {
           // Write ONLY the lightweight job checkpoint (never rewrite the pickedItems Blob array!)
@@ -1714,7 +1714,7 @@ export function SortView({
         crowdMode,
         retryCloseup,
         resumeCheckpoint: retryCheckpoint,
-        onFallbackNotice: (reason) => setError(reason),
+        onFallbackNotice: (reason) => setNotice(reason),
         onProgress: setProgress,
         controllerRef,
       });

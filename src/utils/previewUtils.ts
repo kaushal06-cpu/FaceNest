@@ -197,29 +197,46 @@ export async function makeFaceCropDataUrl(
     };
 
     if (typeof createImageBitmap === 'function') {
-      const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() =>
-        createImageBitmap(blob)
-      );
       try {
-        if (!drawFrom(bmp, bmp.width, bmp.height)) return '';
-      } finally {
-        bmp.close();
+        const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() =>
+          createImageBitmap(blob)
+        );
+        try {
+          if (!drawFrom(bmp, bmp.width, bmp.height)) return '';
+        } finally {
+          bmp.close();
+        }
+        return canvas.toDataURL('image/jpeg', quality);
+      } catch {
+        // Fall through to HTMLImageElement / HEIC conversion fallback.
       }
-      return canvas.toDataURL('image/jpeg', quality);
     }
 
-    const url = retainBlobUrl(blob);
+    const tryImageDecode = async (srcBlob: Blob): Promise<string> => {
+      const url = retainBlobUrl(srcBlob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('decode failed'));
+          el.src = url;
+        });
+        if (!drawFrom(img, img.naturalWidth, img.naturalHeight)) return '';
+        return canvas.toDataURL('image/jpeg', quality);
+      } finally {
+        releaseBlobUrl(srcBlob);
+      }
+    };
+
     try {
-      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-        const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = () => reject(new Error('decode failed'));
-        el.src = url;
-      });
-      if (!drawFrom(img, img.naturalWidth, img.naturalHeight)) return '';
-      return canvas.toDataURL('image/jpeg', quality);
-    } finally {
-      releaseBlobUrl(blob);
+      return await tryImageDecode(blob);
+    } catch {
+      const fileName = typeof File !== 'undefined' && blob instanceof File ? blob.name : '';
+      if (isHeicFileOrName({ name: fileName, mimeType: blob.type })) {
+        const converted = await convertHeicBlobToJpeg(blob, quality);
+        if (converted) return await tryImageDecode(converted);
+      }
+      return '';
     }
   } catch {
     return '';

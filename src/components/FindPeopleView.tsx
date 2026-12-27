@@ -70,6 +70,7 @@ import { renderPdfToPages } from '../utils/pdfRender';
 import { makeFaceCropDataUrl, normalizeBbox } from '../utils/previewUtils';
 import {
   getDraftRecord,
+  listMediaHistoryEntries,
   makePreviewThumbnailBlob,
   makeThumbnailDataUrl,
   saveDraftRecord,
@@ -281,10 +282,12 @@ export function FindPeopleView({
   } | null>(null);
   const [liveScanPreview, setLiveScanPreview] = useState<LiveScanPreviewState | null>(null);
   const liveScanUrlRef = useRef<string | null>(null);
+  const liveScanBlobRef = useRef<{ blob: Blob; fileName: string } | null>(null);
   const livePreviewAtRef = useRef<number>(0);
   const liveFlushAtRef = useRef<number>(0);
   const cancelScanRef = useRef(false);
   const pauseScanRef = useRef(false);
+  const userStartedScanRef = useRef(false);
 
   const [scannedSources, setScannedSources] = useState<ScannedSourceRecord[]>([]);
   const [frozenMatches, setFrozenMatches] = useState<FindMatchEntry[]>([]);
@@ -310,6 +313,7 @@ export function FindPeopleView({
   );
   const [failedPreviewIds, setFailedPreviewIds] = useState<Set<string>>(() => new Set());
   const previewRecoveryInFlightRef = useRef<Set<string>>(new Set());
+  const fallbackPreviewUrlsRef = useRef<Map<string, string>>(new Map());
   const sourceBlobsRef = useRef<Map<string, Blob>>(new Map());
   const videoFilesRef = useRef<Map<string, File>>(new Map());
   const previewUrlsToRevokeRef = useRef<string[]>([]);
@@ -503,6 +507,20 @@ export function FindPeopleView({
           setNotice(
             `Restored ${draft.scannedSources.length} scanned item(s) and frozen decisions from your last Find People session.`
           );
+          // Reconnect saved History thumbnails so restored match cards show previews after reload.
+          void listMediaHistoryEntries()
+            .then((entries) => {
+              if (userStartedScanRef.current) return;
+              const matchWithPreviews = entries.find(
+                (entry) =>
+                  entry.kind === 'find-people' &&
+                  entry.findPayload?.matches?.some((m) => Boolean(m.previewDataUrl || m.thumbDataUrl))
+              );
+              if (matchWithPreviews) {
+                setLastHistoryEntry((prev) => prev ?? matchWithPreviews);
+              }
+            })
+            .catch(() => {});
         }
       })
       .catch(() => {});
@@ -625,6 +643,11 @@ export function FindPeopleView({
         URL.revokeObjectURL(liveScanUrlRef.current);
         liveScanUrlRef.current = null;
       }
+      liveScanBlobRef.current = null;
+      for (const u of fallbackPreviewUrlsRef.current.values()) {
+        URL.revokeObjectURL(u);
+      }
+      fallbackPreviewUrlsRef.current = new Map();
       for (const u of previewUrlsToRevokeRef.current) {
         URL.revokeObjectURL(u);
       }
@@ -680,6 +703,136 @@ export function FindPeopleView({
     for (const p of people) map.set(p.id, p.name);
     return map;
   }, [people]);
+
+  const { historyPreviewByMatchId, historyPreviewBySourceId } = useMemo(() => {
+    const byMatchId = new Map<string, string>();
+    const bySourceId = new Map<string, string>();
+    const rows = lastHistoryEntry?.findPayload?.matches ?? [];
+    for (const hm of rows) {
+      const thumb = hm.previewDataUrl || hm.thumbDataUrl;
+      if (!thumb) continue;
+      if (hm.matchId && !byMatchId.has(hm.matchId)) byMatchId.set(hm.matchId, thumb);
+      if (hm.sourceId && !bySourceId.has(hm.sourceId)) bySourceId.set(hm.sourceId, thumb);
+    }
+    return { historyPreviewByMatchId: byMatchId, historyPreviewBySourceId: bySourceId };
+  }, [lastHistoryEntry]);
+
+  const resolveResultPreviewUrl = (sourceId: string, matchId?: string): string | undefined => {
+    const fallbackUrl = fallbackPreviewUrls.get(sourceId);
+    if (fallbackUrl && !failedPreviewIds.has(`fb:${sourceId}`)) return fallbackUrl;
+    const rawUrl = sourcePreviewUrls.get(sourceId);
+    if (rawUrl && !failedPreviewIds.has(`raw:${sourceId}`)) return rawUrl;
+    const histUrl =
+      (matchId ? historyPreviewByMatchId.get(matchId) : undefined) ||
+      historyPreviewBySourceId.get(sourceId);
+    if (histUrl && !failedPreviewIds.has(`hist:${sourceId}`)) return histUrl;
+    return undefined;
+  };
+
+  const handlePreviewDecodeError = (
+    sourceId: string,
+    fileName: string,
+    failedUrl: string,
+    historyFallbackUrl?: string
+  ) => {
+    const isFallbackUrl = fallbackPreviewUrls.get(sourceId) === failedUrl;
+    const isRawUrl = sourcePreviewUrls.get(sourceId) === failedUrl;
+    const isHistUrl = Boolean(historyFallbackUrl && historyFallbackUrl === failedUrl);
+
+    if (isHistUrl) {
+      setFailedPreviewIds((prev) => {
+        if (prev.has(`hist:${sourceId}`)) return prev;
+        const next = new Set(prev);
+        next.add(`hist:${sourceId}`);
+        return next;
+      });
+      return;
+    }
+
+    if (isFallbackUrl) {
+      setFailedPreviewIds((prev) => {
+        const next = new Set(prev);
+        next.add(`fb:${sourceId}`);
+        return next;
+      });
+      return;
+    }
+
+    if (isRawUrl) {
+      setFailedPreviewIds((prev) => {
+        if (prev.has(`raw:${sourceId}`)) return prev;
+        const next = new Set(prev);
+        next.add(`raw:${sourceId}`);
+        return next;
+      });
+    }
+
+    if (previewRecoveryInFlightRef.current.has(sourceId) || fallbackPreviewUrls.has(sourceId)) {
+      return;
+    }
+    const rawBlob = sourceBlobsRef.current.get(sourceId);
+    if (!rawBlob) return;
+
+    previewRecoveryInFlightRef.current.add(sourceId);
+    void makePreviewThumbnailBlob(rawBlob, fileName, 960, 0.82)
+      .then((res) => {
+        if (!res.isPreviewable || res.blob.size === 0) return;
+        const nextUrl = URL.createObjectURL(res.blob);
+        fallbackPreviewUrlsRef.current.set(sourceId, nextUrl);
+        setFallbackPreviewUrls((prev) => {
+          const next = new Map(prev);
+          next.set(sourceId, nextUrl);
+          return next;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        previewRecoveryInFlightRef.current.delete(sourceId);
+      });
+  };
+
+  const handleLivePreviewError = () => {
+    const cur = liveScanBlobRef.current;
+    if (!cur) return;
+    const capturedUrl = liveScanUrlRef.current;
+    const key = `live:${cur.fileName}:${cur.blob.size}`;
+    if (previewRecoveryInFlightRef.current.has(key)) return;
+    previewRecoveryInFlightRef.current.add(key);
+    void makePreviewThumbnailBlob(cur.blob, cur.fileName, 960, 0.78)
+      .then((res) => {
+        if (!res.isPreviewable || res.blob.size === 0) return;
+        if (liveScanUrlRef.current !== capturedUrl) return;
+        const nextUrl = URL.createObjectURL(res.blob);
+        if (liveScanUrlRef.current) URL.revokeObjectURL(liveScanUrlRef.current);
+        liveScanUrlRef.current = nextUrl;
+        setLiveScanPreview((prev) => (prev && prev.url === capturedUrl ? { ...prev, url: nextUrl } : prev));
+      })
+      .catch(() => {})
+      .finally(() => {
+        previewRecoveryInFlightRef.current.delete(key);
+      });
+  };
+
+  const handleRefPickerPreviewError = (picker: PendingRefPicker) => {
+    const key = `ref:${picker.personId}:${picker.file.name}:${picker.file.size}`;
+    if (previewRecoveryInFlightRef.current.has(key)) return;
+    previewRecoveryInFlightRef.current.add(key);
+    void makePreviewThumbnailBlob(picker.file, picker.file.name, 960, 0.82)
+      .then((res) => {
+        if (!res.isPreviewable || res.blob.size === 0) return;
+        const nextUrl = URL.createObjectURL(res.blob);
+        previewUrlsToRevokeRef.current.push(nextUrl);
+        setPendingRefQueue((prev) =>
+          prev.map((item) =>
+            item.previewUrl === picker.previewUrl ? { ...item, previewUrl: nextUrl } : item
+          )
+        );
+      })
+      .catch(() => {})
+      .finally(() => {
+        previewRecoveryInFlightRef.current.delete(key);
+      });
+  };
 
   const matchesBySourceId = useMemo(() => {
     const map = new Map<string, FindMatchEntry[]>();
@@ -1051,107 +1204,8 @@ export function FindPeopleView({
       URL.revokeObjectURL(liveScanUrlRef.current);
       liveScanUrlRef.current = null;
     }
+    liveScanBlobRef.current = null;
     setLiveScanPreview(null);
-  };
-
-  const resolveResultPreviewUrl = (
-    sourceId: string,
-    historyFallbackUrl?: string
-  ): string | undefined => {
-    const recovered = fallbackPreviewUrls.get(sourceId);
-    if (recovered) return recovered;
-    if (failedPreviewIds.has(sourceId)) return undefined;
-    return sourcePreviewUrls.get(sourceId) || historyFallbackUrl;
-  };
-
-  const handlePreviewDecodeError = (
-    sourceId: string,
-    fileName: string,
-    failedUrl: string,
-    historyFallbackUrl?: string
-  ) => {
-    if (previewRecoveryInFlightRef.current.has(sourceId)) return;
-    if (fallbackPreviewUrls.get(sourceId) === failedUrl && failedUrl !== historyFallbackUrl) {
-      if (historyFallbackUrl && historyFallbackUrl !== failedUrl) {
-        setFallbackPreviewUrls((prev) => {
-          const next = new Map(prev);
-          next.set(sourceId, historyFallbackUrl);
-          return next;
-        });
-        return;
-      }
-      setFailedPreviewIds((prev) => {
-        const next = new Set(prev);
-        next.add(sourceId);
-        return next;
-      });
-      return;
-    }
-
-    const rawBlob = sourceBlobsRef.current.get(sourceId);
-    if (rawBlob) {
-      previewRecoveryInFlightRef.current.add(sourceId);
-      void makePreviewThumbnailBlob(rawBlob, fileName, 960, 0.82)
-        .then((res) => {
-          if (res.blob && res.blob.size > 0) {
-            const safeUrl = URL.createObjectURL(res.blob);
-            previewUrlsToRevokeRef.current.push(safeUrl);
-            setFallbackPreviewUrls((prev) => {
-              const next = new Map(prev);
-              next.set(sourceId, safeUrl);
-              return next;
-            });
-            return;
-          }
-          if (historyFallbackUrl && historyFallbackUrl !== failedUrl) {
-            setFallbackPreviewUrls((prev) => {
-              const next = new Map(prev);
-              next.set(sourceId, historyFallbackUrl);
-              return next;
-            });
-            return;
-          }
-          setFailedPreviewIds((prev) => {
-            const next = new Set(prev);
-            next.add(sourceId);
-            return next;
-          });
-        })
-        .catch(() => {
-          if (historyFallbackUrl && historyFallbackUrl !== failedUrl) {
-            setFallbackPreviewUrls((prev) => {
-              const next = new Map(prev);
-              next.set(sourceId, historyFallbackUrl);
-              return next;
-            });
-            return;
-          }
-          setFailedPreviewIds((prev) => {
-            const next = new Set(prev);
-            next.add(sourceId);
-            return next;
-          });
-        })
-        .finally(() => {
-          previewRecoveryInFlightRef.current.delete(sourceId);
-        });
-      return;
-    }
-
-    if (historyFallbackUrl && historyFallbackUrl !== failedUrl) {
-      setFallbackPreviewUrls((prev) => {
-        const next = new Map(prev);
-        next.set(sourceId, historyFallbackUrl);
-        return next;
-      });
-      return;
-    }
-
-    setFailedPreviewIds((prev) => {
-      const next = new Set(prev);
-      next.add(sourceId);
-      return next;
-    });
   };
 
   const resetPreviousScanPreviews = () => {
@@ -1159,13 +1213,14 @@ export function FindPeopleView({
     for (const url of sourcePreviewUrls.values()) {
       URL.revokeObjectURL(url);
     }
-    for (const url of fallbackPreviewUrls.values()) {
-      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    for (const url of fallbackPreviewUrlsRef.current.values()) {
+      URL.revokeObjectURL(url);
     }
+    fallbackPreviewUrlsRef.current = new Map();
+    previewRecoveryInFlightRef.current.clear();
     setSourcePreviewUrls(new Map());
     setFallbackPreviewUrls(new Map());
     setFailedPreviewIds(new Set());
-    previewRecoveryInFlightRef.current.clear();
     sourceBlobsRef.current = new Map();
     videoFilesRef.current = new Map();
     setScannedSources([]);
@@ -1195,6 +1250,7 @@ export function FindPeopleView({
     cancelScanRef.current = false;
     pauseScanRef.current = false;
     setIsPaused(false);
+    userStartedScanRef.current = true;
     setIsScanning(true);
     livePreviewAtRef.current = 0;
     liveFlushAtRef.current = 0;
@@ -1275,6 +1331,7 @@ export function FindPeopleView({
       }
       const u = URL.createObjectURL(blob);
       liveScanUrlRef.current = u;
+      liveScanBlobRef.current = { blob, fileName: meta.fileName };
       setLiveScanPreview({
         sourceKind: meta.sourceKind,
         fileName: meta.fileName,
@@ -1372,7 +1429,11 @@ export function FindPeopleView({
               if (srcBlob && historyThumbMemo.size < 500) {
                 try {
                   const thumbEdge = historyThumbMemo.size < 160 ? 140 : 112;
-                  const dataUrl = await makeThumbnailDataUrl(srcBlob, thumbEdge);
+                  const dataUrl = await makeThumbnailDataUrl(
+                    srcBlob,
+                    thumbEdge,
+                    m.sourceItem.fileName
+                  );
                   if (dataUrl) {
                     previewDataUrl = dataUrl;
                     historyThumbMemo.set(memoKey, dataUrl);
@@ -2878,6 +2939,8 @@ export function FindPeopleView({
                     src={liveScanPreview.url}
                     alt={liveScanPreview.fileName}
                     className="max-h-64 w-auto h-auto block"
+                    decoding="async"
+                    onError={handleLivePreviewError}
                   />
                   {showSquares && liveScanPreview.faceBoxes.map((box, i) => (
                     <FaceBoxOverlay
@@ -3112,18 +3175,32 @@ export function FindPeopleView({
                           : 'border-[var(--fn-border)]'
                   }`}
                 >
-                  {hm.previewDataUrl || hm.thumbDataUrl ? (
-                    <img
-                      src={hm.previewDataUrl || hm.thumbDataUrl}
-                      alt={hm.fileName}
-                      className="w-full aspect-[4/3] object-cover bg-black/5"
-                      loading="eager"
-                    />
-                  ) : (
-                    <div className="w-full aspect-[4/3] flex items-center justify-center text-[11px] text-[var(--fn-muted)] bg-black/5">
-                      No preview
-                    </div>
-                  )}
+                  {(() => {
+                    const rowKey = hm.matchId ?? `${hm.sourceId}_${hm.personId}_${hm.faceIndex ?? idx}`;
+                    const histSrc = hm.previewDataUrl || hm.thumbDataUrl;
+                    const histFailed = failedPreviewIds.has(`reopen:${rowKey}`);
+                    return histSrc && !histFailed ? (
+                      <img
+                        src={histSrc}
+                        alt={hm.fileName}
+                        className="w-full aspect-[4/3] object-cover bg-black/5"
+                        loading="lazy"
+                        decoding="async"
+                        onError={() =>
+                          setFailedPreviewIds((prev) => {
+                            if (prev.has(`reopen:${rowKey}`)) return prev;
+                            const next = new Set(prev);
+                            next.add(`reopen:${rowKey}`);
+                            return next;
+                          })
+                        }
+                      />
+                    ) : (
+                      <div className="w-full aspect-[4/3] flex items-center justify-center text-[11px] text-[var(--fn-muted)] bg-black/5 px-2 text-center">
+                        Preview unavailable
+                      </div>
+                    );
+                  })()}
                   <div className="p-2 text-[11px] space-y-1 flex-1 flex flex-col justify-between">
                     <div>
                       <div className="flex items-center justify-between gap-1">
@@ -3460,13 +3537,10 @@ export function FindPeopleView({
                 );
 
                 const renderMatchCard = (m: FindMatchEntry) => {
-                  const historyFallback = lastHistoryEntry?.findPayload?.matches.find(
-                    (hm) => hm.matchId === m.id || hm.sourceId === m.sourceItem.id
-                  );
                   const historyFallbackUrl =
-                    historyFallback?.previewDataUrl || historyFallback?.thumbDataUrl;
-                  const url = resolveResultPreviewUrl(m.sourceItem.id, historyFallbackUrl);
-                  const previewFailed = failedPreviewIds.has(m.sourceItem.id);
+                    historyPreviewByMatchId.get(m.id) ||
+                    historyPreviewBySourceId.get(m.sourceItem.id);
+                  const url = resolveResultPreviewUrl(m.sourceItem.id, m.id);
                   const sourceLabel =
                     m.sourceItem.sourceKind === 'pdf-page'
                       ? `PDF p.${m.sourceItem.pageNumber}`
@@ -3503,7 +3577,8 @@ export function FindPeopleView({
                               src={url}
                               alt={m.sourceItem.fileName}
                               className="w-full h-auto block"
-                              loading="eager"
+                              loading="lazy"
+                              decoding="async"
                               onError={() =>
                                 handlePreviewDecodeError(
                                   m.sourceItem.id,
@@ -3529,10 +3604,10 @@ export function FindPeopleView({
                               })}
                           </div>
                         ) : (
-                          <div className="aspect-[4/3] px-3 flex items-center justify-center text-center text-[11px] text-[var(--fn-muted)]">
-                            {previewFailed
-                              ? 'Preview unavailable (file could not decode on this browser)'
-                              : 'Preview unavailable — re-select file to view full image'}
+                          <div className="aspect-[4/3] flex items-center justify-center text-xs text-[var(--fn-muted)] px-2 text-center">
+                            {sourceBlobsRef.current.has(m.sourceItem.id)
+                              ? 'Preview unavailable'
+                              : 'No saved preview'}
                           </div>
                         )}
                       </button>
@@ -3752,6 +3827,8 @@ export function FindPeopleView({
                     src={currentRefPicker.previewUrl}
                     alt="Group reference faces"
                     className="max-h-72 w-auto h-auto block"
+                    decoding="async"
+                    onError={() => handleRefPickerPreviewError(currentRefPicker)}
                   />
                   {currentRefPicker.faces.map((choice, i) => {
                     const [x1, y1, x2, y2] = choice.face.bboxNorm;
@@ -3986,15 +4063,12 @@ export function FindPeopleView({
               </div>
 
               {(() => {
-                const lightboxHistoryFallback = lastHistoryEntry?.findPayload?.matches.find(
-                  (hm) => hm.sourceId === lightboxMatch.sourceItem.id
-                );
-                const lightboxHistoryUrl =
-                  lightboxHistoryFallback?.previewDataUrl ||
-                  lightboxHistoryFallback?.thumbDataUrl;
+                const lightboxHistoryFallbackUrl =
+                  historyPreviewByMatchId.get(lightboxMatch.id) ||
+                  historyPreviewBySourceId.get(lightboxMatch.sourceItem.id);
                 const lightboxSrc = resolveResultPreviewUrl(
                   lightboxMatch.sourceItem.id,
-                  lightboxHistoryUrl
+                  lightboxMatch.id
                 );
                 return lightboxSrc ? (
                 <div className="overflow-hidden bg-black/10 flex justify-center">
@@ -4006,12 +4080,13 @@ export function FindPeopleView({
                       src={lightboxSrc}
                       alt={lightboxMatch.sourceItem.fileName}
                       className="max-h-[60vh] w-auto h-auto block"
+                      decoding="async"
                       onError={() =>
                         handlePreviewDecodeError(
                           lightboxMatch.sourceItem.id,
                           lightboxMatch.sourceItem.fileName,
                           lightboxSrc,
-                          lightboxHistoryUrl
+                          lightboxHistoryFallbackUrl
                         )
                       }
                     />
@@ -4036,9 +4111,11 @@ export function FindPeopleView({
                   </div>
                 </div>
                 ) : (
-                  <div className="aspect-[4/3] max-h-[45vh] bg-black/5 px-6 flex items-center justify-center text-center text-xs text-[var(--fn-muted)]">
-                    Preview unavailable for {lightboxMatch.sourceItem.fileName}. Re-select the original folder or photo to inspect it full size.
-                  </div>
+                <div className="bg-black/10 flex items-center justify-center py-12 px-4 text-center text-xs text-[var(--fn-muted)]">
+                  {sourceBlobsRef.current.has(lightboxMatch.sourceItem.id)
+                    ? 'Preview could not be decoded on this browser. Try converting this file to JPG.'
+                    : 'No saved preview is available for this restored item. Run a new search with the original files to view full-size photos.'}
+                </div>
                 );
               })()}
 
