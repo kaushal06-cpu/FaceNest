@@ -80,34 +80,61 @@ export function computeWorkerAndThreadPlan(options: {
   }
 
   const maxAllowedTotal = cores >= 2 ? cores - 1 : 1;
-  let workers = 1;
+  let maxWorkers = 1;
   if (options.highAccuracy) {
-    workers = ramGb < 6 || cores < 4 ? 1 : 2;
+    maxWorkers = ramGb < 6 || cores < 4 ? 1 : 2;
   } else if (profile === 'fast') {
-    if (ramGb < 4) workers = 1;
-    else if (cores >= 8 && ramGb >= 8) workers = 4;
-    else if (cores >= 4) workers = 2;
-    else workers = 1;
+    if (ramGb < 4) maxWorkers = 1;
+    else if (cores >= 8 && ramGb >= 8) maxWorkers = 4;
+    else if (cores >= 4) maxWorkers = 4;
+    else maxWorkers = 1;
   } else {
-    // Responsive mode leaves most cores free so the device stays smooth while sorting.
-    workers = ramGb < 6 || cores <= 4 ? 1 : 2;
+    // Responsive mode leaves CPU headroom so the device stays smooth while sorting.
+    maxWorkers = ramGb < 6 || cores <= 4 ? 1 : 2;
   }
-  workers = Math.max(1, Math.min(workers, maxAllowedTotal));
+  maxWorkers = Math.max(1, Math.min(maxWorkers, maxAllowedTotal));
 
   if (!isolated) {
+    // Keep non-isolated worker count conservative (up to 4 on 8c/8GB fast, 2 on 4c fast).
+    const baseWorkers = options.highAccuracy
+      ? maxWorkers
+      : profile === 'fast'
+        ? ramGb < 4
+          ? 1
+          : cores >= 8 && ramGb >= 8
+            ? 4
+            : cores >= 4
+              ? 2
+              : 1
+        : maxWorkers;
+    const workers = Math.max(1, Math.min(baseWorkers, maxAllowedTotal));
     return { workers, threadsPerWorker: 1, totalThreads: workers };
   }
 
-  // Always keep workers * threadsPerWorker strictly below hardwareConcurrency when cores >= 2.
+  // Always keep workers * threadsPerWorker strictly below hardwareConcurrency when cores >= 2,
+  // while maximizing utilization of the available thread budget (preferring independent workers
+  // on ties to avoid WASM pthread barrier overhead).
   const threadBudget =
     profile === 'fast'
       ? maxAllowedTotal
       : Math.max(1, Math.min(maxAllowedTotal, Math.floor(cores * 0.6)));
-  const threadsPerWorker = Math.max(1, Math.min(4, Math.floor(threadBudget / workers)));
+  let bestW = 1;
+  let bestT = 1;
+  let bestTotal = 1;
+  for (let w = 1; w <= maxWorkers; w++) {
+    const t = Math.min(4, Math.floor(threadBudget / w));
+    if (t < 1) continue;
+    const total = w * t;
+    if (total > bestTotal || (total === bestTotal && w > bestW)) {
+      bestW = w;
+      bestT = t;
+      bestTotal = total;
+    }
+  }
   return {
-    workers,
-    threadsPerWorker,
-    totalThreads: workers * threadsPerWorker,
+    workers: bestW,
+    threadsPerWorker: bestT,
+    totalThreads: bestTotal,
   };
 }
 
@@ -162,7 +189,7 @@ export function resolveScanSettings(options: {
         ? 768
         : 960;
 
-  const detScoreThreshold = crowdMode ? 0.38 : fastMode ? 0.45 : 0.42;
+  const detScoreThreshold = crowdMode ? 0.38 : 0.5;
 
   return {
     speedProfile,
@@ -1431,11 +1458,12 @@ export async function runBrowserFaceSort(
   let lastLivePhotoMs = 0;
   let cursor = 0;
 
+  const partialThumbCache = new Map<string, string>();
   const maybeEmitPartialResult = async () => {
     if (!options.onPartialResult || partialBusy || cancelled || allFaces.length === 0) return;
     if (doneCount >= items.length) return;
     const now = performance.now();
-    if (now - lastPartialMs < 1600 || doneCount - lastPartialCount < 4) return;
+    if (now - lastPartialMs < 3500 || doneCount - lastPartialCount < 12) return;
     lastPartialMs = now;
     lastPartialCount = doneCount;
     partialBusy = true;
@@ -1462,16 +1490,27 @@ export async function runBrowserFaceSort(
       for (const f of allFaces) faceById.set(f.face_id, f);
       const itemById = new Map<string, StoredRunItem>();
       for (const it of storedItems) itemById.set(it.id, it);
+      let newCropsBuilt = 0;
       for (const cluster of partialRes.clusters.slice(0, 48)) {
         const bestFace = cluster.face_ids
           .map((fid) => faceById.get(fid))
           .filter((f): f is EngineFaceObservation => Boolean(f))
           .sort((a, b) => (b.det_score * Math.min(200, b.face_size_px)) - (a.det_score * Math.min(200, a.face_size_px)))[0];
         if (!bestFace) continue;
+        const cachedCrop = partialThumbCache.get(bestFace.face_id);
+        if (cachedCrop) {
+          partialThumbs[cluster.cluster_id] = cachedCrop;
+          continue;
+        }
+        if (newCropsBuilt >= 4) continue;
         const rec = itemById.get(bestFace.photo_path);
         if (!rec || rec.isPreviewable === false || !rec.blob || rec.blob.size === 0) continue;
         const crop = await makeFaceCropDataUrl(rec.blob, bestFace.bbox_norm, 128, 0.72);
-        if (crop) partialThumbs[cluster.cluster_id] = crop;
+        if (crop) {
+          partialThumbCache.set(bestFace.face_id, crop);
+          partialThumbs[cluster.cluster_id] = crop;
+          newCropsBuilt += 1;
+        }
       }
       if (!cancelled) {
         options.onPartialResult({
@@ -1592,7 +1631,7 @@ export async function runBrowserFaceSort(
               recModel,
               preferWebGpu,
               speedProfile,
-              threadsPerWorker: activeNumThreads,
+              threadsPerWorker: slot.threadsPerWorker,
             },
             [decoded.rgba]
           );
@@ -1610,13 +1649,14 @@ export async function runBrowserFaceSort(
           throw new Error('Scan returned invalid face data; result was not cached.');
         }
         rawFaces = hydrateNormalizedBoxes(workerRes.faces, decoded.width, decoded.height);
-        await setCachedFaces({
+        // Write to IndexedDB asynchronously so storage commits never stall the worker feeder loop.
+        void setCachedFaces({
           key: cacheKey,
           faces: rawFaces,
           width: decoded.width,
           height: decoded.height,
           cachedAt: Date.now(),
-        });
+        }).catch(() => {});
       }
 
       if (keepLocalCopy) {
