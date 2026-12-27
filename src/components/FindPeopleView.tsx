@@ -3,19 +3,25 @@ import {
   AlertTriangle,
   Check,
   Download,
+  Eye,
+  EyeOff,
   Film,
   FileText,
   FolderOpen,
   Images,
   Loader2,
+  Pause,
   Play,
   Plus,
   RotateCcw,
   Search,
   SlidersHorizontal,
   Trash2,
+  Undo2,
   UserPlus,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { sanitizeFolderName } from '../engine/facenestEngine';
 import {
@@ -65,12 +71,42 @@ interface QueuedSearchFile {
   kind: 'image' | 'pdf' | 'video';
 }
 
+interface PendingRefFaceChoice {
+  face: FindDetectedFace;
+  selected: boolean;
+  name: string;
+  cropDataUrl?: string;
+  warnings: string[];
+}
+
 interface PendingRefPicker {
   personId: string;
   personName: string;
+  isNewPerson?: boolean;
   file: File;
   previewUrl: string;
-  faces: FindDetectedFace[];
+  faces: PendingRefFaceChoice[];
+}
+
+interface LiveFaceBox {
+  bboxNorm: [number, number, number, number];
+  label?: string;
+  variant: 'confident' | 'possible' | 'neutral';
+}
+
+interface LiveScanPreviewState {
+  sourceKind: 'image' | 'pdf-page' | 'video-frame';
+  fileName: string;
+  label: string;
+  url: string;
+  faceBoxes: LiveFaceBox[];
+  facesCount: number;
+}
+
+interface BulkFeedbackUndoState {
+  label: string;
+  prevOverrides: Map<string, 'confirmed' | 'rejected'>;
+  prevPeople: FindPerson[];
 }
 
 interface ScannedSourceRecord {
@@ -81,30 +117,69 @@ interface ScannedSourceRecord {
 function FaceBoxOverlay({
   bboxNorm,
   label,
+  variant = 'confident',
+  selected = false,
+  compact = false,
+  onClick,
 }: {
   bboxNorm: [number, number, number, number];
   label?: string;
+  variant?: 'confident' | 'possible' | 'neutral';
+  selected?: boolean;
+  compact?: boolean;
+  onClick?: () => void;
 }) {
   const [x1, y1, x2, y2] = bboxNorm;
   const left = Math.max(0, Math.min(100, x1 * 100));
   const top = Math.max(0, Math.min(100, y1 * 100));
   const width = Math.max(2, Math.min(100 - left, (x2 - x1) * 100));
   const height = Math.max(2, Math.min(100 - top, (y2 - y1) * 100));
-  return (
-    <div
-      className="absolute border-2 border-[var(--fn-accent)] pointer-events-none shadow-[0_0_0_1px_rgba(0,0,0,0.45)]"
-      style={{
-        left: `${left}%`,
-        top: `${top}%`,
-        width: `${width}%`,
-        height: `${height}%`,
-      }}
+  const boxClass =
+    variant === 'neutral'
+      ? 'border border-white/75 border-dashed shadow-[0_0_0_1px_rgba(0,0,0,0.4)]'
+      : variant === 'possible'
+        ? `${selected ? 'border-[3px] ring-2 ring-white/90' : 'border-2'} border-amber-400 shadow-[0_0_0_1px_rgba(0,0,0,0.45)]`
+        : `${selected ? 'border-[3px] ring-2 ring-white/90' : 'border-2'} border-[var(--fn-accent)] shadow-[0_0_0_1px_rgba(0,0,0,0.45)]`;
+  const badgeClass =
+    variant === 'possible'
+      ? 'bg-amber-400 text-black'
+      : 'bg-[var(--fn-accent)] text-[var(--fn-accent-ink)]';
+  const placeInside = top < 11;
+  const sharedStyle = {
+    left: `${left}%`,
+    top: `${top}%`,
+    width: `${width}%`,
+    height: `${height}%`,
+  };
+  const badge = label ? (
+    <span
+      className={`absolute ${placeInside ? 'top-0' : '-top-5'} left-0 ${badgeClass} ${
+        compact ? 'text-[9px] px-1 py-0.5' : 'text-[10px] px-1.5 py-0.5'
+      } font-medium whitespace-nowrap leading-none tabular-nums max-w-[140px] truncate`}
     >
-      {label && (
-        <span className="absolute -top-5 left-0 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium px-1.5 py-0.5 whitespace-nowrap leading-none">
-          {label}
-        </span>
-      )}
+      {label}
+    </span>
+  ) : null;
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClick();
+        }}
+        title={label ? `${label} — tap for actions` : 'Tap face'}
+        className={`absolute cursor-pointer bg-transparent hover:bg-white/10 fn-transition ${boxClass}`}
+        style={sharedStyle}
+      >
+        {badge}
+      </button>
+    );
+  }
+  return (
+    <div className={`absolute pointer-events-none ${boxClass}`} style={sharedStyle}>
+      {badge}
     </div>
   );
 }
@@ -155,6 +230,7 @@ export function FindPeopleView() {
   const [includePossibleInExport, setIncludePossibleInExport] = useState(false);
 
   const [isScanning, setIsScanning] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
   const [scanProgress, setScanProgress] = useState<{
     label: string;
     message: string;
@@ -165,12 +241,18 @@ export function FindPeopleView() {
     totalThreads: number;
     crossOriginIsolated: boolean;
   } | null>(null);
+  const [liveScanPreview, setLiveScanPreview] = useState<LiveScanPreviewState | null>(null);
+  const liveScanUrlRef = useRef<string | null>(null);
+  const livePreviewAtRef = useRef<number>(0);
+  const liveFlushAtRef = useRef<number>(0);
   const cancelScanRef = useRef(false);
+  const pauseScanRef = useRef(false);
 
   const [scannedSources, setScannedSources] = useState<ScannedSourceRecord[]>([]);
   const [matchOverrides, setMatchOverrides] = useState<Map<string, 'confirmed' | 'rejected'>>(
     () => new Map()
   );
+  const [lastBulkFeedbackUndo, setLastBulkFeedbackUndo] = useState<BulkFeedbackUndoState | null>(null);
   const [sourcePreviewUrls, setSourcePreviewUrls] = useState<Map<string, string>>(
     () => new Map()
   );
@@ -179,7 +261,12 @@ export function FindPeopleView() {
   const previewUrlsToRevokeRef = useRef<string[]>([]);
 
   const [activeResultFilter, setActiveResultFilter] = useState<'all' | 'confident' | 'possible' | 'not-found'>('all');
+  const [showSquares, setShowSquares] = useState(true);
   const [lightboxMatch, setLightboxMatch] = useState<FindMatchEntry | null>(null);
+  const [selectedSquareId, setSelectedSquareId] = useState<string | null>(null);
+  const [zoomedFaceId, setZoomedFaceId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [isEditingSquareName, setIsEditingSquareName] = useState(false);
   const [videoPlayerState, setVideoPlayerState] = useState<{
     url: string;
     fileName: string;
@@ -205,6 +292,10 @@ export function FindPeopleView() {
 
   useEffect(() => {
     return () => {
+      if (liveScanUrlRef.current) {
+        URL.revokeObjectURL(liveScanUrlRef.current);
+        liveScanUrlRef.current = null;
+      }
       for (const u of previewUrlsToRevokeRef.current) {
         URL.revokeObjectURL(u);
       }
@@ -231,6 +322,23 @@ export function FindPeopleView() {
     () => categorizeFindResults(people, matches),
     [people, matches]
   );
+
+  const personNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of people) map.set(p.id, p.name);
+    return map;
+  }, [people]);
+
+  const matchesBySourceId = useMemo(() => {
+    const map = new Map<string, FindMatchEntry[]>();
+    for (const m of matches) {
+      if (m.status === 'rejected') continue;
+      const list = map.get(m.sourceItem.id) ?? [];
+      list.push(m);
+      map.set(m.sourceItem.id, list);
+    }
+    return map;
+  }, [matches]);
 
   const queueStats = useMemo(() => {
     let images = 0;
@@ -285,7 +393,12 @@ export function FindPeopleView() {
     };
   };
 
-  const attachReferenceFiles = async (personId: string, personName: string, files: File[]) => {
+  const attachReferenceFiles = async (
+    personId: string,
+    personName: string,
+    files: File[],
+    isNewPerson = false
+  ) => {
     const valid = files.filter((f) => isImageFile(f));
     if (valid.length === 0) {
       setError('Please pick image files (JPG, PNG, WEBP, or HEIC) for reference photos.');
@@ -323,12 +436,31 @@ export function FindPeopleView() {
         } else {
           const previewUrl = URL.createObjectURL(file);
           previewUrlsToRevokeRef.current.push(previewUrl);
+          const choices: PendingRefFaceChoice[] = await Promise.all(
+            detected.map(async (face, idx) => {
+              const q = assessFaceQuality(face);
+              let cropDataUrl: string | undefined;
+              try {
+                cropDataUrl = await makeFaceCropDataUrl(file, face.bboxNorm, 128, 0.78);
+              } catch {
+                cropDataUrl = undefined;
+              }
+              return {
+                face,
+                selected: true,
+                name: idx === 0 ? personName : `${personName} ${idx + 1}`,
+                cropDataUrl,
+                warnings: q.warnings,
+              };
+            })
+          );
           pickersToShow.push({
             personId,
             personName,
+            isNewPerson,
             file,
             previewUrl,
-            faces: detected,
+            faces: choices,
           });
         }
       }
@@ -348,7 +480,10 @@ export function FindPeopleView() {
 
       const msgs: string[] = [];
       if (addedRefs.length > 0) msgs.push(`Added ${addedRefs.length} reference photo(s) to "${personName}".`);
-      if (pickersToShow.length > 0) msgs.push(`${pickersToShow.length} photo(s) have multiple faces — tap the right face.`);
+      if (pickersToShow.length > 0) {
+        const faceTotal = pickersToShow.reduce((sum, p) => sum + p.faces.length, 0);
+        msgs.push(`Detected ${faceTotal} faces across ${pickersToShow.length} group photo(s) — all selected by default so you can name or untick each person.`);
+      }
       if (blurryWarnCount > 0) msgs.push(`${blurryWarnCount} reference(s) look blurry/small/side — consider adding a sharper front shot.`);
       if (noFaceCount > 0) msgs.push(`No face found in ${noFaceCount} photo(s).`);
       if (msgs.length > 0) setNotice(msgs.join(' '));
@@ -380,27 +515,92 @@ export function FindPeopleView() {
     setNewPersonName('');
     setError(null);
     if (files && files.length > 0) {
-      await attachReferenceFiles(targetPerson.id, targetPerson.name, files);
+      await attachReferenceFiles(targetPerson.id, targetPerson.name, files, !existing);
     } else {
       setNotice(`Added "${targetPerson.name}". Now add 1 or more reference photos.`);
     }
   };
 
-  const handleSelectPickerFace = async (picker: PendingRefPicker, face: FindDetectedFace) => {
-    try {
-      const refObj = await buildRefFromFace(picker.file, face);
-      setPeople((prev) =>
-        prev.map((p) =>
-          p.id === picker.personId
-            ? { ...p, references: [...p.references, refObj] }
-            : p
-        )
+  const updateCurrentPickerFace = (
+    faceIndex: number,
+    patch: Partial<Pick<PendingRefFaceChoice, 'selected' | 'name'>>
+  ) => {
+    setPendingRefQueue((prev) => {
+      if (prev.length === 0) return prev;
+      const first = prev[0];
+      const nextFaces = first.faces.map((c) =>
+        c.face.faceIndex === faceIndex ? { ...c, ...patch } : c
       );
-      if (refObj.warnings.length > 0) {
-        setNotice(`Added face to "${picker.personName}" with warning: ${refObj.warnings[0]}`);
-      } else {
-        setNotice(`Added selected face to "${picker.personName}".`);
+      return [{ ...first, faces: nextFaces }, ...prev.slice(1)];
+    });
+  };
+
+  const setAllCurrentPickerFaces = (selected: boolean) => {
+    setPendingRefQueue((prev) => {
+      if (prev.length === 0) return prev;
+      const first = prev[0];
+      return [
+        { ...first, faces: first.faces.map((c) => ({ ...c, selected })) },
+        ...prev.slice(1),
+      ];
+    });
+  };
+
+  const handleConfirmPicker = async (picker: PendingRefPicker) => {
+    const selectedChoices = picker.faces.filter((c) => c.selected);
+    if (selectedChoices.length === 0) {
+      setError('Select at least one face, or click Skip this photo.');
+      return;
+    }
+    setError(null);
+    try {
+      const built: Array<{ name: string; refObj: FindPersonRef }> = [];
+      let warningCount = 0;
+      for (let i = 0; i < selectedChoices.length; i += 1) {
+        const choice = selectedChoices[i];
+        const refObj = await buildRefFromFace(picker.file, choice.face);
+        if (refObj.warnings.length > 0) warningCount += 1;
+        const cleanName = choice.name.trim() || `${picker.personName} ${i + 1}`;
+        built.push({ name: cleanName, refObj });
       }
+
+      setPeople((prev) => {
+        const next = prev.map((p) => ({ ...p, references: [...p.references] }));
+        let touchedPlaceholder = false;
+
+        for (const item of built) {
+          const lower = item.name.toLowerCase();
+          const byName = next.find((p) => p.name.toLowerCase() === lower);
+          if (byName) {
+            byName.references.push(item.refObj);
+            if (byName.id === picker.personId) touchedPlaceholder = true;
+          } else {
+            next.push({
+              id: `person_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}_${next.length}`,
+              name: item.name,
+              references: [item.refObj],
+              confirmedEmbeddings: [],
+              rejectedEmbeddings: [],
+              createdAt: Date.now(),
+            });
+          }
+        }
+
+        if (picker.isNewPerson && !touchedPlaceholder) {
+          return next.filter((p) => p.id !== picker.personId || p.references.length > 0);
+        }
+        return next;
+      });
+
+      const namesSummary =
+        built.length <= 4
+          ? built.map((b) => b.name).join(', ')
+          : `${built.slice(0, 3).map((b) => b.name).join(', ')} + ${built.length - 3} more`;
+      setNotice(
+        `Added ${built.length} person${built.length === 1 ? '' : 's'} from group photo (${namesSummary}).${
+          warningCount > 0 ? ` ${warningCount} face(s) have blur/size/side warnings.` : ''
+        }`
+      );
     } finally {
       URL.revokeObjectURL(picker.previewUrl);
       setPendingRefQueue((prev) => prev.slice(1));
@@ -408,6 +608,11 @@ export function FindPeopleView() {
   };
 
   const handleSkipPicker = (picker: PendingRefPicker) => {
+    if (picker.isNewPerson) {
+      setPeople((prev) =>
+        prev.filter((p) => p.id !== picker.personId || p.references.length > 0)
+      );
+    }
     URL.revokeObjectURL(picker.previewUrl);
     setPendingRefQueue((prev) => prev.slice(1));
   };
@@ -457,7 +662,16 @@ export function FindPeopleView() {
     });
   };
 
+  const clearLivePreview = () => {
+    if (liveScanUrlRef.current) {
+      URL.revokeObjectURL(liveScanUrlRef.current);
+      liveScanUrlRef.current = null;
+    }
+    setLiveScanPreview(null);
+  };
+
   const resetPreviousScanPreviews = () => {
+    clearLivePreview();
     for (const url of sourcePreviewUrls.values()) {
       URL.revokeObjectURL(url);
     }
@@ -466,6 +680,7 @@ export function FindPeopleView() {
     videoFilesRef.current = new Map();
     setScannedSources([]);
     setMatchOverrides(new Map());
+    setLastBulkFeedbackUndo(null);
     setLightboxMatch(null);
   };
 
@@ -485,7 +700,11 @@ export function FindPeopleView() {
     setError(null);
     setNotice(null);
     cancelScanRef.current = false;
+    pauseScanRef.current = false;
+    setIsPaused(false);
     setIsScanning(true);
+    livePreviewAtRef.current = 0;
+    liveFlushAtRef.current = 0;
     resetPreviousScanPreviews();
 
     const startMs = performance.now();
@@ -493,6 +712,16 @@ export function FindPeopleView() {
     const nextPreviewUrls = new Map<string, string>();
     const nextBlobs = new Map<string, Blob>();
     const nextVideoFiles = new Map<string, File>();
+    const livePossibleThresh = Math.max(
+      0.28,
+      Math.min(DEFAULT_FIND_POSSIBLE_THRESHOLD, confidentThreshold - 0.14)
+    );
+
+    const waitIfPaused = async () => {
+      while (pauseScanRef.current && !cancelScanRef.current) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    };
 
     const trackBlob = (id: string, blob: Blob, makeUrl: boolean) => {
       nextBlobs.set(id, blob);
@@ -501,6 +730,77 @@ export function FindPeopleView() {
         nextPreviewUrls.set(id, u);
         previewUrlsToRevokeRef.current.push(u);
       }
+    };
+
+    const personNameById = new Map(readyPeople.map((p) => [p.id, p.name]));
+
+    const buildLiveFaceBoxes = (
+      faces: FindDetectedFace[],
+      sourceMatches: FindMatchEntry[]
+    ): LiveFaceBox[] => {
+      const bestMatchByFaceIdx = new Map<number, FindMatchEntry>();
+      for (const m of sourceMatches) {
+        const prev = bestMatchByFaceIdx.get(m.faceIndex);
+        if (!prev || m.score > prev.score) {
+          bestMatchByFaceIdx.set(m.faceIndex, m);
+        }
+      }
+      return faces.slice(0, 60).map((f) => {
+        const match = bestMatchByFaceIdx.get(f.faceIndex);
+        if (match) {
+          const nm = personNameById.get(match.personId);
+          const pct = `${(match.score * 100).toFixed(0)}%`;
+          return {
+            bboxNorm: f.bboxNorm,
+            label: nm ? `${nm} ${pct}` : pct,
+            variant: match.status === 'possible' ? 'possible' : 'confident',
+          };
+        }
+        return {
+          bboxNorm: f.bboxNorm,
+          variant: 'neutral',
+        };
+      });
+    };
+
+    const pushLivePreview = (
+      blob: Blob,
+      meta: {
+        sourceKind: 'image' | 'pdf-page' | 'video-frame';
+        fileName: string;
+        label: string;
+        faces: FindDetectedFace[];
+        sourceMatches?: FindMatchEntry[];
+      },
+      force = false
+    ) => {
+      const now = performance.now();
+      if (!force && now - livePreviewAtRef.current < 260) return;
+      livePreviewAtRef.current = now;
+      if (liveScanUrlRef.current) {
+        URL.revokeObjectURL(liveScanUrlRef.current);
+      }
+      const u = URL.createObjectURL(blob);
+      liveScanUrlRef.current = u;
+      setLiveScanPreview({
+        sourceKind: meta.sourceKind,
+        fileName: meta.fileName,
+        label: meta.label,
+        url: u,
+        faceBoxes: buildLiveFaceBoxes(meta.faces, meta.sourceMatches ?? []),
+        facesCount: meta.faces.length,
+      });
+    };
+
+    const flushLiveResults = (hasNewMatch: boolean, force = false) => {
+      const now = performance.now();
+      const minGap = hasNewMatch ? 220 : 500;
+      if (!force && now - liveFlushAtRef.current < minGap) return;
+      liveFlushAtRef.current = now;
+      sourceBlobsRef.current = nextBlobs;
+      videoFilesRef.current = nextVideoFiles;
+      setSourcePreviewUrls(new Map(nextPreviewUrls));
+      setScannedSources([...collectedSources]);
     };
 
     try {
@@ -530,6 +830,8 @@ export function FindPeopleView() {
       let imgIdx = 0;
       const runImageWorker = async (slot: typeof slots[number]) => {
         while (imgIdx < imageFiles.length && !cancelScanRef.current) {
+          await waitIfPaused();
+          if (cancelScanRef.current) break;
           const item = imageFiles[imgIdx++];
           try {
             const res = await analyzeBlobWithSlot(slot, item.file, {
@@ -549,8 +851,31 @@ export function FindPeopleView() {
               fileName: item.file.name,
               relPath: item.relPath,
             };
-            collectedSources.push({ sourceItem, faces: detected });
+            const rec: ScannedSourceRecord = { sourceItem, faces: detected };
+            collectedSources.push(rec);
             trackBlob(item.id, item.file, true);
+            const recMatches =
+              detected.length > 0
+                ? rematchAllSources([rec], readyPeople, {
+                    confidentThreshold,
+                    possibleThreshold: livePossibleThresh,
+                  })
+                : [];
+            const hasMatch = recMatches.length > 0;
+            pushLivePreview(
+              item.file,
+              {
+                sourceKind: 'image',
+                fileName: item.file.name,
+                label: hasMatch
+                  ? `Photo · ${recMatches.length} match${recMatches.length === 1 ? '' : 'es'} / ${detected.length} face${detected.length === 1 ? '' : 's'}`
+                  : `Photo · ${detected.length} face${detected.length === 1 ? '' : 's'}`,
+                faces: detected,
+                sourceMatches: recMatches,
+              },
+              doneUnits === 0 || hasMatch
+            );
+            if (hasMatch) flushLiveResults(true);
           } catch {
             // Skip unreadable image without aborting batch
           } finally {
@@ -565,6 +890,7 @@ export function FindPeopleView() {
               totalThreads: pool.totalThreads,
               crossOriginIsolated: pool.crossOriginIsolated,
             });
+            flushLiveResults(false);
           }
         }
       };
@@ -573,6 +899,7 @@ export function FindPeopleView() {
 
       // 2. Render and scan EVERY page of each PDF
       for (const pdfItem of pdfFiles) {
+        await waitIfPaused();
         if (cancelScanRef.current) break;
         setScanProgress({
           label: 'Reading PDF',
@@ -594,6 +921,8 @@ export function FindPeopleView() {
           let pIdx = 0;
           const runPdfWorker = async (slot: typeof slots[number]) => {
             while (pIdx < pages.length && !cancelScanRef.current) {
+              await waitIfPaused();
+              if (cancelScanRef.current) break;
               const page = pages[pIdx++];
               const pageId = `${pdfItem.id}_p${page.pageNumber}`;
               const res = await analyzeBlobWithSlot(slot, page.blob, {
@@ -606,8 +935,12 @@ export function FindPeopleView() {
                 speedProfile,
                 useCache: true,
               });
-              const detected = normalizeDetectedFaces(res.faces, res.width || page.width, res.height || page.height);
-              collectedSources.push({
+              const detected = normalizeDetectedFaces(
+                res.faces,
+                res.width || page.width,
+                res.height || page.height
+              );
+              const rec: ScannedSourceRecord = {
                 sourceItem: {
                   id: pageId,
                   sourceKind: 'pdf-page',
@@ -617,8 +950,30 @@ export function FindPeopleView() {
                   totalPages: page.totalPages,
                 },
                 faces: detected,
-              });
+              };
+              collectedSources.push(rec);
               trackBlob(pageId, page.blob, true);
+              const recMatches =
+                detected.length > 0
+                  ? rematchAllSources([rec], readyPeople, {
+                      confidentThreshold,
+                      possibleThreshold: livePossibleThresh,
+                    })
+                  : [];
+              const hasMatch = recMatches.length > 0;
+              pushLivePreview(
+                page.blob,
+                {
+                  sourceKind: 'pdf-page',
+                  fileName: pdfItem.file.name,
+                  label: hasMatch
+                    ? `PDF p.${page.pageNumber}/${page.totalPages} · ${recMatches.length} match${recMatches.length === 1 ? '' : 'es'}`
+                    : `PDF p.${page.pageNumber}/${page.totalPages} · ${detected.length} face${detected.length === 1 ? '' : 's'}`,
+                  faces: detected,
+                  sourceMatches: recMatches,
+                },
+                page.pageNumber === 1 || hasMatch
+              );
               doneUnits += 1;
               setScanProgress({
                 label: 'Scanning PDF pages',
@@ -630,6 +985,8 @@ export function FindPeopleView() {
                 totalThreads: pool.totalThreads,
                 crossOriginIsolated: pool.crossOriginIsolated,
               });
+              if (hasMatch) flushLiveResults(true);
+              else flushLiveResults(false);
             }
           };
           await Promise.all(slots.map((s) => runPdfWorker(s)));
@@ -640,6 +997,7 @@ export function FindPeopleView() {
 
       // 3. Stream each video at the selected fps (2 fps default, 4 fps dense, 1 fps fast)
       for (const vidItem of videoFiles) {
+        await waitIfPaused();
         if (cancelScanRef.current) break;
         nextVideoFiles.set(vidItem.id, vidItem.file);
         let frameRoundRobin = 0;
@@ -654,6 +1012,8 @@ export function FindPeopleView() {
             jpegQuality: 0.82,
             shouldCancel: () => cancelScanRef.current,
             onFrame: async (frame, doneFrame, expectedFrames) => {
+              await waitIfPaused();
+              if (cancelScanRef.current) return;
               const slot = slots[frameRoundRobin % slots.length];
               frameRoundRobin += 1;
               const frameId = `${vidItem.id}_t${Math.round(frame.timestampSeconds * 100)}`;
@@ -668,7 +1028,7 @@ export function FindPeopleView() {
                 useCache: false,
               });
               const detected = normalizeDetectedFaces(res.faces, res.width, res.height);
-              collectedSources.push({
+              const rec: ScannedSourceRecord = {
                 sourceItem: {
                   id: frameId,
                   sourceKind: 'video-frame',
@@ -679,11 +1039,32 @@ export function FindPeopleView() {
                   timestampSeconds: frame.timestampSeconds,
                 },
                 faces: detected,
-              });
+              };
+              collectedSources.push(rec);
               // Only allocate preview URL / keep blob in memory for frames that actually contain faces
+              let recMatches: FindMatchEntry[] = [];
               if (detected.length > 0) {
                 trackBlob(frameId, frame.blob, true);
+                recMatches = rematchAllSources([rec], readyPeople, {
+                  confidentThreshold,
+                  possibleThreshold: livePossibleThresh,
+                });
               }
+              const hasMatch = recMatches.length > 0;
+              pushLivePreview(
+                frame.blob,
+                {
+                  sourceKind: 'video-frame',
+                  fileName: vidItem.file.name,
+                  label: hasMatch
+                    ? `Video ${formatTimecode(frame.timestampSeconds)} · ${recMatches.length} match${recMatches.length === 1 ? '' : 'es'}`
+                    : `Video ${formatTimecode(frame.timestampSeconds)} · ${detected.length} face${detected.length === 1 ? '' : 's'}`,
+                  faces: detected,
+                  sourceMatches: recMatches,
+                },
+                doneFrame === 1 || hasMatch
+              );
+              if (hasMatch) flushLiveResults(true);
               framesDone = doneFrame;
               if (framesDone === 1 || framesDone % 4 === 0 || doneFrame === expectedFrames) {
                 setScanProgress({
@@ -712,10 +1093,7 @@ export function FindPeopleView() {
         }
       }
 
-      sourceBlobsRef.current = nextBlobs;
-      videoFilesRef.current = nextVideoFiles;
-      setSourcePreviewUrls(nextPreviewUrls);
-      setScannedSources(collectedSources);
+      flushLiveResults(true, true);
 
       const elapsedSec = (performance.now() - startMs) / 1000;
       const totalFacesFound = collectedSources.reduce((s, r) => s + r.faces.length, 0);
@@ -735,11 +1113,19 @@ export function FindPeopleView() {
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Find People scan failed.');
     } finally {
+      clearLivePreview();
+      pauseScanRef.current = false;
+      setIsPaused(false);
       setIsScanning(false);
     }
   };
 
   const handleFeedback = (match: FindMatchEntry, decision: 'confirmed' | 'rejected') => {
+    setLastBulkFeedbackUndo({
+      label: `${decision === 'confirmed' ? 'Confirmed' : 'Rejected'} 1 match`,
+      prevOverrides: new Map(matchOverrides),
+      prevPeople: people,
+    });
     setMatchOverrides((prev) => {
       const next = new Map(prev);
       next.set(match.id, decision);
@@ -757,6 +1143,61 @@ export function FindPeopleView() {
         ? 'Confirmed match and learned it for future scans.'
         : 'Rejected match and saved feedback so similar false positives are penalized.'
     );
+  };
+
+  const handleBulkFeedback = (
+    targetMatches: FindMatchEntry[],
+    decision: 'confirmed' | 'rejected',
+    scopeLabel: string
+  ) => {
+    if (targetMatches.length === 0) return;
+    const prevOverrides = new Map(matchOverrides);
+    const prevPeople = people;
+    const verb = decision === 'confirmed' ? 'Confirmed' : 'Rejected';
+    const label = `${verb} ${targetMatches.length} (${scopeLabel})`;
+
+    setLastBulkFeedbackUndo({
+      label,
+      prevOverrides,
+      prevPeople,
+    });
+
+    setMatchOverrides((prev) => {
+      const next = new Map(prev);
+      for (const m of targetMatches) {
+        next.set(m.id, decision);
+      }
+      return next;
+    });
+
+    const grouped = new Map<string, FindMatchEntry[]>();
+    for (const m of targetMatches) {
+      const list = grouped.get(m.personId) ?? [];
+      list.push(m);
+      grouped.set(m.personId, list);
+    }
+
+    setPeople((prev) =>
+      prev.map((p) => {
+        const list = grouped.get(p.id);
+        if (!list) return p;
+        let updated = p;
+        for (const m of list) {
+          updated = applyPersonFeedback(updated, m.embedding, decision);
+        }
+        return updated;
+      })
+    );
+
+    setNotice(`${verb} ${targetMatches.length} possible match${targetMatches.length === 1 ? '' : 'es'} for ${scopeLabel}. Click Undo to revert in one step.`);
+  };
+
+  const handleUndoBulkFeedback = () => {
+    if (!lastBulkFeedbackUndo) return;
+    setMatchOverrides(new Map(lastBulkFeedbackUndo.prevOverrides));
+    setPeople(lastBulkFeedbackUndo.prevPeople);
+    setNotice(`Undid: ${lastBulkFeedbackUndo.label}.`);
+    setLastBulkFeedbackUndo(null);
   };
 
   const handleJumpToVideoRange = (videoId: string, videoFileName: string, startSeconds: number, personName: string) => {
@@ -827,6 +1268,120 @@ export function FindPeopleView() {
     }
   };
 
+  const handleRenamePerson = (personId: string, nextNameRaw: string) => {
+    const nextName = nextNameRaw.trim();
+    if (!nextName) return;
+    setPeople((prev) =>
+      prev.map((p) => (p.id === personId ? { ...p, name: nextName } : p))
+    );
+    setNotice(`Renamed person to "${nextName}".`);
+    setIsEditingSquareName(false);
+  };
+
+  const handleDownloadSingleSource = async (
+    entry: FindMatchEntry,
+    withSquares: boolean
+  ) => {
+    const blob = sourceBlobsRef.current.get(entry.sourceItem.id);
+    if (!blob || blob.size === 0) {
+      setError('Image data is no longer available in memory. Rescan to download.');
+      return;
+    }
+    const baseName = entry.sourceItem.fileName.replace(/\.[^.]+$/, '');
+    if (!withSquares) {
+      triggerBlobDownload(blob, entry.sourceItem.fileName);
+      setNotice(`Downloaded ${entry.sourceItem.fileName} without squares.`);
+      return;
+    }
+
+    try {
+      const sourceMatches = matchesBySourceId.get(entry.sourceItem.id) ?? [entry];
+      const canvas = document.createElement('canvas');
+      let drawnW = 0;
+      let drawnH = 0;
+      const drawWith = (src: CanvasImageSource, w: number, h: number) => {
+        drawnW = w;
+        drawnH = h;
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('Canvas unavailable.');
+        ctx.drawImage(src, 0, 0, w, h);
+
+        const strokeW = Math.max(2, Math.round(Math.max(w, h) * 0.004));
+        const fontSize = Math.max(12, Math.round(Math.max(w, h) * 0.022));
+        ctx.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
+        ctx.textBaseline = 'top';
+
+        for (const m of sourceMatches) {
+          const [nx1, ny1, nx2, ny2] = m.bboxNorm;
+          const x = nx1 * w;
+          const y = ny1 * h;
+          const bw = Math.max(8, (nx2 - nx1) * w);
+          const bh = Math.max(8, (ny2 - ny1) * h);
+          const isPossible = m.status === 'possible';
+          const color = isPossible ? '#F59E0B' : '#9A3B26';
+
+          ctx.strokeStyle = color;
+          ctx.lineWidth = strokeW;
+          ctx.strokeRect(x, y, bw, bh);
+
+          const pName = personNameMap.get(m.personId) ?? 'Match';
+          const label = `${pName} ${(m.score * 100).toFixed(0)}%`;
+          const padX = Math.max(4, Math.round(fontSize * 0.35));
+          const padY = Math.max(2, Math.round(fontSize * 0.2));
+          const textW = ctx.measureText(label).width;
+          const labelW = textW + padX * 2;
+          const labelH = fontSize + padY * 2;
+          const ly = y - labelH >= 0 ? y - labelH : y;
+          const lx = Math.max(0, Math.min(w - labelW, x));
+
+          ctx.fillStyle = color;
+          ctx.fillRect(lx, ly, labelW, labelH);
+          ctx.fillStyle = isPossible ? '#111111' : '#FFFFFF';
+          ctx.fillText(label, lx + padX, ly + padY);
+        }
+      };
+
+      if (typeof createImageBitmap === 'function') {
+        const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() =>
+          createImageBitmap(blob)
+        );
+        try {
+          drawWith(bmp, bmp.width, bmp.height);
+        } finally {
+          bmp.close();
+        }
+      } else {
+        const url = URL.createObjectURL(blob);
+        try {
+          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('Could not load image for export.'));
+            el.src = url;
+          });
+          drawWith(img, img.naturalWidth, img.naturalHeight);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      }
+
+      const outBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, 'image/jpeg', 0.92)
+      );
+      canvas.width = 0;
+      canvas.height = 0;
+      if (!outBlob || drawnW <= 0 || drawnH <= 0) {
+        throw new Error('Could not create image with squares.');
+      }
+      triggerBlobDownload(outBlob, `${baseName}_with_squares.jpg`);
+      setNotice(`Downloaded ${baseName}_with_squares.jpg.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not download image with squares.');
+    }
+  };
+
   return (
     <div className="space-y-8">
       <div className="space-y-2 max-w-2xl">
@@ -842,8 +1397,20 @@ export function FindPeopleView() {
       </div>
 
       {error && (
-        <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm">
-          {error}
+        <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3">
+          <span>{error}</span>
+          {!isScanning && queuedFiles.length > 0 && people.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                void handleStartSearch();
+              }}
+              className="px-3 py-1.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer shrink-0"
+            >
+              Retry
+            </button>
+          )}
         </div>
       )}
       {notice && (
@@ -858,7 +1425,7 @@ export function FindPeopleView() {
           <div>
             <h2 className="fn-serif text-xl font-medium">1. People to find</h2>
             <p className="text-xs text-[var(--fn-muted)]">
-              Add any number of people with 1 or more reference photos. If a photo has several faces, you&apos;ll tap the right one.
+              Add any number of people with 1 or more reference photos. If a photo has several faces, all are selected by default so you can name or untick each person.
             </p>
           </div>
           {people.length > 0 && (
@@ -1165,22 +1732,38 @@ export function FindPeopleView() {
               {isScanning ? 'Searching...' : 'Find people'}
             </button>
             {isScanning && (
-              <button
-                type="button"
-                onClick={() => {
-                  cancelScanRef.current = true;
-                }}
-                className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium cursor-pointer"
-              >
-                Stop
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !pauseScanRef.current;
+                    pauseScanRef.current = next;
+                    setIsPaused(next);
+                  }}
+                  className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                  {isPaused ? 'Resume' : 'Pause'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    pauseScanRef.current = false;
+                    setIsPaused(false);
+                    cancelScanRef.current = true;
+                  }}
+                  className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium cursor-pointer"
+                >
+                  Stop
+                </button>
+              </>
             )}
           </div>
 
           {scanProgress && (
             <div className="space-y-2">
               <ProgressPanel
-                label={scanProgress.label}
+                label={isPaused ? 'Paused' : scanProgress.label}
                 message={scanProgress.message}
                 done={scanProgress.done}
                 total={scanProgress.total}
@@ -1190,6 +1773,36 @@ export function FindPeopleView() {
                 Workers: {scanProgress.workerCount} · Threads: {scanProgress.totalThreads}{' '}
                 {scanProgress.crossOriginIsolated ? '(multi-threaded)' : '(single-threaded)'}
               </p>
+            </div>
+          )}
+
+          {isScanning && liveScanPreview && (
+            <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium truncate">
+                  Live: {liveScanPreview.fileName}
+                </span>
+                <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                  {liveScanPreview.label}
+                </span>
+              </div>
+              <div className="flex justify-center bg-black/10 p-1">
+                <div className="relative inline-block max-w-full">
+                  <img
+                    src={liveScanPreview.url}
+                    alt={liveScanPreview.fileName}
+                    className="max-h-64 w-auto h-auto block"
+                  />
+                  {showSquares && liveScanPreview.faceBoxes.map((box, i) => (
+                    <FaceBoxOverlay
+                      key={i}
+                      bboxNorm={box.bboxNorm}
+                      label={box.label}
+                      variant={box.variant}
+                    />
+                  ))}
+                </div>
+              </div>
             </div>
           )}
         </div>
@@ -1297,7 +1910,51 @@ export function FindPeopleView() {
               </h2>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowSquares((v) => !v)}
+                className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {showSquares ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                {showSquares ? 'Hide squares' : 'Show squares'}
+              </button>
+              {lastBulkFeedbackUndo && (
+                <button
+                  type="button"
+                  onClick={handleUndoBulkFeedback}
+                  className="px-3 py-2 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  Undo: {lastBulkFeedbackUndo.label}
+                </button>
+              )}
+              {totalPossibleCount > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allPossible = Array.from(possibleByPerson.values()).flat();
+                      handleBulkFeedback(allPossible, 'confirmed', 'all people');
+                    }}
+                    className="px-3 py-2 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Confirm all ({totalPossibleCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allPossible = Array.from(possibleByPerson.values()).flat();
+                      handleBulkFeedback(allPossible, 'rejected', 'all people');
+                    }}
+                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Reject all ({totalPossibleCount})
+                  </button>
+                </>
+              )}
               <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer">
                 <input
                   type="checkbox"
@@ -1390,13 +2047,32 @@ export function FindPeopleView() {
                     >
                       <button
                         type="button"
-                        onClick={() => setLightboxMatch(m)}
+                        onClick={() => {
+                          setLightboxMatch(m);
+                          setSelectedSquareId(m.id);
+                          setZoomedFaceId(null);
+                          setIsEditingSquareName(false);
+                          setRenameDraft(personNameMap.get(m.personId) ?? '');
+                        }}
                         className="relative w-full bg-black/5 overflow-hidden cursor-pointer block text-left"
                       >
                         {url ? (
                           <div className="relative w-full">
                             <img src={url} alt={m.sourceItem.fileName} className="w-full h-auto block" loading="lazy" />
-                            <FaceBoxOverlay bboxNorm={m.bboxNorm} label={`${(m.score * 100).toFixed(0)}%`} />
+                            {showSquares &&
+                              (matchesBySourceId.get(m.sourceItem.id) ?? [m]).map((sm) => {
+                                const pName = personNameMap.get(sm.personId) ?? 'Match';
+                                return (
+                                  <FaceBoxOverlay
+                                    key={sm.id}
+                                    bboxNorm={sm.bboxNorm}
+                                    label={`${pName} ${(sm.score * 100).toFixed(0)}%`}
+                                    variant={sm.status === 'possible' ? 'possible' : 'confident'}
+                                    selected={sm.id === m.id}
+                                    compact
+                                  />
+                                );
+                              })}
                           </div>
                         ) : (
                           <div className="aspect-[4/3] flex items-center justify-center text-xs text-[var(--fn-muted)]">
@@ -1509,9 +2185,33 @@ export function FindPeopleView() {
 
                     {visiblePoss.length > 0 && (
                       <div className="space-y-2 pt-2">
-                        <p className="text-[11px] uppercase tracking-[0.12em] text-amber-700 dark:text-amber-400 font-medium">
-                          Possible — confirm or reject to teach FaceNest ({visiblePoss.length})
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-[11px] uppercase tracking-[0.12em] text-amber-700 dark:text-amber-400 font-medium">
+                            Possible — confirm or reject to teach FaceNest ({visiblePoss.length})
+                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleBulkFeedback(visiblePoss, 'confirmed', person.name)
+                              }
+                              className="px-2.5 py-1 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                            >
+                              <Check className="w-3 h-3" />
+                              Confirm all ({visiblePoss.length})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleBulkFeedback(visiblePoss, 'rejected', person.name)
+                              }
+                              className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer tabular-nums"
+                            >
+                              <X className="w-3 h-3" />
+                              Reject all ({visiblePoss.length})
+                            </button>
+                          </div>
+                        </div>
                         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
                           {visiblePoss.map(renderMatchCard)}
                         </div>
@@ -1525,166 +2225,422 @@ export function FindPeopleView() {
         </section>
       )}
 
-      {/* Multi-face Reference Picker Modal */}
-      {currentRefPicker && (
-        <div
-          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Pick the right face in reference photo"
-        >
-          <div className="fn-card w-full max-w-2xl max-h-[90vh] overflow-y-auto p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
-                  Multiple faces found
-                </p>
-                <h3 className="fn-serif text-xl font-medium">
-                  Tap {currentRefPicker.personName}&apos;s face
-                </h3>
-                <p className="text-xs text-[var(--fn-muted)]">{currentRefPicker.file.name}</p>
+      {/* Group Reference Picker Modal */}
+      {currentRefPicker && (() => {
+        const selectedCount = currentRefPicker.faces.filter((c) => c.selected).length;
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Select and name faces from group reference photo"
+          >
+            <div className="fn-card w-full max-w-3xl max-h-[90vh] overflow-y-auto p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
+                    Group reference photo · {currentRefPicker.faces.length} faces detected
+                  </p>
+                  <h3 className="fn-serif text-xl font-medium">
+                    Name or untick faces to find in one scan
+                  </h3>
+                  <p className="text-xs text-[var(--fn-muted)]">
+                    {currentRefPicker.file.name} · All faces are selected by default. Tap any box or checkbox to untick.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSkipPicker(currentRefPicker)}
+                  className="p-1.5 border border-[var(--fn-border)] cursor-pointer"
+                  aria-label="Skip photo"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => handleSkipPicker(currentRefPicker)}
-                className="p-1.5 border border-[var(--fn-border)] cursor-pointer"
-                aria-label="Skip photo"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
 
-            <div className="relative inline-block w-full bg-black/10">
-              <img
-                src={currentRefPicker.previewUrl}
-                alt="Select face"
-                className="w-full h-auto block"
-              />
-              {currentRefPicker.faces.map((face, i) => {
-                const [x1, y1, x2, y2] = face.bboxNorm;
-                const q = assessFaceQuality(face);
-                return (
+              <div className="flex justify-center bg-black/10 p-1">
+                <div className="relative inline-block max-w-full">
+                  <img
+                    src={currentRefPicker.previewUrl}
+                    alt="Group reference faces"
+                    className="max-h-72 w-auto h-auto block"
+                  />
+                  {currentRefPicker.faces.map((choice, i) => {
+                    const [x1, y1, x2, y2] = choice.face.bboxNorm;
+                    const hasWarn = choice.warnings.length > 0;
+                    return (
+                      <button
+                        key={choice.face.faceIndex}
+                        type="button"
+                        onClick={() =>
+                          updateCurrentPickerFace(choice.face.faceIndex, {
+                            selected: !choice.selected,
+                          })
+                        }
+                        title={
+                          hasWarn
+                            ? `${choice.name}: ${choice.warnings.join(' ')}`
+                            : `${choice.selected ? 'Untick' : 'Select'} ${choice.name}`
+                        }
+                        style={{
+                          left: `${x1 * 100}%`,
+                          top: `${y1 * 100}%`,
+                          width: `${Math.max(4, (x2 - x1) * 100)}%`,
+                          height: `${Math.max(4, (y2 - y1) * 100)}%`,
+                        }}
+                        className={`absolute border-2 cursor-pointer fn-transition ${
+                          choice.selected
+                            ? hasWarn
+                              ? 'border-amber-400 bg-amber-400/10'
+                              : 'border-[var(--fn-accent)] bg-[var(--fn-accent)]/10'
+                            : 'border-white/60 border-dashed bg-black/35 opacity-75'
+                        }`}
+                      >
+                        <span
+                          className={`absolute -top-5 left-0 text-[10px] font-medium px-1.5 py-0.5 leading-none whitespace-nowrap ${
+                            choice.selected
+                              ? 'bg-[var(--fn-accent)] text-[var(--fn-accent-ink)]'
+                              : 'bg-black/75 text-white'
+                          }`}
+                        >
+                          {choice.selected ? '✓ ' : ''}#{i + 1}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium tabular-nums">
+                  {selectedCount} of {currentRefPicker.faces.length} selected
+                </span>
+                <div className="flex items-center gap-2">
                   <button
-                    key={face.faceIndex}
                     type="button"
-                    onClick={() => void handleSelectPickerFace(currentRefPicker, face)}
-                    title={q.warnings.length > 0 ? q.warnings.join(' ') : `Select face ${i + 1}`}
-                    style={{
-                      left: `${x1 * 100}%`,
-                      top: `${y1 * 100}%`,
-                      width: `${Math.max(4, (x2 - x1) * 100)}%`,
-                      height: `${Math.max(4, (y2 - y1) * 100)}%`,
-                    }}
-                    className={`absolute border-2 hover:bg-[var(--fn-accent)]/25 cursor-pointer fn-transition ${
-                      q.isBlurry ? 'border-amber-400' : 'border-[var(--fn-accent)]'
+                    onClick={() => setAllCurrentPickerFaces(true)}
+                    className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] cursor-pointer"
+                  >
+                    Select all
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAllCurrentPickerFaces(false)}
+                    className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] cursor-pointer"
+                  >
+                    Untick all
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-60 overflow-y-auto pr-1">
+                {currentRefPicker.faces.map((choice, i) => (
+                  <div
+                    key={choice.face.faceIndex}
+                    className={`border p-2 flex items-center gap-2.5 ${
+                      choice.selected
+                        ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]'
+                        : 'border-[var(--fn-border)] bg-[var(--fn-bg)] opacity-70'
                     }`}
                   >
-                    <span className="absolute -top-5 left-0 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[10px] font-medium px-1.5 py-0.5 leading-none">
-                      {i + 1}{q.isBlurry ? ' (blurry)' : ''}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                    <input
+                      type="checkbox"
+                      checked={choice.selected}
+                      onChange={(e) =>
+                        updateCurrentPickerFace(choice.face.faceIndex, {
+                          selected: e.target.checked,
+                        })
+                      }
+                      aria-label={`Include face ${i + 1}`}
+                      className="accent-[var(--fn-accent)] shrink-0"
+                    />
+                    <div className="w-11 h-11 overflow-hidden border border-[var(--fn-border)] bg-[var(--fn-card)] shrink-0">
+                      {choice.cropDataUrl ? (
+                        <img
+                          src={choice.cropDataUrl}
+                          alt={`Face ${i + 1}`}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div className="w-full h-full flex items-center justify-center text-[10px] text-[var(--fn-muted)]">
+                          #{i + 1}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <input
+                        type="text"
+                        value={choice.name}
+                        onChange={(e) =>
+                          updateCurrentPickerFace(choice.face.faceIndex, {
+                            name: e.target.value,
+                          })
+                        }
+                        placeholder={`Person ${i + 1}`}
+                        className="w-full px-2 py-1 bg-[var(--fn-bg)] border border-[var(--fn-border)] text-xs focus:outline-none focus:border-[var(--fn-accent)]"
+                      />
+                      {choice.warnings.length > 0 && (
+                        <p className="text-[10px] text-amber-700 dark:text-amber-400 truncate" title={choice.warnings.join(' ')}>
+                          {choice.warnings[0]}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
 
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => handleSkipPicker(currentRefPicker)}
-                className="px-3.5 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
-              >
-                Skip this photo
-              </button>
+              <div className="flex flex-wrap justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleSkipPicker(currentRefPicker)}
+                  className="px-3.5 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
+                >
+                  Skip this photo
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedCount === 0}
+                  onClick={() => void handleConfirmPicker(currentRefPicker)}
+                  className="px-4 py-2 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] disabled:opacity-40 text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer tabular-nums"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  Add {selectedCount} selected {selectedCount === 1 ? 'person' : 'people'}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Match Lightbox Modal */}
-      {lightboxMatch && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setLightboxMatch(null)}
-        >
+      {lightboxMatch && (() => {
+        const sourceMatches = matchesBySourceId.get(lightboxMatch.sourceItem.id) ?? [lightboxMatch];
+        const activeSquare =
+          sourceMatches.find((m) => m.id === selectedSquareId) ??
+          sourceMatches.find((m) => m.id === lightboxMatch.id) ??
+          sourceMatches[0];
+        const activePersonName = activeSquare ? (personNameMap.get(activeSquare.personId) ?? 'Match') : 'Match';
+        const zoomTarget = zoomedFaceId ? sourceMatches.find((m) => m.id === zoomedFaceId) ?? activeSquare : null;
+        const zoomStyle = zoomTarget
+          ? (() => {
+              const cx = ((zoomTarget.bboxNorm[0] + zoomTarget.bboxNorm[2]) / 2) * 100;
+              const cy = ((zoomTarget.bboxNorm[1] + zoomTarget.bboxNorm[3]) / 2) * 100;
+              return {
+                transformOrigin: `${cx}% ${cy}%`,
+                transform: 'scale(2.6)',
+              };
+            })()
+          : undefined;
+
+        return (
           <div
-            className="fn-card w-full max-w-3xl max-h-[92vh] overflow-y-auto p-5 space-y-4"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            onClick={() => {
+              setZoomedFaceId(null);
+              setIsEditingSquareName(false);
+              setLightboxMatch(null);
+            }}
           >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
-                  {people.find((p) => p.id === lightboxMatch.personId)?.name ?? 'Match'} · {(lightboxMatch.score * 100).toFixed(1)}% match
-                </p>
-                <p className="text-sm font-medium mt-0.5">
-                  {lightboxMatch.sourceItem.videoFileName ?? lightboxMatch.sourceItem.fileName}
-                  {lightboxMatch.sourceItem.sourceKind === 'pdf-page' ? ` — Page ${lightboxMatch.sourceItem.pageNumber}` : ''}
-                  {lightboxMatch.sourceItem.sourceKind === 'video-frame'
-                    ? ` — ${formatTimecode(lightboxMatch.sourceItem.timestampSeconds ?? 0)}`
-                    : ''}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLightboxMatch(null)}
-                className="p-1.5 border border-[var(--fn-border)] cursor-pointer"
-                aria-label="Close viewer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {sourcePreviewUrls.get(lightboxMatch.sourceItem.id) && (
-              <div className="relative inline-block w-full bg-black/10">
-                <img
-                  src={sourcePreviewUrls.get(lightboxMatch.sourceItem.id)}
-                  alt={lightboxMatch.sourceItem.fileName}
-                  className="w-full h-auto block"
-                />
-                <FaceBoxOverlay
-                  bboxNorm={lightboxMatch.bboxNorm}
-                  label={`${(lightboxMatch.score * 100).toFixed(0)}%`}
-                />
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              {lightboxMatch.status === 'possible' && (
-                <>
+            <div
+              className="fn-card w-full max-w-3xl max-h-[92vh] overflow-y-auto p-5 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
+                    {activePersonName} · {activeSquare ? `${(activeSquare.score * 100).toFixed(1)}% match` : ''}
+                    {sourceMatches.length > 1 ? ` · ${sourceMatches.length} matched faces` : ''}
+                  </p>
+                  <p className="text-sm font-medium mt-0.5">
+                    {lightboxMatch.sourceItem.videoFileName ?? lightboxMatch.sourceItem.fileName}
+                    {lightboxMatch.sourceItem.sourceKind === 'pdf-page' ? ` — Page ${lightboxMatch.sourceItem.pageNumber}` : ''}
+                    {lightboxMatch.sourceItem.sourceKind === 'video-frame'
+                      ? ` — ${formatTimecode(lightboxMatch.sourceItem.timestampSeconds ?? 0)}`
+                      : ''}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowSquares((v) => !v)}
+                    className="px-2.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    {showSquares ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    {showSquares ? 'Hide' : 'Show'}
+                  </button>
+                  {activeSquare && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setZoomedFaceId((curr) => (curr === activeSquare.id ? null : activeSquare.id))
+                      }
+                      className="px-2.5 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      {zoomedFaceId ? <ZoomOut className="w-3.5 h-3.5" /> : <ZoomIn className="w-3.5 h-3.5" />}
+                      {zoomedFaceId ? 'Reset zoom' : 'Zoom face'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
-                      handleFeedback(lightboxMatch, 'rejected');
+                      setZoomedFaceId(null);
+                      setIsEditingSquareName(false);
                       setLightboxMatch(null);
                     }}
-                    className="px-3.5 py-2 border border-[var(--fn-border)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    className="p-1.5 border border-[var(--fn-border)] cursor-pointer"
+                    aria-label="Close viewer"
                   >
-                    <X className="w-3.5 h-3.5" /> Reject
+                    <X className="w-4 h-4" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleFeedback(lightboxMatch, 'confirmed');
-                      setLightboxMatch(null);
-                    }}
-                    className="px-4 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                </div>
+              </div>
+
+              {sourcePreviewUrls.get(lightboxMatch.sourceItem.id) && (
+                <div className="overflow-hidden bg-black/10 flex justify-center">
+                  <div
+                    className="relative inline-block max-w-full transition-transform duration-200"
+                    style={zoomStyle}
                   >
-                    <Check className="w-3.5 h-3.5" /> Confirm match
-                  </button>
-                </>
+                    <img
+                      src={sourcePreviewUrls.get(lightboxMatch.sourceItem.id)}
+                      alt={lightboxMatch.sourceItem.fileName}
+                      className="max-h-[60vh] w-auto h-auto block"
+                    />
+                    {showSquares &&
+                      sourceMatches.map((sm) => {
+                        const nm = personNameMap.get(sm.personId) ?? 'Match';
+                        return (
+                          <FaceBoxOverlay
+                            key={sm.id}
+                            bboxNorm={sm.bboxNorm}
+                            label={`${nm} ${(sm.score * 100).toFixed(0)}%`}
+                            variant={sm.status === 'possible' ? 'possible' : 'confident'}
+                            selected={activeSquare?.id === sm.id}
+                            onClick={() => {
+                              setSelectedSquareId(sm.id);
+                              setIsEditingSquareName(false);
+                              setRenameDraft(nm);
+                            }}
+                          />
+                        );
+                      })}
+                  </div>
+                </div>
               )}
-              <button
-                type="button"
-                onClick={() => setLightboxMatch(null)}
-                className="px-3.5 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
-              >
-                Close
-              </button>
+
+              {/* Selected face square actions: confirm, reject, rename */}
+              {activeSquare && (
+                <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {isEditingSquareName ? (
+                      <form
+                        className="flex items-center gap-1.5"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleRenamePerson(activeSquare.personId, renameDraft);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          value={renameDraft}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          autoFocus
+                          className="px-2 py-1 bg-[var(--fn-bg)] border border-[var(--fn-accent)] text-xs w-40 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="px-2.5 py-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsEditingSquareName(false)}
+                          className="px-2 py-1 border border-[var(--fn-border)] text-xs cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    ) : (
+                      <>
+                        <span className="font-medium truncate">
+                          {activePersonName} ({(activeSquare.score * 100).toFixed(1)}%)
+                        </span>
+                        <span className="text-[var(--fn-muted)] capitalize">· {activeSquare.status}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRenameDraft(activePersonName);
+                            setIsEditingSquareName(true);
+                          }}
+                          className="px-2 py-0.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-[11px] cursor-pointer"
+                        >
+                          Rename
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeSquare.status !== 'confirmed' && (
+                      <button
+                        type="button"
+                        onClick={() => handleFeedback(activeSquare, 'confirmed')}
+                        className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" /> Confirm
+                      </button>
+                    )}
+                    {activeSquare.status !== 'rejected' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleFeedback(activeSquare, 'rejected');
+                          if (sourceMatches.length <= 1) setLightboxMatch(null);
+                        }}
+                        className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" /> Reject
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSingleSource(lightboxMatch, false)}
+                    className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download original
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadSingleSource(lightboxMatch, true)}
+                    className="px-3 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download with squares
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoomedFaceId(null);
+                    setIsEditingSquareName(false);
+                    setLightboxMatch(null);
+                  }}
+                  className="px-3.5 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Video Jump Player Modal */}
       {videoPlayerState && (

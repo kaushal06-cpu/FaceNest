@@ -240,12 +240,13 @@ export function clusterByAverageLink(
   const review: EngineFaceObservation[] = [];
 
   for (const f of faces) {
-    const isSide = isSideOrProfileFace(f, 0.35);
+    // Keep 6e70480 quality gating; hold only extreme profile poses (yaw > 0.45) for Stage 2.
+    const isExtremeProfile = isSideOrProfileFace(f, 0.45);
     if (
       f.det_score < minDetScore ||
       f.blur_score < minBlurScore ||
       f.face_size_px < minFaceSizePx ||
-      isSide
+      isExtremeProfile
     ) {
       review.push(f);
     } else {
@@ -479,7 +480,7 @@ export function clusterByAverageLink(
   // the person's clear examples (never a same-photo collision, never violating cannotLink,
   // never ambiguous between two close people); otherwise leave them in Review.
   const unsure = sortedReview.filter((f) => {
-    if (f.det_score < 0.45) return true;
+    if (f.det_score < 0.5) return true;
     const fKey = faceConstraintKey(f);
     const vec = l2Normalize(f.embedding);
     let best: EnginePersonCluster | null = null;
@@ -524,12 +525,10 @@ export function clusterByAverageLink(
       }
     }
 
-    const isVeryWeak = f.blur_score < minBlurScore * 0.6 || f.face_size_px < minFaceSizePx * 0.7 || f.det_score < 0.58;
-    const isSide = isSideOrProfileFace(f, 0.35);
-    const isBlurryOrWeak = f.blur_score < minBlurScore || f.det_score < 0.7 || isSide;
-    const minAcceptSim = isVeryWeak ? similarityThreshold - 0.01 : similarityThreshold - 0.05;
+    const minAcceptSim = similarityThreshold - 0.05;
+    const isBlurryOrWeak = f.blur_score < minBlurScore || f.det_score < 0.7;
     const margin = secondBestSim >= 0 ? bestSim - secondBestSim : 1;
-    const ambiguous = isBlurryOrWeak && secondBestSim >= minAcceptSim - 0.08 && margin < 0.075;
+    const ambiguous = isBlurryOrWeak && secondBestSim >= minAcceptSim - 0.06 && margin < 0.07;
 
     if (!best || bestSim < minAcceptSim || ambiguous) {
       return true;

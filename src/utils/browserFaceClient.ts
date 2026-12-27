@@ -30,6 +30,15 @@ import {
   normalizeBbox,
 } from './previewUtils';
 import { hydrateClusterPhotoPaths, isValidFaceCacheEntry } from './scrfdMath';
+import { publicAssetUrl } from './assetUrl';
+import {
+  deleteCachedEngineUrls,
+  ENGINE_MODEL_CACHE_NAME,
+  formatFriendlyEngineError,
+  isValidAssetBuffer,
+  isValidAssetResponse,
+  preflightVerifyEngineAssets,
+} from './engineAssets';
 
 export type RecModelKind = 'mbf' | 'r50';
 
@@ -308,36 +317,91 @@ function terminatePoolSlots(): void {
   sharedNumThreads = 1;
 }
 
-async function loadModelBytesOnce(url: string): Promise<ArrayBuffer | undefined> {
-  if (typeof caches !== 'undefined') {
+function hasValidNormalizedBoxes(
+  faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>,
+  width?: number,
+  height?: number
+): boolean {
+  if (faces.length === 0) return true;
+  if (typeof width === 'number' && width > 0 && typeof height === 'number' && height > 0) {
+    return true;
+  }
+  return faces.every(
+    (f) =>
+      Array.isArray(f.bbox_norm) &&
+      f.bbox_norm.length === 4 &&
+      f.bbox_norm.every((n) => Number.isFinite(n)) &&
+      f.bbox_norm[2] > f.bbox_norm[0] &&
+      f.bbox_norm[3] > f.bbox_norm[1]
+  );
+}
+
+function hydrateNormalizedBoxes(
+  faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>,
+  width?: number,
+  height?: number
+): Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>> {
+  if (faces.length === 0) return faces;
+  const w = width && width > 0 ? width : 0;
+  const h = height && height > 0 ? height : 0;
+  return faces.map((f) => {
+    if (
+      Array.isArray(f.bbox_norm) &&
+      f.bbox_norm.length === 4 &&
+      f.bbox_norm.every((n) => Number.isFinite(n)) &&
+      f.bbox_norm[2] > f.bbox_norm[0] &&
+      f.bbox_norm[3] > f.bbox_norm[1]
+    ) {
+      return f;
+    }
+    if (w > 0 && h > 0 && f.bbox) {
+      const bn = normalizeBbox(f.bbox, w, h);
+      if (bn) return { ...f, bbox_norm: bn };
+    }
+    return f;
+  });
+}
+
+async function loadModelBytesOnce(url: string, bypassCache = false): Promise<ArrayBuffer | undefined> {
+  if (typeof caches !== 'undefined' && !bypassCache) {
     try {
-      const cache = await caches.open('facenest-onnx-models-v2');
+      const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
       const hit = await cache.match(url);
       if (hit) {
         const buf = await hit.arrayBuffer();
-        if (buf.byteLength > 16) return buf;
+        if (isValidAssetBuffer(url, buf).ok) return buf;
         await cache.delete(url);
       }
       const resp = await fetch(url);
-      if (!resp.ok) return undefined;
+      if (!(await isValidAssetResponse(url, resp)).ok) return undefined;
       const buf = await resp.arrayBuffer();
-      if (buf.byteLength <= 16) return undefined;
-      const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(64, buf.byteLength))).trimStart().toLowerCase();
-      if (head.startsWith('<!doctype') || head.startsWith('<html')) return undefined;
+      if (!isValidAssetBuffer(url, buf).ok) return undefined;
       await cache.put(
         url,
         new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
       );
       return buf;
     } catch {
-      // fall back to worker-side fetch
+      // fall back to direct fetch
     }
   }
   try {
-    const resp = await fetch(url);
-    if (!resp.ok) return undefined;
+    const fetchUrl = bypassCache ? `${url}${url.includes('?') ? '&' : '?'}fnretry=${Date.now()}` : url;
+    const resp = await fetch(fetchUrl, bypassCache ? { cache: 'reload' } : undefined);
+    if (!(await isValidAssetResponse(url, resp)).ok) return undefined;
     const buf = await resp.arrayBuffer();
-    if (buf.byteLength <= 16) return undefined;
+    if (!isValidAssetBuffer(url, buf).ok) return undefined;
+    if (typeof caches !== 'undefined') {
+      try {
+        const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
+        await cache.put(
+          url,
+          new Response(buf, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+        );
+      } catch {
+        // ignore quota/private mode errors
+      }
+    }
     return buf;
   } catch {
     return undefined;
@@ -351,7 +415,8 @@ async function initSlot(
   speedProfile: SpeedProfile = 'responsive',
   threadsPerWorker = 1,
   detModelBytes?: ArrayBuffer,
-  recModelBytes?: ArrayBuffer
+  recModelBytes?: ArrayBuffer,
+  forceSingleThread = false
 ): Promise<WorkerMeta> {
   if (
     slot.provider &&
@@ -428,7 +493,8 @@ async function initSlot(
         preferWebGpu,
         recModel,
         speedProfile,
-        threadsPerWorker,
+        threadsPerWorker: forceSingleThread ? 1 : threadsPerWorker,
+        forceSingleThread,
         detModelBytes: detClone,
         recModelBytes: recClone,
       },
@@ -472,6 +538,39 @@ async function ensureWorkerPool(
   crossOriginIsolated: boolean;
 }> {
   const nav = navigator as Navigator & { deviceMemory?: number };
+  let forceSingleThread = false;
+
+  const requiredUrls = [
+    publicAssetUrl('models/det_500m.onnx'),
+    publicAssetUrl('models/w600k_mbf.onnx'),
+    publicAssetUrl('ort/ort-wasm-simd-threaded.wasm'),
+    publicAssetUrl('ort/ort-wasm-simd-threaded.mjs'),
+  ];
+
+  const primaryAlreadyReady =
+    sharedSlots.length > 0 &&
+    Boolean(sharedSlots[0].provider) &&
+    sharedSlots[0].recModel === recModel &&
+    sharedSlots[0].speedProfile === speedProfile &&
+    sharedSlots[0].preferWebGpu === preferWebGpu;
+
+  let bypassCacheForLoad = false;
+  if (!primaryAlreadyReady) {
+    // 1. Pre-flight check before starting workers so bad cached text/404 replies are cleared early.
+    const preflight = await preflightVerifyEngineAssets(requiredUrls, { bypassCache: false });
+    if (!preflight.ok) {
+      await deleteCachedEngineUrls(preflight.failed.map((f) => f.url));
+      const retryPreflight = await preflightVerifyEngineAssets(
+        preflight.failed.map((f) => f.url),
+        { bypassCache: true }
+      );
+      bypassCacheForLoad = true;
+      if (!retryPreflight.ok) {
+        throw new Error(formatFriendlyEngineError('Missing or invalid engine asset', retryPreflight.failed));
+      }
+    }
+  }
+
   const initialPlan = computeWorkerAndThreadPlan({
     hardwareConcurrency: navigator.hardwareConcurrency,
     deviceMemoryGb: nav.deviceMemory,
@@ -485,7 +584,6 @@ async function ensureWorkerPool(
     sharedSlots.push(createWorkerSlot());
   }
 
-  // Only preload model bytes when at least one worker slot needs to initialize.
   const primaryNeedsInit = !(
     sharedSlots[0].provider &&
     sharedSlots[0].recModel === recModel &&
@@ -494,38 +592,88 @@ async function ensureWorkerPool(
     sharedSlots[0].threadsPerWorker === initialPlan.threadsPerWorker
   );
   const poolNeedsModels = primaryNeedsInit || sharedSlots.length < initialPlan.workers;
-  const { publicAssetUrl } = await import('./assetUrl');
-  const [preDet, preRec] = poolNeedsModels && recModel === 'mbf'
+
+  let [preDet, preRec] = poolNeedsModels && recModel === 'mbf'
     ? await Promise.all([
-        loadModelBytesOnce(publicAssetUrl('models/det_500m.onnx')),
-        loadModelBytesOnce(publicAssetUrl('models/w600k_mbf.onnx')),
+        loadModelBytesOnce(publicAssetUrl('models/det_500m.onnx'), bypassCacheForLoad),
+        loadModelBytesOnce(publicAssetUrl('models/w600k_mbf.onnx'), bypassCacheForLoad),
       ])
     : [undefined, undefined];
 
-  const primary = await initSlot(
-    sharedSlots[0],
-    preferWebGpu,
-    recModel,
-    speedProfile,
-    initialPlan.threadsPerWorker,
-    preDet,
-    preRec
-  ).catch((err) => {
+  let primary: WorkerMeta;
+  let recoveryNotice: string | null = null;
+  try {
+    primary = await initSlot(
+      sharedSlots[0],
+      preferWebGpu,
+      recModel,
+      speedProfile,
+      initialPlan.threadsPerWorker,
+      preDet,
+      preRec,
+      false
+    );
+  } catch (firstErr) {
+    // Recovery Step A: clear ONLY bad cached engine files and retry once bypassing cache.
     terminatePoolSlots();
-    throw err;
-  });
+    await deleteCachedEngineUrls(requiredUrls);
+    sharedSlots.push(createWorkerSlot());
+    [preDet, preRec] = recModel === 'mbf'
+      ? await Promise.all([
+          loadModelBytesOnce(publicAssetUrl('models/det_500m.onnx'), true),
+          loadModelBytesOnce(publicAssetUrl('models/w600k_mbf.onnx'), true),
+        ])
+      : [undefined, undefined];
+    try {
+      primary = await initSlot(
+        sharedSlots[0],
+        false,
+        recModel,
+        speedProfile,
+        initialPlan.threadsPerWorker,
+        preDet,
+        preRec,
+        false
+      );
+      recoveryNotice = 'Recovered face engine after refreshing cached engine files.';
+    } catch {
+      // Recovery Step B: fall back to single-thread engine (1 worker, 1 thread).
+      terminatePoolSlots();
+      sharedSlots.push(createWorkerSlot());
+      forceSingleThread = true;
+      try {
+        primary = await initSlot(
+          sharedSlots[0],
+          false,
+          recModel,
+          'responsive',
+          1,
+          preDet,
+          preRec,
+          true
+        );
+        recoveryNotice = 'Switched to single-thread compatibility engine for this device.';
+      } catch (finalErr) {
+        terminatePoolSlots();
+        const raw = finalErr instanceof Error ? finalErr.message : firstErr instanceof Error ? firstErr.message : String(finalErr);
+        throw new Error(formatFriendlyEngineError(raw));
+      }
+    }
+  }
 
   const effectiveModel = primary.recModel;
-  const plan = computeWorkerAndThreadPlan({
-    hardwareConcurrency: navigator.hardwareConcurrency,
-    deviceMemoryGb: nav.deviceMemory,
-    hasWebGpu: primary.provider === 'WebGPU',
-    highAccuracy: effectiveModel === 'r50',
-    speedProfile,
-    crossOriginIsolated: primary.crossOriginIsolated,
-  });
+  const plan = forceSingleThread
+    ? { workers: 1, threadsPerWorker: 1, totalThreads: 1 }
+    : computeWorkerAndThreadPlan({
+        hardwareConcurrency: navigator.hardwareConcurrency,
+        deviceMemoryGb: nav.deviceMemory,
+        hasWebGpu: primary.provider === 'WebGPU',
+        highAccuracy: effectiveModel === 'r50',
+        speedProfile,
+        crossOriginIsolated: primary.crossOriginIsolated,
+      });
 
-  // Shrink extra workers if switching to WebGPU or high-accuracy on low-RAM device
+  // Shrink extra workers if switching to WebGPU, single-thread fallback, or high-accuracy on low-RAM device
   while (sharedSlots.length > plan.workers) {
     const extra = sharedSlots.pop();
     try {
@@ -540,7 +688,7 @@ async function ensureWorkerPool(
   for (let i = 1; i < sharedSlots.length; i++) {
     const slot = sharedSlots[i];
     extraTasks.push(
-      initSlot(slot, false, effectiveModel, speedProfile, plan.threadsPerWorker, preDet, preRec)
+      initSlot(slot, false, effectiveModel, speedProfile, plan.threadsPerWorker, preDet, preRec, forceSingleThread)
         .then(() => {})
         .catch(() => {})
     );
@@ -549,7 +697,7 @@ async function ensureWorkerPool(
   for (let i = 0; i < missingCount; i++) {
     const slot = createWorkerSlot();
     extraTasks.push(
-      initSlot(slot, false, effectiveModel, speedProfile, plan.threadsPerWorker, preDet, preRec)
+      initSlot(slot, false, effectiveModel, speedProfile, plan.threadsPerWorker, preDet, preRec, forceSingleThread)
         .then(() => {
           sharedSlots.push(slot);
         })
@@ -567,11 +715,14 @@ async function ensureWorkerPool(
   }
 
   const effectiveThreadsPerWorker = primary.numThreads;
+  const combinedFallback = [recoveryNotice, primary.fallbackReason ?? sharedFallbackReason]
+    .filter(Boolean)
+    .join(' ') || null;
   return {
     slots: sharedSlots,
     provider: primary.provider,
     recModelUsed: effectiveModel,
-    fallbackReason: primary.fallbackReason ?? sharedFallbackReason,
+    fallbackReason: combinedFallback,
     gpuStatus: primary.gpuStatus,
     gpuReason: primary.gpuReason,
     numThreads: effectiveThreadsPerWorker,
@@ -844,12 +995,16 @@ export async function analyzeBlobWithSlot(
       const hash = await fastSha256Blob(blob);
       cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:fp1`;
       const cached = await getCachedFaces(cacheKey);
-      if (cached && isValidFaceCacheEntry(cached.faces)) {
+      if (
+        cached &&
+        isValidFaceCacheEntry(cached.faces) &&
+        hasValidNormalizedBoxes(cached.faces, cached.width, cached.height)
+      ) {
         return {
           provider: slot.provider || 'WASM',
-          faces: cached.faces,
-          width: 0,
-          height: 0,
+          faces: hydrateNormalizedBoxes(cached.faces, cached.width, cached.height),
+          width: cached.width || 0,
+          height: cached.height || 0,
           cacheHit: true,
           numThreads: slot.numThreads || 1,
           crossOriginIsolated: slot.crossOriginIsolated,
@@ -893,15 +1048,22 @@ export async function analyzeBlobWithSlot(
     );
   });
 
-  if (useCache && cacheKey && isValidFaceCacheEntry(res.faces)) {
-    void setCachedFaces({ key: cacheKey, faces: res.faces, cachedAt: Date.now() }).catch(() => {
+  const normalizedFaces = hydrateNormalizedBoxes(res.faces, decoded.width, decoded.height);
+  if (useCache && cacheKey && isValidFaceCacheEntry(normalizedFaces)) {
+    void setCachedFaces({
+      key: cacheKey,
+      faces: normalizedFaces,
+      width: decoded.width,
+      height: decoded.height,
+      cachedAt: Date.now(),
+    }).catch(() => {
       // ignore quota failure
     });
   }
 
   return {
     provider: res.provider || slot.provider || 'WASM',
-    faces: res.faces,
+    faces: normalizedFaces,
     width: decoded.width,
     height: decoded.height,
     cacheHit: false,
@@ -1041,6 +1203,13 @@ export async function runBrowserFaceSort(
     resumeCheckpoint?: SortCheckpointState | null;
     onCheckpoint?: (state: SortCheckpointState) => Promise<void> | void;
     onPartialResult?: (partial: StoredBrowserRun) => void;
+    onLivePhoto?: (info: {
+      itemId: string;
+      name: string;
+      blob: Blob;
+      faceBoxes: Array<{ bboxNorm: [number, number, number, number]; detScore: number }>;
+      facesCount: number;
+    }) => void;
     onFallbackNotice?: (reason: string) => void;
     onProgress: (p: BrowserSortProgress) => void;
     controllerRef?: { current: BrowserSortController | null };
@@ -1182,19 +1351,20 @@ export async function runBrowserFaceSort(
   let faceSeq = cp?.faceSeq ?? 0;
 
   const pendingItems = items.filter((it) => !completedSet.has(it.id));
+  let lastLivePhotoMs = 0;
   let cursor = 0;
 
   const maybeEmitPartialResult = async () => {
     if (!options.onPartialResult || partialBusy || cancelled || allFaces.length === 0) return;
     if (doneCount >= items.length) return;
     const now = performance.now();
-    if (now - lastPartialMs < 2000 || doneCount - lastPartialCount < 5) return;
+    if (now - lastPartialMs < 1600 || doneCount - lastPartialCount < 4) return;
     lastPartialMs = now;
     lastPartialCount = doneCount;
     partialBusy = true;
     try {
       const elapsedSec = Math.max(0.05, (baseElapsedMs + (now - startMs)) / 1000);
-      const partialRes = buildResultFromObservations(
+      const rawPartial = buildResultFromObservations(
         runId,
         options.sourceLabel,
         allFaces,
@@ -1206,12 +1376,16 @@ export async function runBrowserFaceSort(
         cacheHits,
         elapsedSec
       );
+      const partialRes = {
+        ...rawPartial,
+        clusters: hydrateClusterPhotoPaths(rawPartial.clusters, rawPartial.all_faces ?? allFaces),
+      };
       const partialThumbs: Record<string, string> = {};
       const faceById = new Map<string, EngineFaceObservation>();
       for (const f of allFaces) faceById.set(f.face_id, f);
       const itemById = new Map<string, StoredRunItem>();
       for (const it of storedItems) itemById.set(it.id, it);
-      for (const cluster of partialRes.clusters.slice(0, 24)) {
+      for (const cluster of partialRes.clusters.slice(0, 48)) {
         const bestFace = cluster.face_ids
           .map((fid) => faceById.get(fid))
           .filter((f): f is EngineFaceObservation => Boolean(f))
@@ -1280,22 +1454,27 @@ export async function runBrowserFaceSort(
       const hash = await fastSha256Blob(item.blob);
       const cacheKey = `${hash}:${inputSize}:${recModel}:${options.crowdMode ? 'crowd' : 'std'}:cpu3`;
       const cached = await getCachedFaces(cacheKey);
-      const validCached = cached && isValidFaceCacheEntry(cached.faces) ? cached : null;
+      const validCached =
+        cached &&
+        isValidFaceCacheEntry(cached.faces) &&
+        hasValidNormalizedBoxes(cached.faces, cached.width, cached.height)
+          ? cached
+          : null;
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
       let directThumbBlob: Blob | undefined;
-      let decodedW = 0;
-      let decodedH = 0;
+      let decodedW = validCached?.width ?? 0;
+      let decodedH = validCached?.height ?? 0;
 
       if (validCached) {
         cacheHits += 1;
-        rawFaces = validCached.faces;
+        rawFaces = hydrateNormalizedBoxes(validCached.faces, validCached.width, validCached.height);
         if (keepLocalCopy && (previewBlob.size > 480 * 1024 || isHeicFileOrName({ name: item.name, mimeType: previewBlob.type }))) {
           try {
             const dec = await decodeBlobToRgba(item.blob, Math.min(960, decodeMaxSide), item.name);
             previewBlob = dec.previewBlob;
-            decodedW = dec.width;
-            decodedH = dec.height;
+            if (!decodedW) decodedW = dec.width;
+            if (!decodedH) decodedH = dec.height;
           } catch {
             // keep original blob; preview thumbnail helper will record readable reason
           }
@@ -1353,8 +1532,14 @@ export async function runBrowserFaceSort(
         if (!isValidFaceCacheEntry(workerRes.faces)) {
           throw new Error('Scan returned invalid face data; result was not cached.');
         }
-        rawFaces = workerRes.faces;
-        await setCachedFaces({ key: cacheKey, faces: rawFaces, cachedAt: Date.now() });
+        rawFaces = hydrateNormalizedBoxes(workerRes.faces, decoded.width, decoded.height);
+        await setCachedFaces({
+          key: cacheKey,
+          faces: rawFaces,
+          width: decoded.width,
+          height: decoded.height,
+          cachedAt: Date.now(),
+        });
       }
 
       if (keepLocalCopy) {
@@ -1417,6 +1602,7 @@ export async function runBrowserFaceSort(
         }
       }
 
+      const photoBoxes: Array<{ bboxNorm: [number, number, number, number]; detScore: number }> = [];
       if (rawFaces.length === 0) {
         noFacePaths.push(item.id);
       } else {
@@ -1425,12 +1611,28 @@ export async function runBrowserFaceSort(
           const cx = bbox ? Math.round(((bbox[0] + bbox[2]) / 2) / 20) : 0;
           const cy = bbox ? Math.round(((bbox[1] + bbox[3]) / 2) / 20) : 0;
           const bbox_norm = f.bbox_norm ?? (decodedW > 0 && decodedH > 0 ? normalizeBbox(bbox, decodedW, decodedH) : undefined);
+          if (bbox_norm) {
+            photoBoxes.push({ bboxNorm: bbox_norm, detScore: f.det_score });
+          }
           allFaces.push({
             ...f,
             bbox_norm,
             face_id: `f-${++faceSeq}`,
             photo_path: item.id,
             constraint_key: `${hash.slice(0, 16)}:${cx}_${cy}`,
+          });
+        }
+      }
+      if (options.onLivePhoto && lastStored && lastStored.isPreviewable !== false && lastStored.blob?.size > 0) {
+        const nowLive = performance.now();
+        if (nowLive - lastLivePhotoMs >= 320 || doneCount === 0 || doneCount + 1 >= items.length) {
+          lastLivePhotoMs = nowLive;
+          options.onLivePhoto({
+            itemId: item.id,
+            name: item.name,
+            blob: lastStored.blob,
+            faceBoxes: photoBoxes,
+            facesCount: rawFaces.length,
           });
         }
       }

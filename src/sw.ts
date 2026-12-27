@@ -4,6 +4,14 @@ import { CacheableResponsePlugin } from 'workbox-cacheable-response';
 import { ExpirationPlugin } from 'workbox-expiration';
 import { cleanupOutdatedCaches, matchPrecache, precache } from 'workbox-precaching';
 import { CacheFirst } from 'workbox-strategies';
+import {
+  isValidAssetResponse,
+  scrubPoisonedEngineCaches,
+  STALE_CACHE_NAMES,
+  SW_FFMPEG_CACHE_NAME,
+  SW_MODELS_CACHE_NAME,
+  SW_RUNTIME_CACHE_NAME,
+} from './utils/engineAssets';
 
 declare let self: ServiceWorkerGlobalScope & {
   __WB_MANIFEST: Array<{ url: string; revision: string | null }>;
@@ -58,16 +66,32 @@ function withIsolationHeaders(response: Response): Response {
   }
 }
 
-const rejectHtmlPlugin = {
-  cacheWillUpdate: async ({ response }: { response: Response }) => {
-    const ct = (response.headers.get('content-type') || '').toLowerCase();
-    return ct.includes('text/html') ? null : response;
+const validateBinaryPlugin = {
+  cacheWillUpdate: async ({ request, response }: { request: Request; response: Response }) => {
+    const check = await isValidAssetResponse(request.url, response);
+    return check.ok ? response : null;
   },
 };
 
-// Activate immediately so cross-origin isolation takes effect on the very next reload.
+// Activate immediately so cross-origin isolation and cache fixes take effect on reload.
 self.skipWaiting();
 clientsClaim();
+
+self.addEventListener('activate', (event: ExtendableEvent) => {
+  event.waitUntil(
+    (async () => {
+      for (const oldName of STALE_CACHE_NAMES) {
+        try {
+          await caches.delete(oldName);
+        } catch {
+          // ignore
+        }
+      }
+      await scrubPoisonedEngineCaches();
+      await self.clients.claim();
+    })()
+  );
+});
 
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
@@ -80,68 +104,75 @@ cleanupOutdatedCaches();
 // passes through our single isolation-header wrapper below.
 precache(self.__WB_MANIFEST || []);
 
-const ASSET_STRATEGIES: Array<{ pattern: RegExp; strategy: CacheFirst }> = [
+const ASSET_STRATEGIES: Array<{ pattern: RegExp; cacheName: string; strategy: CacheFirst }> = [
   {
     pattern: /\/models\/.*\.onnx$/i,
+    cacheName: SW_MODELS_CACHE_NAME,
     strategy: new CacheFirst({
-      cacheName: 'facenest-offline-models-v2',
+      cacheName: SW_MODELS_CACHE_NAME,
       plugins: [
         new ExpirationPlugin({ maxEntries: 6, maxAgeSeconds: 60 * 60 * 24 * 365 }),
-        new CacheableResponsePlugin({ statuses: [0, 200] }),
-        rejectHtmlPlugin,
+        new CacheableResponsePlugin({ statuses: [200] }),
+        validateBinaryPlugin,
       ],
     }),
   },
   {
     pattern: /\/models\/w600k_r50\/.*$/i,
+    cacheName: 'facenest-offline-models-r50-v2',
     strategy: new CacheFirst({
-      cacheName: 'facenest-offline-models-r50-v1',
+      cacheName: 'facenest-offline-models-r50-v2',
       plugins: [
         new ExpirationPlugin({ maxEntries: 8, maxAgeSeconds: 60 * 60 * 24 * 365 }),
-        new CacheableResponsePlugin({ statuses: [0, 200] }),
-        rejectHtmlPlugin,
+        new CacheableResponsePlugin({ statuses: [200] }),
+        validateBinaryPlugin,
       ],
     }),
   },
   {
     pattern: /\/ort\/.*\.(wasm|mjs)$/i,
+    cacheName: SW_RUNTIME_CACHE_NAME,
     strategy: new CacheFirst({
-      cacheName: 'facenest-offline-runtime-v2',
+      cacheName: SW_RUNTIME_CACHE_NAME,
       plugins: [
         new ExpirationPlugin({ maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 }),
-        new CacheableResponsePlugin({ statuses: [0, 200] }),
-        rejectHtmlPlugin,
+        new CacheableResponsePlugin({ statuses: [200] }),
+        validateBinaryPlugin,
       ],
     }),
   },
   {
     pattern: /\/ffmpeg\/.*\.(wasm|js)$/i,
+    cacheName: SW_FFMPEG_CACHE_NAME,
     strategy: new CacheFirst({
-      cacheName: 'facenest-offline-ffmpeg-v1',
+      cacheName: SW_FFMPEG_CACHE_NAME,
       plugins: [
         new ExpirationPlugin({ maxEntries: 6, maxAgeSeconds: 60 * 60 * 24 * 365 }),
-        new CacheableResponsePlugin({ statuses: [0, 200] }),
-        rejectHtmlPlugin,
+        new CacheableResponsePlugin({ statuses: [200] }),
+        validateBinaryPlugin,
       ],
     }),
   },
   {
     pattern: /\/pdfjs\/.*\.mjs$/i,
+    cacheName: 'facenest-offline-pdf-v2',
     strategy: new CacheFirst({
       cacheName: 'facenest-offline-pdf-v2',
       plugins: [
         new ExpirationPlugin({ maxEntries: 4, maxAgeSeconds: 60 * 60 * 24 * 365 }),
-        new CacheableResponsePlugin({ statuses: [0, 200] }),
+        new CacheableResponsePlugin({ statuses: [200] }),
+        validateBinaryPlugin,
       ],
     }),
   },
   {
     pattern: /\/audio\/.*\.mp3$/i,
+    cacheName: 'facenest-offline-audio-v2',
     strategy: new CacheFirst({
       cacheName: 'facenest-offline-audio-v2',
       plugins: [
         new ExpirationPlugin({ maxEntries: 10, maxAgeSeconds: 60 * 60 * 24 * 365 }),
-        new CacheableResponsePlugin({ statuses: [0, 200] }),
+        new CacheableResponsePlugin({ statuses: [200] }),
       ],
     }),
   },
@@ -168,8 +199,44 @@ self.addEventListener('fetch', (event: FetchEvent) => {
   // 1. Runtime-cached heavy assets (models, ORT WASM/MJS, FFmpeg, PDF.js, audio).
   for (const entry of ASSET_STRATEGIES) {
     if (entry.pattern.test(url.pathname)) {
+      const isBinaryValidated =
+        entry.cacheName === SW_MODELS_CACHE_NAME ||
+        entry.cacheName === SW_RUNTIME_CACHE_NAME ||
+        entry.cacheName === SW_FFMPEG_CACHE_NAME ||
+        entry.cacheName === 'facenest-offline-models-r50-v2';
+
       event.respondWith(
-        entry.strategy.handle({ event, request }).then((resp) => withIsolationHeaders(resp))
+        (async () => {
+          const resp = await entry.strategy.handle({ event, request });
+          if (isBinaryValidated) {
+            const check = await isValidAssetResponse(request.url, resp);
+            if (!check.ok) {
+              // Evict ONLY the bad cached entry and retry once from network bypassing cache.
+              try {
+                const c = await caches.open(entry.cacheName);
+                await c.delete(request, { ignoreSearch: true });
+              } catch {
+                // ignore
+              }
+              try {
+                const fresh = await fetch(request.url, { cache: 'reload' });
+                const freshCheck = await isValidAssetResponse(request.url, fresh);
+                if (freshCheck.ok) {
+                  try {
+                    const c = await caches.open(entry.cacheName);
+                    await c.put(request, fresh.clone());
+                  } catch {
+                    // ignore
+                  }
+                }
+                return withIsolationHeaders(fresh);
+              } catch {
+                return withIsolationHeaders(resp);
+              }
+            }
+          }
+          return withIsolationHeaders(resp);
+        })()
       );
       return;
     }

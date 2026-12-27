@@ -88,6 +88,8 @@ export interface StoredBrowserRunSummary {
 export interface CachedFaceRecord {
   key: string;
   faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
+  width?: number;
+  height?: number;
   cachedAt: number;
 }
 

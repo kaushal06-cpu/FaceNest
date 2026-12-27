@@ -86,34 +86,36 @@ export default defineConfig(() => {
         },
       }),
       // Serve local onnxruntime-web worker scripts (.mjs/.wasm) and ONNX models directly in dev
-      // with explicit binary MIME types and real 404s (never SPA index.html fallback).
+      // AND preview with explicit binary MIME types and real 404s (never SPA index.html fallback).
       {
         name: 'facenest-serve-ort-assets',
-        apply: 'serve',
         configureServer(server) {
-          server.middlewares.use('/ort', (req, res, next) => {
+          const publicRoot = path.resolve(__dirname, 'public');
+          const serveOrt = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => {
             const clean = (req.url ?? '').split('?')[0];
             if (!/^\/[a-zA-Z0-9._-]+\.(mjs|wasm)$/.test(clean)) return next();
-            const filePath = path.resolve(__dirname, 'public', 'ort', clean.slice(1));
+            const filePath = path.resolve(publicRoot, 'ort', clean.slice(1));
             if (!fs.existsSync(filePath)) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'text/plain; charset=utf-8');
               res.end(`Missing ORT asset: /ort${clean}`);
               return;
             }
+            const stat = fs.statSync(filePath);
             res.setHeader(
               'Content-Type',
               clean.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
             );
+            res.setHeader('Content-Length', String(stat.size));
             res.setHeader('Cache-Control', 'public, max-age=3600');
             fs.createReadStream(filePath).pipe(res);
-          });
-          server.middlewares.use('/models', (req, res, next) => {
+          };
+          const serveModels = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => {
             const clean = (req.url ?? '').split('?')[0];
             if (!/^\/[a-zA-Z0-9._/-]+$/.test(clean) || clean.includes('..')) return next();
             if (!/\.(onnx|json|part\d+)$/i.test(clean)) return next();
-            const filePath = path.resolve(__dirname, 'public', 'models', clean.slice(1));
-            const modelsRoot = path.resolve(__dirname, 'public', 'models');
+            const modelsRoot = path.resolve(publicRoot, 'models');
+            const filePath = path.resolve(modelsRoot, clean.slice(1));
             if (!filePath.startsWith(modelsRoot + path.sep) || !fs.existsSync(filePath)) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -128,11 +130,11 @@ export default defineConfig(() => {
             res.setHeader('Content-Length', String(stat.size));
             res.setHeader('Cache-Control', 'public, max-age=3600');
             fs.createReadStream(filePath).pipe(res);
-          });
-          server.middlewares.use('/ffmpeg', (req, res, next) => {
+          };
+          const serveFfmpeg = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => {
             const clean = (req.url ?? '').split('?')[0];
             if (!/^\/[a-zA-Z0-9._-]+\.(js|wasm)$/.test(clean)) return next();
-            const filePath = path.resolve(__dirname, 'public', 'ffmpeg', clean.slice(1));
+            const filePath = path.resolve(publicRoot, 'ffmpeg', clean.slice(1));
             if (!fs.existsSync(filePath)) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -147,7 +149,52 @@ export default defineConfig(() => {
             res.setHeader('Content-Length', String(stat.size));
             res.setHeader('Cache-Control', 'public, max-age=3600');
             fs.createReadStream(filePath).pipe(res);
-          });
+          };
+          server.middlewares.use('/ort', serveOrt);
+          server.middlewares.use('/models', serveModels);
+          server.middlewares.use('/ffmpeg', serveFfmpeg);
+        },
+        configurePreviewServer(server) {
+          const distRoot = path.resolve(__dirname, 'dist');
+          const serveStaticBinary = (
+            folder: 'ort' | 'models' | 'ffmpeg',
+            allowRe: RegExp,
+            req: http.IncomingMessage,
+            res: http.ServerResponse,
+            next: () => void
+          ) => {
+            const clean = (req.url ?? '').split('?')[0];
+            if (!allowRe.test(clean) || clean.includes('..')) return next();
+            const baseDir = path.resolve(distRoot, folder);
+            const filePath = path.resolve(baseDir, clean.slice(1));
+            if (!filePath.startsWith(baseDir + path.sep) || !fs.existsSync(filePath)) {
+              res.statusCode = 404;
+              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              res.end(`Missing ${folder} asset: /${folder}${clean}`);
+              return;
+            }
+            const stat = fs.statSync(filePath);
+            const ct = clean.endsWith('.wasm')
+              ? 'application/wasm'
+              : clean.endsWith('.mjs') || clean.endsWith('.js')
+                ? 'text/javascript; charset=utf-8'
+                : clean.endsWith('.json')
+                  ? 'application/json; charset=utf-8'
+                  : 'application/octet-stream';
+            res.setHeader('Content-Type', ct);
+            res.setHeader('Content-Length', String(stat.size));
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            fs.createReadStream(filePath).pipe(res);
+          };
+          server.middlewares.use('/ort', (req, res, next) =>
+            serveStaticBinary('ort', /^\/[a-zA-Z0-9._-]+\.(mjs|wasm)$/, req, res, next)
+          );
+          server.middlewares.use('/models', (req, res, next) =>
+            serveStaticBinary('models', /\.(onnx|json|part\d+)$/i, req, res, next)
+          );
+          server.middlewares.use('/ffmpeg', (req, res, next) =>
+            serveStaticBinary('ffmpeg', /^\/[a-zA-Z0-9._-]+\.(js|wasm)$/, req, res, next)
+          );
         },
       },
       // Quietly proxies /api/* to the optional local accelerator when running on 127.0.0.1:8765,

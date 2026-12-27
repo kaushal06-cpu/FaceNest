@@ -17,6 +17,12 @@ import {
 } from '../utils/scrfdMath';
 
 import { publicAssetUrl } from '../utils/assetUrl';
+import {
+  ENGINE_MODEL_CACHE_NAME,
+  isValidAssetBuffer,
+  isValidAssetResponse,
+  scrubPoisonedEngineCaches,
+} from '../utils/engineAssets';
 
 type RecModelKind = 'mbf' | 'r50';
 
@@ -122,33 +128,20 @@ let cachesCleaned = false;
 async function purgeStaleV1Caches(): Promise<void> {
   if (cachesCleaned || typeof caches === 'undefined') return;
   cachesCleaned = true;
-  for (const name of [
-    'facenest-onnx-models-v1',
-    'facenest-offline-models-v1',
-    'facenest-offline-runtime-v1',
-    'facenest-offline-assets-v1',
-  ]) {
-    try {
-      await caches.delete(name);
-    } catch {
-      // ignore
-    }
-  }
-}
-
-function looksLikeHtmlBytes(buf: ArrayBuffer): boolean {
-  if (buf.byteLength < 16) return true;
-  const head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(64, buf.byteLength))).trimStart().toLowerCase();
-  return head.startsWith('<!doctype') || head.startsWith('<html');
+  await scrubPoisonedEngineCaches();
 }
 
 async function fetchValidModelBytes(url: string, bypassCache = false): Promise<ArrayBuffer> {
-  const fetchUrl = bypassCache ? `${url}${url.includes('?') ? '&' : '?'}v=2` : url;
+  const fetchUrl = bypassCache ? `${url}${url.includes('?') ? '&' : '?'}v=3` : url;
   const resp = await fetch(fetchUrl, bypassCache ? { cache: 'reload' } : undefined);
-  if (!resp.ok) throw new Error(`Could not load bundled model (${resp.status}): ${url}`);
+  const respCheck = await isValidAssetResponse(url, resp);
+  if (!respCheck.ok) {
+    throw new Error(`Could not load bundled model (${resp.status}): ${url} (${respCheck.reason || 'invalid reply'})`);
+  }
   const buf = await resp.arrayBuffer();
-  if (looksLikeHtmlBytes(buf)) {
-    throw new Error(`Bundled model file missing on server (${url}).`);
+  const bufCheck = isValidAssetBuffer(url, buf);
+  if (!bufCheck.ok) {
+    throw new Error(`Bundled model file invalid (${url}): ${bufCheck.reason || 'corrupt file'}`);
   }
   return buf;
 }
@@ -158,11 +151,11 @@ async function fetchModelBytes(url: string): Promise<ArrayBuffer> {
   // Prefer browser Cache API when available so models load instantaneously offline on repeat visits.
   if (typeof caches !== 'undefined') {
     try {
-      const cache = await caches.open('facenest-onnx-models-v2');
+      const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
       const hit = await cache.match(url);
       if (hit) {
         const hitBuf = await hit.arrayBuffer();
-        if (!looksLikeHtmlBytes(hitBuf)) return hitBuf;
+        if (isValidAssetBuffer(url, hitBuf).ok) return hitBuf;
         await cache.delete(url);
       }
       let buf: ArrayBuffer;
@@ -172,13 +165,15 @@ async function fetchModelBytes(url: string): Promise<ArrayBuffer> {
         // Retry once bypassing any stale service-worker/HTTP cache entry
         buf = await fetchValidModelBytes(url, true);
       }
-      await cache.put(
-        url,
-        new Response(buf, {
-          status: 200,
-          headers: { 'Content-Type': 'application/octet-stream' },
-        })
-      );
+      if (isValidAssetBuffer(url, buf).ok) {
+        await cache.put(
+          url,
+          new Response(buf, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream' },
+          })
+        );
+      }
       return buf;
     } catch {
       // Fallback to direct fetch if Cache API is blocked in private browsing.
@@ -195,11 +190,11 @@ async function fetchSplitR50ModelBytes(): Promise<ArrayBuffer> {
   await purgeStaleV1Caches();
   if (typeof caches !== 'undefined') {
     try {
-      const cache = await caches.open('facenest-onnx-models-v2');
+      const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
       const hit = await cache.match(REC_R50_CACHE_KEY);
       if (hit) {
         const hitBuf = await hit.arrayBuffer();
-        if (!looksLikeHtmlBytes(hitBuf) && hitBuf.byteLength > 100 * 1024 * 1024) {
+        if (isValidAssetBuffer(REC_R50_CACHE_KEY, hitBuf).ok && hitBuf.byteLength > 100 * 1024 * 1024) {
           return hitBuf;
         }
         await cache.delete(REC_R50_CACHE_KEY);
@@ -239,7 +234,7 @@ async function fetchSplitR50ModelBytes(): Promise<ArrayBuffer> {
 
   if (typeof caches !== 'undefined') {
     try {
-      const cache = await caches.open('facenest-onnx-models-v2');
+      const cache = await caches.open(ENGINE_MODEL_CACHE_NAME);
       await cache.put(
         REC_R50_CACHE_KEY,
         new Response(assembled.buffer, {
@@ -716,6 +711,7 @@ self.onmessage = async (event: MessageEvent) => {
         recModel?: RecModelKind;
         speedProfile?: 'fast' | 'responsive';
         threadsPerWorker?: number;
+        forceSingleThread?: boolean;
         detModelBytes?: ArrayBuffer;
         recModelBytes?: ArrayBuffer;
       }
@@ -760,7 +756,7 @@ self.onmessage = async (event: MessageEvent) => {
         Boolean(msg.preferWebGpu),
         msg.recModel ?? 'mbf',
         msg.speedProfile ?? 'responsive',
-        msg.threadsPerWorker,
+        msg.forceSingleThread ? 1 : msg.threadsPerWorker,
         msg.detModelBytes,
         msg.recModelBytes
       );
@@ -845,6 +841,8 @@ self.onmessage = async (event: MessageEvent) => {
           dets = await detectCrowdTiled(rgba, msg.width, msg.height, inputSize, scoreThresh, dets);
         }
 
+        let padOffX = 0;
+        let padOffY = 0;
         if (dets.length === 0 && msg.retryCloseup) {
           const p = padRgbaImage(rgba, msg.width, msg.height, 0.5);
           const retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
@@ -852,6 +850,8 @@ self.onmessage = async (event: MessageEvent) => {
             workRgba = p.padded;
             workW = p.width;
             workH = p.height;
+            padOffX = p.offX;
+            padOffY = p.offY;
             dets = retryDets;
           }
         }
@@ -917,12 +917,28 @@ self.onmessage = async (event: MessageEvent) => {
           }
         }
 
+        const origW = Math.max(1, msg.width);
+        const origH = Math.max(1, msg.height);
         const faces = alignedList.map(({ det, blurScore }, i) => {
-          const faceW = Math.max(0, det.bbox[2] - det.bbox[0]);
-          const faceH = Math.max(0, det.bbox[3] - det.bbox[1]);
+          const x1 = Math.max(0, Math.min(origW, det.bbox[0] - padOffX));
+          const y1 = Math.max(0, Math.min(origH, det.bbox[1] - padOffY));
+          const x2 = Math.max(0, Math.min(origW, det.bbox[2] - padOffX));
+          const y2 = Math.max(0, Math.min(origH, det.bbox[3] - padOffY));
+          const faceW = Math.max(0, x2 - x1);
+          const faceH = Math.max(0, y2 - y1);
+          const bboxNorm: [number, number, number, number] = [
+            Number((x1 / origW).toFixed(4)),
+            Number((y1 / origH).toFixed(4)),
+            Number((Math.max(x1 + 1e-3, x2) / origW).toFixed(4)),
+            Number((Math.max(y1 + 1e-3, y2) / origH).toFixed(4)),
+          ];
           return {
-            bbox: det.bbox.map((v) => Number(v.toFixed(1))),
-            landmarks_5: det.landmarks5.map(([x, y]) => [Number(x.toFixed(1)), Number(y.toFixed(1))]),
+            bbox: [x1, y1, x2, y2].map((v) => Number(v.toFixed(1))),
+            bbox_norm: bboxNorm,
+            landmarks_5: det.landmarks5.map(([x, y]) => [
+              Number(Math.max(0, Math.min(origW, x - padOffX)).toFixed(1)),
+              Number(Math.max(0, Math.min(origH, y - padOffY)).toFixed(1)),
+            ]),
             det_score: Number(det.score.toFixed(4)),
             blur_score: Number(blurScore.toFixed(1)),
             face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),

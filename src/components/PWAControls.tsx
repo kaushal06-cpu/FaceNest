@@ -2,13 +2,17 @@ import { useEffect, useState } from 'react';
 import { Check, Download, Smartphone, WifiOff, X } from 'lucide-react';
 import { publicAssetUrl } from '../utils/assetUrl';
 import { ROYALTY_FREE_TRACKS } from '../data/royaltyFreeTracks';
+import {
+  isValidAssetResponse,
+  OFFLINE_ASSETS_CACHE_NAME,
+} from '../utils/engineAssets';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const OFFLINE_CACHE_NAME = 'facenest-offline-assets-v3';
+const OFFLINE_CACHE_NAME = OFFLINE_ASSETS_CACHE_NAME;
 
 export const OFFLINE_ASSET_PATHS = [
   'models/det_500m.onnx',
@@ -91,7 +95,10 @@ export async function checkOfflineReady(): Promise<{ cached: number; total: numb
     for (const rel of OFFLINE_ASSET_PATHS) {
       const url = publicAssetUrl(rel);
       const hit = await caches.match(url);
-      if (hit) cached += 1;
+      if (hit) {
+        const check = await isValidAssetResponse(url, hit);
+        if (check.ok) cached += 1;
+      }
     }
   } catch {
     // ignore private browsing restrictions
@@ -121,9 +128,20 @@ export async function cacheAllOfflineAssets(
     const url = publicAssetUrl(rel);
     const label = rel.split('/').pop() ?? rel;
     const existing = await caches.match(url);
-    if (!existing) {
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`Could not save ${label} for offline use.`);
+    const existingValid = existing ? (await isValidAssetResponse(url, existing)).ok : false;
+    if (!existingValid) {
+      if (existing) {
+        try {
+          await cache.delete(url, { ignoreSearch: true });
+        } catch {
+          // ignore
+        }
+      }
+      const resp = await fetch(url, { cache: 'reload' });
+      const check = await isValidAssetResponse(url, resp);
+      if (!check.ok) {
+        throw new Error(`Could not save ${label} for offline use (${check.reason || 'invalid file'}).`);
+      }
       await cache.put(url, resp.clone());
     }
     cached += 1;

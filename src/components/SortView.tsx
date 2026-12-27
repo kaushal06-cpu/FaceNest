@@ -260,6 +260,15 @@ export function SortView({
   });
   const [shrinkingCopies, setShrinkingCopies] = useState(false);
   const [partialRun, setPartialRun] = useState<StoredBrowserRun | null>(null);
+  const [livePhoto, setLivePhoto] = useState<{
+    itemId: string;
+    name: string;
+    url: string;
+    faceBoxes: Array<{ bboxNorm: [number, number, number, number]; detScore: number }>;
+    facesCount: number;
+  } | null>(null);
+  const livePhotoUrlRef = useRef<string | null>(null);
+  const [openLiveClusterId, setOpenLiveClusterId] = useState<string | null>(null);
   const [pickedVisibleCount, setPickedVisibleCount] = useState(36);
   const [useAccelerator, setUseAccelerator] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -716,6 +725,20 @@ export function SortView({
         onPartialResult: (partial) => {
           setPartialRun(partial);
         },
+        onLivePhoto: (info) => {
+          if (livePhotoUrlRef.current) {
+            URL.revokeObjectURL(livePhotoUrlRef.current);
+          }
+          const url = URL.createObjectURL(info.blob);
+          livePhotoUrlRef.current = url;
+          setLivePhoto({
+            itemId: info.itemId,
+            name: info.name,
+            url,
+            faceBoxes: info.faceBoxes,
+            facesCount: info.facesCount,
+          });
+        },
         onFallbackNotice: (reason) => {
           setError(reason);
         },
@@ -732,6 +755,12 @@ export function SortView({
       });
       wasRunningRef.current = false;
       setPartialRun(null);
+      setOpenLiveClusterId(null);
+      if (livePhotoUrlRef.current) {
+        URL.revokeObjectURL(livePhotoUrlRef.current);
+        livePhotoUrlRef.current = null;
+      }
+      setLivePhoto(null);
       setSavedDraft(null);
       await deleteDraftRecord('sort_job_checkpoint').catch(() => {});
       onBrowserRunReady(savedRun);
@@ -743,6 +772,12 @@ export function SortView({
     } catch (err) {
       wasRunningRef.current = false;
       setPartialRun(null);
+      setOpenLiveClusterId(null);
+      if (livePhotoUrlRef.current) {
+        URL.revokeObjectURL(livePhotoUrlRef.current);
+        livePhotoUrlRef.current = null;
+      }
+      setLivePhoto(null);
       const msg = err instanceof Error ? err.message : 'Sorting failed.';
       if (msg !== 'Sorting cancelled.') setError(msg);
       else {
@@ -1944,39 +1979,165 @@ export function SortView({
             </div>
           )}
 
-          {/* Live partial results appear while sorting so people cards update before finish */}
-          {isWorking && partialRun && partialRun.result.clusters.length > 0 && (
-            <div className="fn-card p-5 space-y-3 border-l-2 border-[var(--fn-accent)]">
+          {/* Live Preview: current photo with face boxes + clickable person cards + Pause/Cancel */}
+          {isWorking && (livePhoto || (partialRun && partialRun.result.clusters.length > 0)) && (
+            <div className="fn-card p-5 space-y-4 border-l-2 border-[var(--fn-accent)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-accent)]">
-                  Live results ({partialRun.result.clusters.length} people so far)
-                </p>
-                <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
-                  {partialRun.result.total_images_scanned} scanned · {partialRun.imagesPerSec.toFixed(1)} photos/s
-                </span>
+                <div>
+                  <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-accent)]">
+                    Live preview
+                    {partialRun && partialRun.result.clusters.length > 0
+                      ? ` · ${partialRun.result.clusters.length} people so far`
+                      : ''}
+                  </p>
+                  {partialRun && (
+                    <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                      {partialRun.result.total_images_scanned} scanned · {partialRun.imagesPerSec.toFixed(1)} photos/s
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      progress?.status === 'paused'
+                        ? controllerRef.current?.resume()
+                        : controllerRef.current?.pause()
+                    }
+                    className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium cursor-pointer"
+                  >
+                    {progress?.status === 'paused' ? 'Resume' : 'Pause'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => controllerRef.current?.cancel()}
+                    className="px-3 py-1.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-[var(--fn-accent)] text-xs font-medium cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
               </div>
-              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2.5">
-                {partialRun.result.clusters.slice(0, 12).map((c) => {
-                  const thumb = partialRun.personThumbs?.[c.cluster_id];
-                  return (
-                    <div key={c.cluster_id} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-1.5 text-center space-y-1">
-                      <div className="aspect-square w-full bg-[var(--fn-card)] overflow-hidden flex items-center justify-center">
-                        {thumb ? (
-                          <img src={thumb} alt={c.name} className="w-full h-full object-cover" decoding="async" />
-                        ) : (
-                          <span className="text-[10px] text-[var(--fn-muted)]">{c.photo_paths?.length ?? c.face_ids.length}</span>
-                        )}
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                {livePhoto && (
+                  <div className="md:col-span-5 space-y-1.5">
+                    <div className="w-full bg-[var(--fn-surface)] border border-[var(--fn-border)] overflow-hidden flex items-center justify-center">
+                      <div className="relative inline-block max-w-full">
+                        <img
+                          src={livePhoto.url}
+                          alt={livePhoto.name}
+                          className="block max-h-64 w-auto h-auto max-w-full"
+                        />
+                        {livePhoto.faceBoxes.map((fb, idx) => {
+                          const [x1, y1, x2, y2] = fb.bboxNorm;
+                          return (
+                            <div
+                              key={idx}
+                              className="absolute border-2 border-[var(--fn-accent)] pointer-events-none"
+                              style={{
+                                left: `${Math.max(0, x1 * 100)}%`,
+                                top: `${Math.max(0, y1 * 100)}%`,
+                                width: `${Math.max(2, (x2 - x1) * 100)}%`,
+                                height: `${Math.max(2, (y2 - y1) * 100)}%`,
+                              }}
+                            />
+                          );
+                        })}
                       </div>
-                      <p className="text-[11px] font-medium truncate">{c.name}</p>
-                      <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
-                        {c.photo_paths?.length ?? c.face_ids.length} photo(s)
-                      </p>
                     </div>
-                  );
-                })}
+                    <p className="text-[11px] text-[var(--fn-muted)] truncate tabular-nums">
+                      {livePhoto.name} · {livePhoto.facesCount} face{livePhoto.facesCount === 1 ? '' : 's'}
+                    </p>
+                  </div>
+                )}
+
+                {partialRun && partialRun.result.clusters.length > 0 && (
+                  <div className={livePhoto ? 'md:col-span-7' : 'md:col-span-12'}>
+                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-72 overflow-y-auto pr-0.5">
+                      {partialRun.result.clusters.map((c) => {
+                        const thumb = partialRun.personThumbs?.[c.cluster_id];
+                        const count = c.photo_paths?.length ?? c.face_ids.length;
+                        return (
+                          <button
+                            key={c.cluster_id}
+                            type="button"
+                            onClick={() => setOpenLiveClusterId(c.cluster_id)}
+                            className="border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] p-1.5 text-center space-y-1 cursor-pointer fn-transition"
+                          >
+                            <div className="aspect-square w-full bg-[var(--fn-card)] overflow-hidden flex items-center justify-center">
+                              {thumb ? (
+                                <img src={thumb} alt={c.name} className="w-full h-full object-cover" decoding="async" />
+                              ) : (
+                                <span className="text-[10px] text-[var(--fn-muted)]">{count}</span>
+                              )}
+                            </div>
+                            <p className="text-[11px] font-medium truncate">{c.name}</p>
+                            <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
+                              {count} photo{count === 1 ? '' : 's'}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
+
+          {/* Live Person Preview Modal (open a person while sorting is still running) */}
+          {isWorking && openLiveClusterId && partialRun && (() => {
+            const cluster = partialRun.result.clusters.find((c) => c.cluster_id === openLiveClusterId);
+            if (!cluster) return null;
+            const liveItemMap = new Map(partialRun.items.map((it) => [it.id, it]));
+            const paths = cluster.photo_paths ?? [];
+            return (
+              <div
+                className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                onClick={() => setOpenLiveClusterId(null)}
+              >
+                <div
+                  className="fn-card w-full max-w-2xl max-h-[85vh] overflow-y-auto p-5 space-y-4"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-[11px] uppercase tracking-[0.14em] text-[var(--fn-accent)] font-medium">
+                        Live preview · Still scanning
+                      </p>
+                      <h3 className="fn-serif text-2xl font-medium">
+                        {cluster.name} ({paths.length} photo{paths.length === 1 ? '' : 's'} so far)
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setOpenLiveClusterId(null)}
+                      className="p-1.5 border border-[var(--fn-border)] cursor-pointer"
+                      aria-label="Close live person preview"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                    {paths.map((pid) => {
+                      const it = liveItemMap.get(pid);
+                      return (
+                        <div key={pid} className="aspect-square border border-[var(--fn-border)] bg-[var(--fn-surface)] overflow-hidden">
+                          <ProgressiveThumb
+                            blob={it?.isPreviewable === false ? null : it?.blob}
+                            name={it?.name || pid}
+                            compact
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Multi-select Thumbnail Grid */}
           {pickedItems.length > 0 && (
@@ -2051,8 +2212,20 @@ export function SortView({
           )}
 
           {error && (
-            <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm">
-              {error}
+            <div className="border-l-2 border-[var(--fn-accent)] bg-[var(--fn-surface)] px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3">
+              <span>{error}</span>
+              {checkedItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    void runSortWithOptionalResume(null);
+                  }}
+                  className="px-3 py-1.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer shrink-0"
+                >
+                  Retry
+                </button>
+              )}
             </div>
           )}
           {notice && (
