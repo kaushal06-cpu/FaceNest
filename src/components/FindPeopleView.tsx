@@ -44,9 +44,11 @@ import {
   applyDecisionToMatches,
   applyPersonFeedback,
   assessFaceQuality,
+  buildFaceGroupSuggestions,
   buildFindMatchId,
   buildFindPeopleCsv,
   categorizeFindResults,
+  checkPersonReferenceConsistency,
   computeFindMatchCounts,
   computeRecheckPlan,
   computeVideoTimeRanges,
@@ -54,6 +56,7 @@ import {
   DEFAULT_FIND_POSSIBLE_THRESHOLD,
   formatTimecode,
   rematchAllSources,
+  type FaceGroupSuggestion,
   type FindDetectedFace,
   type FindMatchEntry,
   type FindPerson,
@@ -321,6 +324,19 @@ export function FindPeopleView({
   const [activeResultFilter, setActiveResultFilter] = useState<
     'all' | 'pending' | 'confident' | 'possible' | 'confirmed' | 'rejected' | 'not-found'
   >('all');
+  const [pickingGroupId, setPickingGroupId] = useState<string | null>(null);
+  const [pickedGroupMatchIds, setPickedGroupMatchIds] = useState<Set<string>>(() => new Set());
+  const [dismissedGroupIds, setDismissedGroupIds] = useState<Set<string>>(() => new Set());
+  const [videoScanSummaries, setVideoScanSummaries] = useState<
+    Array<{
+      fileName: string;
+      fps: number;
+      durationSeconds: number;
+      expectedFrames: number;
+      scannedFrames: number;
+      facesFound: number;
+    }>
+  >([]);
   const [showSquares, setShowSquares] = useState(true);
   const [lightboxMatch, setLightboxMatch] = useState<FindMatchEntry | null>(null);
   const [selectedSquareId, setSelectedSquareId] = useState<string | null>(null);
@@ -878,6 +894,13 @@ export function FindPeopleView({
     () => matches.filter((m) => m.status === 'possible'),
     [matches]
   );
+  const faceGroupSuggestions = useMemo<FaceGroupSuggestion[]>(
+    () =>
+      buildFaceGroupSuggestions(matches, people, 0.42).filter(
+        (g) => !dismissedGroupIds.has(g.id)
+      ),
+    [matches, people, dismissedGroupIds]
+  );
   const strictnessChangedSinceFreeze =
     frozenMatches.length > 0 && Math.abs(confidentThreshold - strictnessAtFreeze) >= 0.005;
 
@@ -1229,6 +1252,10 @@ export function FindPeopleView({
     setVisibleLimitByBucket({});
     setMatchOverrides(new Map());
     setLastBulkFeedbackUndo(null);
+    setPickingGroupId(null);
+    setPickedGroupMatchIds(new Set());
+    setDismissedGroupIds(new Set());
+    setVideoScanSummaries([]);
     setLightboxMatch(null);
   };
 
@@ -1728,6 +1755,8 @@ export function FindPeopleView({
         nextVideoFiles.set(vidItem.id, vidItem.file);
         let frameRoundRobin = 0;
         let framesDone = 0;
+        let expectedFramesCount = 0;
+        let videoFacesFound = 0;
         let durationSec = 0;
 
         try {
@@ -1747,13 +1776,15 @@ export function FindPeopleView({
                 name: `${vidItem.file.name}_${formatTimecode(frame.timestampSeconds)}`,
                 inputSize: 640,
                 maxDecodeSide: 1280,
-                crowdMode: false,
-                detScoreThreshold: 0.42,
-                retryCloseup: false,
+                crowdMode: crowdTilesEnabled,
+                detScoreThreshold: crowdTilesEnabled ? 0.36 : 0.42,
+                retryCloseup: true,
                 speedProfile,
                 useCache: false,
               });
               const detected = normalizeDetectedFaces(res.faces, res.width, res.height);
+              videoFacesFound += detected.length;
+              expectedFramesCount = Math.max(expectedFramesCount, expectedFrames);
               const rec: ScannedSourceRecord = {
                 sourceItem: {
                   id: frameId,
@@ -1813,6 +1844,17 @@ export function FindPeopleView({
               rec.sourceItem.durationSeconds = durationSec;
             }
           }
+          setVideoScanSummaries((prev) => [
+            ...prev,
+            {
+              fileName: vidItem.file.name,
+              fps: videoFps,
+              durationSeconds: durationSec,
+              expectedFrames: expectedFramesCount || framesDone,
+              scannedFrames: framesDone,
+              facesFound: videoFacesFound,
+            },
+          ]);
         } catch (vidErr) {
           failedFiles.push({
             name: vidItem.file.name,
@@ -2616,6 +2658,7 @@ export function FindPeopleView({
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
             {people.map((person) => {
               const hasWarning = person.references.some((r) => r.warnings.length > 0);
+              const refConsistency = checkPersonReferenceConsistency(person);
               const learnedCount = person.confirmedEmbeddings.length + person.rejectedEmbeddings.length;
               return (
                 <div
@@ -2703,6 +2746,16 @@ export function FindPeopleView({
                         {person.references.find((r) => r.warnings.length > 0)?.warnings[0]}
                       </span>
                     </p>
+                  )}
+
+                  {refConsistency.hasMismatch && refConsistency.warning && (
+                    <div
+                      role="alert"
+                      className="border border-amber-500/60 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-1.5"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{refConsistency.warning}</span>
+                    </div>
                   )}
 
                   {learnedCount > 0 && (
@@ -2920,6 +2973,33 @@ export function FindPeopleView({
                 Running with {scanProgress.workerCount} parallel helper{scanProgress.workerCount === 1 ? '' : 's'}{' '}
                 {scanProgress.crossOriginIsolated ? '(fast multi-core mode)' : '(standard mode)'}
               </p>
+            </div>
+          )}
+
+          {videoScanSummaries.length > 0 && (
+            <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-1.5 text-xs">
+              <p className="text-[11px] font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)] flex items-center gap-1.5">
+                <Film className="w-3.5 h-3.5" />
+                Video scan summary
+              </p>
+              <div className="space-y-1">
+                {videoScanSummaries.map((vs, idx) => (
+                  <div
+                    key={`${vs.fileName}_${idx}`}
+                    className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums border-t border-[var(--fn-border)]/60 pt-1 first:border-t-0 first:pt-0"
+                  >
+                    <span className="font-medium truncate max-w-[260px]" title={vs.fileName}>
+                      {vs.fileName}
+                    </span>
+                    <span className="text-[var(--fn-muted)]">
+                      {vs.fps} fps · {vs.scannedFrames}/{vs.expectedFrames} frames scanned ·{' '}
+                      {vs.durationSeconds.toFixed(1)}s ·{' '}
+                      <strong className="text-[var(--fn-ink)]">{vs.facesFound}</strong> face
+                      {vs.facesFound === 1 ? '' : 's'} found
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -3458,6 +3538,183 @@ export function FindPeopleView({
                   </div>
                 );
               })()}
+            </div>
+          )}
+
+          {faceGroupSuggestions.length > 0 && (
+            <div className="fn-card p-4 space-y-3 border border-[var(--fn-border)] bg-[var(--fn-surface)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-muted)]">
+                    Matched face groups ({faceGroupSuggestions.length})
+                  </p>
+                  <p className="text-[11px] text-[var(--fn-muted)]">
+                    Pending faces that look like the same person are grouped together. Nothing is added until you choose Add all, Pick, or Reject.
+                  </p>
+                </div>
+              </div>
+              <div className="space-y-3">
+                {faceGroupSuggestions.map((group) => {
+                  const isPicking = pickingGroupId === group.id;
+                  const selectedInGroup = group.matches.filter((m) =>
+                    pickedGroupMatchIds.has(m.id)
+                  );
+                  return (
+                    <div
+                      key={group.id}
+                      className="border border-[var(--fn-border)] bg-[var(--fn-card)] p-3 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <span className="text-sm font-medium">{group.personName}</span>
+                          <span className="text-[11px] text-[var(--fn-muted)] tabular-nums ml-2">
+                            {group.faceCount} faces · avg {(group.avgScore * 100).toFixed(0)}% · best{' '}
+                            {(group.bestScore * 100).toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <button
+                            type="button"
+                            disabled={isApplyingAction}
+                            onClick={() => {
+                              handleBulkFeedback(
+                                group.matches,
+                                'confirmed',
+                                `${group.personName} face group (${group.faceCount})`
+                              );
+                              setDismissedGroupIds((prev) => new Set(prev).add(group.id));
+                              if (isPicking) setPickingGroupId(null);
+                            }}
+                            className="px-2.5 py-1.5 bg-[#2E7D4F] text-white text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                          >
+                            Add all ({group.faceCount})
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isApplyingAction}
+                            onClick={() => {
+                              if (isPicking) {
+                                setPickingGroupId(null);
+                              } else {
+                                setPickingGroupId(group.id);
+                                setPickedGroupMatchIds(new Set(group.matchIds));
+                              }
+                            }}
+                            className="px-2.5 py-1.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                          >
+                            {isPicking ? 'Close pick' : 'Pick'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isApplyingAction}
+                            onClick={() => {
+                              handleBulkFeedback(
+                                group.matches,
+                                'rejected',
+                                `${group.personName} face group (${group.faceCount})`
+                              );
+                              setDismissedGroupIds((prev) => new Set(prev).add(group.id));
+                              if (isPicking) setPickingGroupId(null);
+                            }}
+                            className="px-2.5 py-1.5 border border-rose-500/50 text-rose-600 text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {(isPicking ? group.matches : group.matches.slice(0, 6)).map((m) => {
+                          const url = resolveResultPreviewUrl(m.sourceItem.id, m.id);
+                          const checked = pickedGroupMatchIds.has(m.id);
+                          return (
+                            <label
+                              key={m.id}
+                              className={`relative block w-16 h-16 overflow-hidden border bg-[var(--fn-surface)] ${
+                                isPicking ? 'cursor-pointer' : ''
+                              } ${
+                                isPicking && checked
+                                  ? 'border-[var(--fn-accent)] ring-2 ring-[var(--fn-accent)]/40'
+                                  : 'border-[var(--fn-border)]'
+                              }`}
+                              title={`${m.sourceItem.fileName} (${(m.score * 100).toFixed(0)}%)`}
+                            >
+                              {url ? (
+                                <img
+                                  src={url}
+                                  alt={m.sourceItem.fileName}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-[9px] text-[var(--fn-muted)] px-1 text-center truncate">
+                                  {m.sourceItem.fileName}
+                                </div>
+                              )}
+                              <span className="absolute bottom-0 right-0 bg-black/70 text-white text-[9px] px-1 tabular-nums">
+                                {(m.score * 100).toFixed(0)}%
+                              </span>
+                              {isPicking && (
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => {
+                                    setPickedGroupMatchIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(m.id)) next.delete(m.id);
+                                      else next.add(m.id);
+                                      return next;
+                                    });
+                                  }}
+                                  className="absolute top-1 left-1 w-3.5 h-3.5 accent-[var(--fn-accent)]"
+                                />
+                              )}
+                            </label>
+                          );
+                        })}
+                        {!isPicking && group.faceCount > 6 && (
+                          <div className="w-16 h-16 border border-[var(--fn-border)] bg-[var(--fn-surface)] flex items-center justify-center text-[11px] text-[var(--fn-muted)] tabular-nums">
+                            +{group.faceCount - 6}
+                          </div>
+                        )}
+                      </div>
+
+                      {isPicking && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={isApplyingAction || selectedInGroup.length === 0}
+                            onClick={() => {
+                              handleBulkFeedback(
+                                selectedInGroup,
+                                'confirmed',
+                                `${group.personName} picked (${selectedInGroup.length})`
+                              );
+                              setPickingGroupId(null);
+                            }}
+                            className="px-3 py-1.5 bg-[#2E7D4F] text-white text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                          >
+                            Confirm selected ({selectedInGroup.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPickedGroupMatchIds(new Set(group.matchIds))}
+                            className="text-[11px] text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
+                          >
+                            Select all
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPickedGroupMatchIds(new Set())}
+                            className="text-[11px] text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 

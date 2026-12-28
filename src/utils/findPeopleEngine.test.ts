@@ -4,9 +4,11 @@ import {
   applyDecisionToMatches,
   applyPersonFeedback,
   assessFaceQuality,
+  buildFaceGroupSuggestions,
   buildFindMatchId,
   buildFindPeopleCsv,
   categorizeFindResults,
+  checkPersonReferenceConsistency,
   computeFindMatchCounts,
   computeRecheckPlan,
   computeVideoTimeRanges,
@@ -94,10 +96,16 @@ test('matchFacesInSourceToPeople never assigns two faces in one image to the sam
   assert.equal(matches[0].status, 'confident');
 });
 
-test('multi-reference matching blends best reference and top-2 mean and puts blurry borderline matches in Possible', () => {
-  const bob = makePerson('bob', 'Bob', [
+test('multi-reference matching uses best (max) reference so extra photos never reduce scores and puts blurry matches in Possible', () => {
+  const bobOne = makePerson('bob', 'Bob', [[1, 0, 0, 0]]);
+  const bobTwo = makePerson('bob', 'Bob', [
     [1, 0, 0, 0],
     [0.92, 0.39, 0, 0],
+  ]);
+  const bobWithExtraWeak = makePerson('bob', 'Bob', [
+    [1, 0, 0, 0],
+    [0.92, 0.39, 0, 0],
+    [0, 0, 0, 1],
   ]);
   const src: FindSearchSourceItem = {
     id: 'img_blur',
@@ -111,16 +119,77 @@ test('multi-reference matching blends best reference and top-2 mean and puts blu
     detScore: 0.65,
     blurScore: 25,
     faceSizePx: 60,
-    embedding: unitVec([0.28, 0.96, 0, 0]),
+    embedding: unitVec([0.52, 0.85, 0, 0]),
   };
-  const scored = scoreFaceAgainstPerson(blurryFace.embedding, bob);
-  assert.ok(scored.rawScore > 0.5 && scored.rawScore < 0.58, `Expected score in (0.5, 0.58), got ${scored.rawScore}`);
+  const s1 = scoreFaceAgainstPerson(blurryFace.embedding, bobOne);
+  const s2 = scoreFaceAgainstPerson(blurryFace.embedding, bobTwo);
+  const s3 = scoreFaceAgainstPerson(blurryFace.embedding, bobWithExtraWeak);
+  assert.ok(s2.rawScore >= s1.rawScore, `Adding a reference must never lower score (${s2.rawScore} < ${s1.rawScore})`);
+  assert.equal(s3.rawScore, s2.rawScore, 'Adding an unrelated/weak extra reference must not reduce best score');
 
-  // Even at confidentThreshold 0.52, a blurry face at ~0.56 goes into Possible (hard-face margin requires >=0.58)
-  const matches = matchFacesInSourceToPeople(src, [blurryFace], [bob], { confidentThreshold: 0.52 });
+  // Even at confidentThreshold 0.52, a blurry face at ~0.81 goes into Sure only above 0.58; test borderline ~0.55 here
+  const borderlineFace: FindDetectedFace = {
+    ...blurryFace,
+    embedding: unitVec([0.55, 0, 0.835, 0]),
+  };
+  const sb = scoreFaceAgainstPerson(borderlineFace.embedding, bobTwo);
+  assert.ok(sb.rawScore > 0.52 && sb.rawScore < 0.58, `Expected borderline score in (0.52, 0.58), got ${sb.rawScore}`);
+  const matches = matchFacesInSourceToPeople(src, [borderlineFace], [bobTwo], { confidentThreshold: 0.52 });
   assert.equal(matches.length, 1);
   assert.equal(matches[0].status, 'possible');
   assert.ok(matches[0].reasonTags.includes('Blurry'));
+});
+
+test('checkPersonReferenceConsistency warns when references under one name look like different people', () => {
+  const consistent = makePerson('a', 'Asha', [
+    [1, 0, 0, 0],
+    [0.85, 0.52, 0, 0],
+  ]);
+  const cOk = checkPersonReferenceConsistency(consistent);
+  assert.equal(cOk.hasMismatch, false);
+  assert.equal(cOk.warning, null);
+
+  const mixed = makePerson('b', 'Ravi', [
+    [1, 0, 0, 0],
+    [0.1, 0.99, 0, 0],
+  ]);
+  const cBad = checkPersonReferenceConsistency(mixed);
+  assert.equal(cBad.hasMismatch, true);
+  assert.equal(cBad.suspiciousPairCount, 1);
+  assert.deepEqual(cBad.pairIndices, [[0, 1]]);
+  assert.match(cBad.warning ?? '', /different people/i);
+});
+
+test('buildFaceGroupSuggestions groups similar pending matches and separates unrelated ones', () => {
+  const p = makePerson('p1', 'Meera', [[1, 0, 0, 0]]);
+  const mkMatch = (id: string, vec: number[], score: number) => ({
+    id,
+    personId: 'p1',
+    sourceItem: { id, sourceKind: 'image' as const, fileName: `${id}.jpg`, relPath: `${id}.jpg` },
+    faceIndex: 0,
+    faceCountInSource: 1,
+    bboxNorm: [0.1, 0.1, 0.5, 0.5] as [number, number, number, number],
+    score,
+    rawScore: score,
+    status: 'confident' as const,
+    autoStatus: 'confident' as const,
+    reasonTags: [],
+    blurScore: 150,
+    faceSizePx: 110,
+    embedding: unitVec(vec),
+  });
+  const matches = [
+    mkMatch('m1', [0.99, 0.1, 0, 0], 0.9),
+    mkMatch('m2', [0.97, 0.24, 0, 0], 0.85),
+    mkMatch('m3', [0.96, 0.28, 0, 0], 0.8),
+    mkMatch('m_other', [0, 0, 1, 0], 0.49),
+    { ...mkMatch('m_done', [1, 0, 0, 0], 0.95), status: 'confirmed' as const },
+  ];
+  const groups = buildFaceGroupSuggestions(matches, [p], 0.42);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].faceCount, 3);
+  assert.deepEqual(groups[0].matchIds, ['m1', 'm2', 'm3']);
+  assert.equal(groups[0].personName, 'Meera');
 });
 
 test('feedback learning boosts confirmed embeddings and penalizes rejected false positives', () => {

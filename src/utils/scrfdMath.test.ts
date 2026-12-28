@@ -349,24 +349,21 @@ test('isPlausibleHumanFaceDetection accepts valid human faces and rejects animal
     false
   );
 
-  // Tiny face box (<18px)
-  assert.equal(
-    isPlausibleHumanFaceDetection(
-      {
-        bbox: [10, 10, 22, 24],
-        score: 0.9,
-        landmarks5: [
-          [14, 14],
-          [18, 14],
-          [16, 17],
-          [14, 20],
-          [18, 20],
-        ],
-      },
-      0.5
-    ),
-    false
-  );
+  // Tiny face box (<18px) rejected by default, accepted in crowd mode (minFacePx=12)
+  const smallCrowdFace: ScrfdDetection = {
+    bbox: [10, 10, 24, 26],
+    score: 0.34,
+    landmarks5: [
+      [14, 15],
+      [20, 15],
+      [17, 19],
+      [14.5, 22],
+      [19.5, 22],
+    ],
+  };
+  assert.equal(isPlausibleHumanFaceDetection(smallCrowdFace, 0.5), false);
+  assert.equal(isPlausibleHumanFaceDetection(smallCrowdFace, 0.32, 12), true);
+  assert.equal(isPlausibleHumanFaceDetection(smallCrowdFace, 0.32, 18), false);
 });
 
 test('matchSelfieEmbedding matches all_faces and falls back to cluster centroids when all_faces is empty', () => {

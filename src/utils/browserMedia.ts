@@ -512,12 +512,17 @@ export async function streamBrowserVideoFrames(
       return { extractedCount: count, durationSeconds: duration, cancelled };
     }
 
-    // Mode 2: Seek-based extraction (N frames/sec, or 15fps fallback if frame callback unavailable)
+    // Mode 2: Seek-based extraction (exact integer step indices avoid cumulative floating-point drift)
     const effectiveFps = options.mode === 'every' ? 15 : Math.max(0.05, Math.min(30, options.fps));
-    const step = 1 / effectiveFps;
+    const maxT = Math.max(0, duration - 0.01);
+    const span = Math.max(0, maxT - startT);
+    const frameCount = Math.max(1, Math.floor(span * effectiveFps + 1e-6) + 1);
     const timestamps: number[] = [];
-    for (let t = startT; t <= Math.max(0, duration - 0.01); t += step) {
-      timestamps.push(t);
+    for (let i = 0; i < frameCount; i++) {
+      const t = startT + i / effectiveFps;
+      if (t <= maxT + 1e-6) {
+        timestamps.push(Math.min(maxT, t));
+      }
     }
     if (timestamps.length === 0) timestamps.push(startT);
 

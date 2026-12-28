@@ -246,7 +246,8 @@ export function assessFaceQuality(face: {
 /**
  * Scores a single detected face against ALL references (and learned confirmations/rejections)
  * of one target person.
- * - Uses 60% best single reference + 40% top-2 mean when >= 2 positive embeddings exist.
+ * - Uses the BEST (max) single reference similarity across all positive photos so adding
+ *   extra reference photos NEVER lowers a score or reduces matches.
  * - Applies a strong penalty when the face closely resembles a user-rejected embedding.
  */
 export function scoreFaceAgainstPerson(
@@ -263,13 +264,12 @@ export function scoreFaceAgainstPerson(
   }
 
   const fNorm = l2Normalize(faceEmbedding);
-  const sims: number[] = positives
-    .map((ref) => cosineSimilarity(fNorm, l2Normalize(ref)))
-    .sort((a, b) => b - a);
-
-  const best = sims[0] ?? 0;
-  const rawScore =
-    sims.length >= 2 ? 0.6 * best + 0.4 * ((sims[0] + sims[1]) / 2) : best;
+  let best = 0;
+  for (const ref of positives) {
+    const s = cosineSimilarity(fNorm, l2Normalize(ref));
+    if (s > best) best = s;
+  }
+  const rawScore = best;
 
   let rejectedSimilarity = 0;
   for (const rej of person.rejectedEmbeddings) {
@@ -748,4 +748,128 @@ export function categorizeFindResults(
   );
 
   return { confidentByPerson, possibleByPerson, notFoundPeople };
+}
+
+export interface ReferenceConsistencyResult {
+  hasMismatch: boolean;
+  minPairSimilarity: number;
+  suspiciousPairCount: number;
+  pairIndices: Array<[number, number]>;
+  warning: string | null;
+}
+
+/**
+ * Checks whether multiple reference photos saved under the same person name look like
+ * different people (pairwise cosine below minSameSim, tuned from disjoint LFW/CALFW).
+ */
+export function checkPersonReferenceConsistency(
+  person: FindPerson,
+  minSameSim = 0.30
+): ReferenceConsistencyResult {
+  const refs = person.references.filter((r) => r.embedding && r.embedding.length > 0);
+  if (refs.length < 2) {
+    return { hasMismatch: false, minPairSimilarity: 1, suspiciousPairCount: 0, pairIndices: [], warning: null };
+  }
+  const norms = refs.map((r) => l2Normalize(r.embedding));
+  let minPairSimilarity = 1;
+  const pairIndices: Array<[number, number]> = [];
+  for (let i = 0; i < norms.length; i++) {
+    for (let j = i + 1; j < norms.length; j++) {
+      const sim = cosineSimilarity(norms[i], norms[j]);
+      if (sim < minPairSimilarity) minPairSimilarity = sim;
+      if (sim < minSameSim) pairIndices.push([i, j]);
+    }
+  }
+  if (pairIndices.length === 0) {
+    return { hasMismatch: false, minPairSimilarity, suspiciousPairCount: 0, pairIndices: [], warning: null };
+  }
+  return {
+    hasMismatch: true,
+    minPairSimilarity,
+    suspiciousPairCount: pairIndices.length,
+    pairIndices,
+    warning: `Some reference photos under "${person.name}" look like different people (lowest similarity ${(minPairSimilarity * 100).toFixed(0)}%). Review or split them for accurate matches.`,
+  };
+}
+
+export interface FaceGroupSuggestion {
+  id: string;
+  personId: string;
+  personName: string;
+  matchIds: string[];
+  matches: FindMatchEntry[];
+  faceCount: number;
+  avgScore: number;
+  bestScore: number;
+  minScore: number;
+}
+
+/**
+ * Groups pending matches that look like the same person (via embedding similarity) so
+ * Find People can offer "Add all / Pick / Reject" on whole face groups before confirming any.
+ */
+export function buildFaceGroupSuggestions(
+  matches: FindMatchEntry[],
+  people: FindPerson[],
+  groupSimilarityThreshold = 0.42
+): FaceGroupSuggestion[] {
+  const personName = new Map(people.map((p) => [p.id, p.name]));
+  const byPerson = new Map<string, FindMatchEntry[]>();
+  for (const m of matches) {
+    if (m.status !== 'confident' && m.status !== 'possible') continue;
+    if (!m.embedding || m.embedding.length === 0) continue;
+    const list = byPerson.get(m.personId) ?? [];
+    list.push(m);
+    byPerson.set(m.personId, list);
+  }
+
+  const suggestions: FaceGroupSuggestion[] = [];
+  for (const [personId, pending] of byPerson.entries()) {
+    if (pending.length < 2) continue;
+    // Greedy connected-component grouping over normalized embeddings (deterministic by score desc, id asc).
+    const sorted = [...pending].sort((a, b) =>
+      b.score !== a.score ? b.score - a.score : a.id.localeCompare(b.id)
+    );
+    const norms = sorted.map((m) => l2Normalize(m.embedding));
+    const visited = new Array<boolean>(sorted.length).fill(false);
+    let groupIdx = 0;
+
+    for (let i = 0; i < sorted.length; i++) {
+      if (visited[i]) continue;
+      const clusterIdxs: number[] = [i];
+      visited[i] = true;
+      for (let j = i + 1; j < sorted.length; j++) {
+        if (visited[j]) continue;
+        // Require similarity to the anchor AND positive mean similarity to the group to avoid chaining.
+        const anchorSim = cosineSimilarity(norms[i], norms[j]);
+        if (anchorSim < groupSimilarityThreshold) continue;
+        let sum = 0;
+        for (const k of clusterIdxs) sum += cosineSimilarity(norms[k], norms[j]);
+        if (sum / clusterIdxs.length >= groupSimilarityThreshold) {
+          visited[j] = true;
+          clusterIdxs.push(j);
+        }
+      }
+      if (clusterIdxs.length < 2) continue;
+      const members = clusterIdxs.map((idx) => sorted[idx]);
+      const scores = members.map((m) => m.score);
+      const avgScore = scores.reduce((a, b) => a + b, 0) / scores.length;
+      groupIdx += 1;
+      suggestions.push({
+        id: `grp_${personId}_${groupIdx}_${members[0].id}`,
+        personId,
+        personName: personName.get(personId) ?? personId,
+        matchIds: members.map((m) => m.id),
+        matches: members,
+        faceCount: members.length,
+        avgScore,
+        bestScore: Math.max(...scores),
+        minScore: Math.min(...scores),
+      });
+    }
+  }
+
+  return suggestions.sort((a, b) =>
+    b.faceCount !== a.faceCount ? b.faceCount - a.faceCount : b.avgScore - a.avgScore
+  );
 }

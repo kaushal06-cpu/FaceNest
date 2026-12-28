@@ -615,12 +615,12 @@ export function clusterByAverageLink(
     const isVeryBlurry = f.blur_score < 15.0;
     const isBlurryOrWeak = f.blur_score < softBlurGuard || f.det_score < 0.7;
     const minAcceptSim = isVeryBlurry
-      ? Math.max(similarityThreshold + 0.05, 0.39)
+      ? Math.max(similarityThreshold + 0.05, 0.42)
       : isBlurryOrWeak
-        ? Math.max(similarityThreshold + 0.01, 0.36)
-        : Math.max(similarityThreshold - 0.02, 0.32);
+        ? Math.max(similarityThreshold + 0.01, 0.38)
+        : Math.max(similarityThreshold - 0.02, 0.36);
     const margin = secondBestSim >= 0 ? bestSim - secondBestSim : 1;
-    const ambiguous = secondBestSim >= minAcceptSim - 0.07 && margin < (isBlurryOrWeak ? 0.08 : 0.06);
+    const ambiguous = secondBestSim >= minAcceptSim - 0.07 && margin < (isBlurryOrWeak ? 0.09 : 0.08);
 
     if (!best || bestSim < minAcceptSim || ambiguous) {
       return true;
@@ -690,10 +690,18 @@ export function autoMergeConfidentSplits(
       if (f.photo_path) photosA.add(f.photo_path);
     }
     const facesB: EngineFaceObservation[] = [];
+    let sharedPhotoCount = 0;
+    const seenSharedPhotos = new Set<string>();
     for (const fid of b.face_ids) {
       const f = faceById.get(fid);
       if (!f) continue;
-      if (f.photo_path && photosA.has(f.photo_path)) return false;
+      if (f.photo_path && photosA.has(f.photo_path)) {
+        if (!seenSharedPhotos.has(f.photo_path)) {
+          seenSharedPhotos.add(f.photo_path);
+          sharedPhotoCount += 1;
+        }
+        if (sharedPhotoCount > 1) return false;
+      }
       facesB.push(f);
     }
     if (facesA.length === 0 || facesB.length === 0) return false;
@@ -706,10 +714,18 @@ export function autoMergeConfidentSplits(
       }
     }
     const pairSims: number[] = [];
+    const clearMinBlur = 45;
+    let strongClearAgreements = 0;
+    const strongClearCutoff = Math.max(0.58, similarityThreshold + 0.10);
     for (const fa of facesA) {
       const na = l2Normalize(fa.embedding);
+      const aClear = fa.blur_score >= clearMinBlur && fa.det_score >= 0.65;
       for (const fb of facesB) {
-        pairSims.push(cosineSimilarity(na, l2Normalize(fb.embedding)));
+        const sim = cosineSimilarity(na, l2Normalize(fb.embedding));
+        pairSims.push(sim);
+        if (aClear && fb.blur_score >= clearMinBlur && fb.det_score >= 0.65 && sim >= strongClearCutoff) {
+          strongClearAgreements += 1;
+        }
       }
     }
     pairSims.sort((x, y) => x - y);
@@ -718,6 +734,11 @@ export function autoMergeConfidentSplits(
       pairSims.length % 2 === 0
         ? (pairSims[mid - 1] + pairSims[mid]) / 2
         : pairSims[mid];
+    if (sharedPhotoCount === 1) {
+      const clearA = facesA.filter((f) => f.blur_score >= clearMinBlur && f.det_score >= 0.65).length;
+      const clearB = facesB.filter((f) => f.blur_score >= clearMinBlur && f.det_score >= 0.65).length;
+      return clearA >= 2 && clearB >= 2 && strongClearAgreements >= 3 && medianSim >= Math.max(0.55, similarityThreshold + 0.08);
+    }
     return medianSim >= minMedianPairSim;
   };
 

@@ -85,7 +85,7 @@ export function generateCrowdTiles(
   const h = Math.max(1, Math.floor(imageHeight));
   const includeFull = options?.includeFullFrame !== false;
   const maxGrid = Math.max(2, Math.min(6, options?.maxGrid ?? 4));
-  const overlap = Math.max(0.1, Math.min(0.4, options?.overlapRatio ?? 0.22));
+  const overlap = Math.max(0.1, Math.min(0.4, options?.overlapRatio ?? 0.25));
   const maxSide = Math.max(w, h);
 
   const tiles: CrowdTile[] = [];
@@ -842,13 +842,14 @@ export function hydrateClusterPhotoPaths(
  */
 export function isPlausibleHumanFaceDetection(
   det: ScrfdDetection,
-  minScore = 0.5
+  minScore = 0.5,
+  minFacePx = 18
 ): boolean {
   if (!Number.isFinite(det.score) || det.score < minScore) return false;
   const [x1, y1, x2, y2] = det.bbox;
   const w = x2 - x1;
   const h = y2 - y1;
-  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 18 || h < 18) return false;
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < minFacePx || h < minFacePx) return false;
 
   const aspect = w / h;
   if (aspect < 0.42 || aspect > 1.45) return false;

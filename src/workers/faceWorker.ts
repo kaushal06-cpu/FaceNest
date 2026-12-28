@@ -1114,8 +1114,11 @@ self.onmessage = async (event: MessageEvent) => {
           }
         }
 
-        const minHumanScore = Math.max(0.45, Math.min(scoreThresh, 0.5));
-        dets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore));
+        const minHumanScore = msg.crowdMode
+          ? Math.max(0.30, Math.min(scoreThresh, 0.36))
+          : Math.max(0.45, Math.min(scoreThresh, 0.5));
+        const minFacePx = msg.crowdMode ? 12 : 18;
+        dets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
 
         if (!recSession) throw new Error('Recognition session not initialized.');
         const recInputName = recSession.inputNames[0];
