@@ -13,13 +13,13 @@
  *   --det-model <path>     Default: public/models/det_500m.onnx
  *   --rec-model <path>     Default: public/models/w600k_mbf.onnx (or dir with manifest.json for w600k_r50)
  *   --det-size <px>        Default: 640
- *   --score <0..1>         Default: 0.45 (matches faceWorker.ts)
- *   --threshold <0..1>     Default: 0.45 (clustering similarity threshold)
- *   --max-side <px>        Default: 1600 (decode downscale cap)
+ *   --score <0..1>         Default: 0.48 (matches responsive app default)
+ *   --threshold <0..1>     Default: 0.34 (matches app default)
+ *   --max-side <px>        Default: 960 (matches app default decode cap)
  *   --no-quick-pass        Disable the 320px adaptive first pass
  *   --crowd-tile           Force tiled crowd detection
  *   --no-retry-closeup     Disable close-up pad / 90°/270° rotation fallback
- *   --flip                 Average original + horizontally-flipped 112x112 embeddings (for Stage 2 A/B)
+ *   --no-flip              Disable horizontal-flip embedding averaging (ON by default)
  *   --limit <n>            Max photos to scan (0 = all)
  *   --json-out <path>      Save summary metrics JSON (no embeddings or image bytes)
  */
@@ -37,6 +37,7 @@ import {
 import {
   decodeScrfdStrides,
   generateCrowdTiles,
+  hasSyntheticNonHumanFaceTint,
   isPlausibleHumanFaceDetection,
   l2NormalizeFloat32,
   mergeTiledDetections,
@@ -86,13 +87,13 @@ function parseArgs(argv: string[]): CliOptions {
     detModel: get('--det-model') ?? path.resolve('public/models/det_500m.onnx'),
     recModel: get('--rec-model') ?? path.resolve('public/models/w600k_mbf.onnx'),
     detSize: Number(get('--det-size') ?? 640),
-    scoreThresh: Number(get('--score') ?? 0.45),
-    clusterThreshold: Number(get('--threshold') ?? 0.45),
-    maxSide: Number(get('--max-side') ?? 1600),
+    scoreThresh: Number(get('--score') ?? 0.48),
+    clusterThreshold: Number(get('--threshold') ?? 0.34),
+    maxSide: Number(get('--max-side') ?? 960),
     quickPass: !argv.includes('--no-quick-pass'),
     crowdTile: argv.includes('--crowd-tile'),
     retryCloseup: !argv.includes('--no-retry-closeup'),
-    flipAverage: argv.includes('--flip'),
+    flipAverage: !argv.includes('--no-flip'),
     limit: Number(get('--limit') ?? 0),
     jsonOut: get('--json-out') ?? null,
   };
@@ -461,7 +462,9 @@ async function main() {
       }
     }
 
-    const minHumanScore = Math.max(0.45, Math.min(opts.scoreThresh, 0.5));
+    const minHumanScore = opts.crowdTile
+      ? Math.max(0.32, Math.min(opts.scoreThresh, 0.4))
+      : Math.max(0.42, Math.min(opts.scoreThresh, 0.48));
     dets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore));
     detectMs += performance.now() - tdet0;
 
@@ -479,6 +482,10 @@ async function main() {
       const det = dets[fIdx];
       const ta0 = performance.now();
       const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
+      if (hasSyntheticNonHumanFaceTint(aligned, 112, 112)) {
+        alignBlurMs += performance.now() - ta0;
+        continue;
+      }
       const blurScore = computeLaplacianVariance(aligned, 112, 112);
       alignBlurMs += performance.now() - ta0;
 
@@ -539,7 +546,7 @@ async function main() {
   console.log('');
 
   const tc0 = performance.now();
-  const stage1 = clusterByAverageLink(allFaces, opts.clusterThreshold, 0.6, 15, 36);
+  const stage1 = clusterByAverageLink(allFaces, opts.clusterThreshold, 0.52, 15, 36);
   const mergedRes = autoMergeConfidentSplits(stage1.clusters, allFaces, opts.clusterThreshold);
   const { clusters, others } = separateOthersFromClusters(mergedRes.clusters, allFaces);
   const clusterMs = performance.now() - tc0;

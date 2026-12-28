@@ -1014,7 +1014,7 @@ export function ExtrasView({
       <input
         ref={selfieInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.jfif,.jpe"
         className="sr-only"
         aria-label="Choose selfie input"
         onChange={handleSelfiePicked}
@@ -1035,7 +1035,7 @@ export function ExtrasView({
       <input
         ref={dupPhotosRef}
         type="file"
-        accept="image/*,.zip,application/zip"
+        accept="image/*,.jfif,.jpe,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose duplicate photos input"
@@ -1048,7 +1048,7 @@ export function ExtrasView({
       <input
         ref={pdfPhotosRef}
         type="file"
-        accept="image/*,.zip,application/zip"
+        accept="image/*,.jfif,.jpe,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose PDF photos input"

@@ -3,12 +3,15 @@ import type {
   EngineFaceObservation,
   EngineImportResult,
   EnginePersonCluster,
+  ReviewReasonCode,
   SupportedExt,
 } from '../types/facenest';
 
 export const SUPPORTED_EXTENSIONS = new Set<SupportedExt>([
   'jpg',
   'jpeg',
+  'jpe',
+  'jfif',
   'png',
   'webp',
   'heic',
@@ -179,19 +182,51 @@ export function faceQualityScore(face: EngineFaceObservation): number {
  * Supports remembered must-link (merge) and cannot-link (split) user corrections.
  * A person seen only once still receives their own folder.
  */
+export function hasSamePhotoViolation(
+  clusters: ReadonlyArray<EnginePersonCluster>,
+  allFaces: ReadonlyArray<EngineFaceObservation>
+): boolean {
+  const faceById = new Map<string, EngineFaceObservation>();
+  for (const f of allFaces) faceById.set(f.face_id, f);
+  for (const c of clusters) {
+    const seenPhotos = new Set<string>();
+    for (const fid of c.face_ids) {
+      const f = faceById.get(fid);
+      if (!f?.photo_path) continue;
+      if (seenPhotos.has(f.photo_path)) return true;
+      seenPhotos.add(f.photo_path);
+    }
+  }
+  return false;
+}
+
+export function computeReviewReasons(
+  face: EngineFaceObservation,
+  opts: { minDetScore: number; minBlurScore: number; minFaceSizePx: number; ambiguous?: boolean }
+): ReviewReasonCode[] {
+  const reasons: ReviewReasonCode[] = [];
+  if (opts.ambiguous) reasons.push('ambiguous');
+  if (face.det_score < opts.minDetScore) reasons.push('low_score');
+  if (face.blur_score < Math.max(45.0, opts.minBlurScore)) reasons.push('blur');
+  if (face.face_size_px < Math.max(40.0, opts.minFaceSizePx)) reasons.push('small');
+  if (isSideOrProfileFace(face, 0.35)) reasons.push('side_angle');
+  return reasons;
+}
+
 export function clusterByAverageLink(
   faces: EngineFaceObservation[],
   similarityThreshold = 0.45,
-  minDetScore = 0.60,
+  minDetScore = 0.52,
   minBlurScore = 75.0,
   minFaceSizePx = 56.0,
   constraints?: ClusteringConstraints
 ): { clusters: EnginePersonCluster[]; review: EngineFaceObservation[] } {
   const good: EngineFaceObservation[] = [];
   const review: EngineFaceObservation[] = [];
+  const ambiguousSet = new Set<string>();
 
   for (const f of faces) {
-    // Keep 6e70480 quality gating; hold only extreme profile poses (yaw > 0.45) for Stage 2.
+    // Keep extreme profile poses (yaw > 0.45), low-score, blurry, or tiny faces for Stage 2 matching.
     const isExtremeProfile = isSideOrProfileFace(f, 0.45);
     if (
       f.det_score < minDetScore ||
@@ -497,6 +532,7 @@ export function clusterByAverageLink(
       margin < rescueMargin
     ) {
       // Genuinely uncertain between two established people -> send to Review instead of guessing.
+      ambiguousSet.add(solo.face_id);
       review.push(solo);
     } else {
       keptSingletons.push(solo);
@@ -562,11 +598,17 @@ export function clusterByAverageLink(
     return ka < kb ? -1 : ka > kb ? 1 : a.face_id < b.face_id ? -1 : a.face_id > b.face_id ? 1 : 0;
   });
 
-  // Blurry, small, or side faces may join a person ONLY when they strongly match
+  // Count total faces per photo so clear solo portraits (including old prints with moderate det_score)
+  // can become their own Person folder instead of getting trapped in Review forever.
+  const facesPerPhoto = new Map<string, number>();
+  for (const f of faces) {
+    if (f.photo_path) facesPerPhoto.set(f.photo_path, (facesPerPhoto.get(f.photo_path) ?? 0) + 1);
+  }
+
+  // Blurry, small, low-score, or side faces join an existing person when they strongly match
   // the person's clear examples (never a same-photo collision, never violating cannotLink,
-  // never ambiguous between two close people); otherwise leave them in Review.
+  // never ambiguous between two close people). Clear unmatched solo portraits become a person folder.
   const unsure = sortedReview.filter((f) => {
-    if (f.det_score < 0.5) return true;
     const fKey = faceConstraintKey(f);
     const vec = l2Normalize(f.embedding);
     let best: EnginePersonCluster | null = null;
@@ -613,35 +655,72 @@ export function clusterByAverageLink(
 
     const softBlurGuard = Math.max(45.0, minBlurScore);
     const isVeryBlurry = f.blur_score < 15.0;
-    const isBlurryOrWeak = f.blur_score < softBlurGuard || f.det_score < 0.7;
+    const isBlurryOrWeak = f.blur_score < softBlurGuard || f.det_score < 0.56;
     const minAcceptSim = isVeryBlurry
       ? Math.max(similarityThreshold + 0.05, 0.42)
       : isBlurryOrWeak
-        ? Math.max(similarityThreshold + 0.01, 0.38)
-        : Math.max(similarityThreshold - 0.02, 0.36);
+        ? Math.max(similarityThreshold, 0.36)
+        : Math.max(similarityThreshold - 0.02, 0.34);
     const margin = secondBestSim >= 0 ? bestSim - secondBestSim : 1;
-    const ambiguous = secondBestSim >= minAcceptSim - 0.07 && margin < (isBlurryOrWeak ? 0.09 : 0.08);
+    const ambiguous = secondBestSim >= minAcceptSim - 0.07 && margin < (isBlurryOrWeak ? 0.08 : 0.07);
 
-    if (!best || bestSim < minAcceptSim || ambiguous) {
-      return true;
-    }
-
-    best.face_ids.push(f.face_id);
-    // Immediately track this assigned face and its photo so another hard face from
-    // the SAME photo cannot also be assigned into this same person cluster.
-    faceById.set(f.face_id, f);
-    if (f.photo_path) {
-      let photos = clusterPhotos.get(best.cluster_id);
-      if (!photos) {
-        photos = new Set<string>();
-        clusterPhotos.set(best.cluster_id, photos);
+    // Join the matching person even if det_score is under 0.60 when match is strong and unambiguous.
+    if (best && bestSim >= minAcceptSim && !ambiguous && f.det_score >= 0.44) {
+      best.face_ids.push(f.face_id);
+      faceById.set(f.face_id, f);
+      if (f.photo_path) {
+        let photos = clusterPhotos.get(best.cluster_id);
+        if (!photos) {
+          photos = new Set<string>();
+          clusterPhotos.set(best.cluster_id, photos);
+        }
+        photos.add(f.photo_path);
       }
-      photos.add(f.photo_path);
+      return false;
     }
-    return false;
+
+    if (ambiguous) ambiguousSet.add(f.face_id);
+
+    // Clear solo portrait (including old photographed prints with det_score 0.48–0.59) becomes a Person folder.
+    const photoCount = f.photo_path ? (facesPerPhoto.get(f.photo_path) ?? 1) : 1;
+    const isClearSoloPortrait =
+      photoCount === 1 &&
+      f.det_score >= 0.48 &&
+      f.blur_score >= Math.max(40.0, minBlurScore) &&
+      f.face_size_px >= Math.max(48.0, minFaceSizePx) &&
+      !ambiguous;
+    if (isClearSoloPortrait) {
+      const nextNum = clusters.length + 1;
+      const newCluster: EnginePersonCluster = {
+        cluster_id: `person-${nextNum}`,
+        name: `Person ${nextNum}`,
+        is_named: false,
+        face_ids: [f.face_id],
+        centroid: vec,
+      };
+      clusters.push(newCluster);
+      faceById.set(f.face_id, f);
+      const photos = new Set<string>();
+      if (f.photo_path) photos.add(f.photo_path);
+      clusterPhotos.set(newCluster.cluster_id, photos);
+      clusterExemplars.set(newCluster.cluster_id, [vec]);
+      return false;
+    }
+
+    return true;
   });
 
-  return { clusters, review: unsure };
+  const annotatedReview = unsure.map((f) => ({
+    ...f,
+    review_reasons: computeReviewReasons(f, {
+      minDetScore,
+      minBlurScore,
+      minFaceSizePx,
+      ambiguous: ambiguousSet.has(f.face_id),
+    }),
+  }));
+
+  return { clusters, review: annotatedReview };
 }
 
 /**
@@ -692,17 +771,12 @@ export function autoMergeConfidentSplits(
       if (f.photo_path) photosA.add(f.photo_path);
     }
     const facesB: EngineFaceObservation[] = [];
-    let sharedPhotoCount = 0;
-    const seenSharedPhotos = new Set<string>();
     for (const fid of b.face_ids) {
       const f = faceById.get(fid);
       if (!f) continue;
+      // Hard invariant: never allow two faces from the same photo to share one person cluster.
       if (f.photo_path && photosA.has(f.photo_path)) {
-        if (!seenSharedPhotos.has(f.photo_path)) {
-          seenSharedPhotos.add(f.photo_path);
-          sharedPhotoCount += 1;
-        }
-        if (sharedPhotoCount > 1) return false;
+        return false;
       }
       facesB.push(f);
     }
@@ -716,18 +790,10 @@ export function autoMergeConfidentSplits(
       }
     }
     const pairSims: number[] = [];
-    const clearMinBlur = 45;
-    let strongClearAgreements = 0;
-    const strongClearCutoff = Math.max(0.58, similarityThreshold + 0.10);
     for (const fa of facesA) {
       const na = l2Normalize(fa.embedding);
-      const aClear = fa.blur_score >= clearMinBlur && fa.det_score >= 0.65;
       for (const fb of facesB) {
-        const sim = cosineSimilarity(na, l2Normalize(fb.embedding));
-        pairSims.push(sim);
-        if (aClear && fb.blur_score >= clearMinBlur && fb.det_score >= 0.65 && sim >= strongClearCutoff) {
-          strongClearAgreements += 1;
-        }
+        pairSims.push(cosineSimilarity(na, l2Normalize(fb.embedding)));
       }
     }
     pairSims.sort((x, y) => x - y);
@@ -736,11 +802,6 @@ export function autoMergeConfidentSplits(
       pairSims.length % 2 === 0
         ? (pairSims[mid - 1] + pairSims[mid]) / 2
         : pairSims[mid];
-    if (sharedPhotoCount === 1) {
-      const clearA = facesA.filter((f) => f.blur_score >= clearMinBlur && f.det_score >= 0.65).length;
-      const clearB = facesB.filter((f) => f.blur_score >= clearMinBlur && f.det_score >= 0.65).length;
-      return clearA >= 2 && clearB >= 2 && strongClearAgreements >= 3 && medianSim >= Math.max(0.55, similarityThreshold + 0.08);
-    }
     return medianSim >= minMedianPairSim;
   };
 
@@ -802,10 +863,13 @@ export function separateOthersFromClusters(
   const minSoloPortraitPx = options?.minSoloPortraitPx ?? 85;
   const faceById = new Map<string, EngineFaceObservation>();
   const facesPerPhoto = new Map<string, number>();
+  const maxFaceSizePerPhoto = new Map<string, number>();
   for (const f of allFaces) {
     faceById.set(f.face_id, f);
     if (f.photo_path) {
       facesPerPhoto.set(f.photo_path, (facesPerPhoto.get(f.photo_path) ?? 0) + 1);
+      const prevMax = maxFaceSizePerPhoto.get(f.photo_path) ?? 0;
+      if (f.face_size_px > prevMax) maxFaceSizePerPhoto.set(f.photo_path, f.face_size_px);
     }
   }
 
@@ -823,7 +887,17 @@ export function separateOthersFromClusters(
       continue;
     }
     const photoFaceCount = face.photo_path ? (facesPerPhoto.get(face.photo_path) ?? 1) : 1;
-    const isBackgroundOneOff = photoFaceCount >= 2 || face.face_size_px < minSoloPortraitPx;
+    const maxSizeInPhoto = face.photo_path ? (maxFaceSizePerPhoto.get(face.photo_path) ?? face.face_size_px) : face.face_size_px;
+    // Keep clear dominant subjects as their own Person even in a multi-face photo,
+    // while routing smaller secondary/background one-offs into Others.
+    const isClearMainSubject =
+      face.face_size_px >= Math.max(minSoloPortraitPx, 100) &&
+      face.det_score >= 0.62 &&
+      face.blur_score >= 40 &&
+      face.face_size_px >= maxSizeInPhoto * 0.85;
+    const isBackgroundOneOff =
+      face.face_size_px < minSoloPortraitPx ||
+      (photoFaceCount >= 2 && !isClearMainSubject);
     if (isBackgroundOneOff) {
       others.push(face);
     } else {
@@ -877,15 +951,15 @@ export function renameEngineCluster(
   const clusters = result.clusters.map((c) =>
     c.cluster_id === clusterId ? { ...c, name: clean, is_named: true } : c
   );
-  const copy_actions = result.copy_actions.map((a) =>
-    a.destination_folder === oldFolder
-      ? {
-          ...a,
-          destination_folder: clean,
-          destination_path: a.destination_path.replace(oldFolder, clean),
-        }
-      : a
-  );
+  const copy_actions = result.copy_actions.map((a) => {
+    if (a.destination_folder !== oldFolder) return a;
+    const filePart = a.destination_path.split(/[/\\]/).pop() ?? a.destination_path;
+    return {
+      ...a,
+      destination_folder: clean,
+      destination_path: `${clean}/${filePart}`,
+    };
+  });
   return { ...result, clusters, copy_actions };
 }
 

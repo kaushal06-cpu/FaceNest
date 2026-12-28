@@ -188,18 +188,24 @@ export function shouldRunDetailedPass(
   }
 ): boolean {
   if (quickDets.length === 0) return true;
-  const maxQuickFaces = options?.maxQuickFaces ?? 4;
+  // Always escalate multi-face / group photos to the full 640px pass so small side faces are not lost.
+  const maxQuickFaces = options?.maxQuickFaces ?? 2;
   if (quickDets.length >= maxQuickFaces) return true;
 
   const minClearScore = options?.minClearScore ?? 0.62;
   const maxSide = Math.max(1, imageWidth, imageHeight);
+  const imgArea = Math.max(1, imageWidth * imageHeight);
   const minSize = Math.max(options?.minFacePx ?? 72, maxSide * (options?.minFaceRatio ?? 0.1));
 
   for (const d of quickDets) {
     if (!Number.isFinite(d.score) || d.score < minClearScore) return true;
+    // An implausible 320px false positive (animal, idol, or distorted box) must never block the 640px pass.
+    if (!isPlausibleHumanFaceDetection(d, 0.35, 14)) return true;
     const w = Math.max(0, d.bbox[2] - d.bbox[0]);
     const h = Math.max(0, d.bbox[3] - d.bbox[1]);
     if (Math.max(w, h) < minSize) return true;
+    // If a lone quick detection occupies less than 12% of the photo, other people may be standing nearby.
+    if (quickDets.length === 1 && (w * h) / imgArea < 0.12) return true;
   }
   return false;
 }
@@ -425,7 +431,7 @@ export interface UploadCategoryStats {
   totalBytes: number;
 }
 
-const IMG_EXT_RE = /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i;
+const IMG_EXT_RE = /\.(jpe?g|jpe|jfif|png|webp|bmp|gif|heic|heif)$/i;
 const VID_EXT_RE = /\.(mp4|mov|avi|mkv|webm|m4v|3gp)$/i;
 const PDF_EXT_RE = /\.pdf$/i;
 
@@ -1008,7 +1014,7 @@ export function isPlausibleHumanFaceDetection(
   if (!Number.isFinite(w) || !Number.isFinite(h) || w < minFacePx || h < minFacePx) return false;
 
   const aspect = w / h;
-  if (aspect < 0.42 || aspect > 1.45) return false;
+  if (aspect < 0.45 || aspect > 1.32) return false;
 
   const kps = det.landmarks5;
   if (!Array.isArray(kps) || kps.length !== 5) return false;
@@ -1041,32 +1047,103 @@ export function isPlausibleHumanFaceDetection(
   const eyeMidY = (le[1] + re[1]) / 2;
   const mouthMidY = (lm[1] + rm[1]) / 2;
   const eyeToMouth = mouthMidY - eyeMidY;
-  if (eyeToMouth < h * 0.14 || eyeToMouth > h * 0.78) return false;
+  if (eyeToMouth < h * 0.16 || eyeToMouth > h * 0.72) return false;
 
   // Nose must sit roughly between eye line and mouth line (long animal snouts often violate proportions).
   const noseRelY = (nose[1] - eyeMidY) / Math.max(1e-6, eyeToMouth);
-  if (noseRelY < 0.12 || noseRelY > 0.92) return false;
+  if (noseRelY < 0.16 || noseRelY > 0.86) return false;
 
-  // High-confidence upright side profiles foreshorten horizontal eye/mouth span sharply.
   const eyeToMouthRatio = eyeToMouth / Math.max(1e-6, h);
-  const isHighConfUprightProfile =
-    det.score >= 0.58 &&
-    aspect >= 0.48 &&
-    aspect <= 0.90 &&
-    rollDeg <= 32 &&
-    eyeToMouthRatio >= 0.25 &&
-    eyeToMouthRatio <= 0.55 &&
-    noseRelY >= 0.28 &&
-    noseRelY <= 0.78;
-
-  const minEyeDist = isHighConfUprightProfile ? w * 0.05 : w * 0.14;
-  if (eyeDist < minEyeDist || eyeDist > w * 0.92) return false;
-
   const mouthWidth = Math.hypot(rm[0] - lm[0], rm[1] - lm[1]);
-  const minMouthWidth = isHighConfUprightProfile ? w * 0.025 : w * 0.1;
-  if (mouthWidth < minMouthWidth || mouthWidth > w * 0.95) return false;
+  const eyeToMouthAspect = eyeDist / Math.max(1e-6, eyeToMouth);
+
+  // Reject wide feline/animal muzzle geometry: disproportionately wide eyes or mouth vs eye-to-mouth height.
+  if (eyeToMouthAspect > 1.88) return false;
+  // Animal snouts also pull the nose sharply toward the mouth line or stretch mouth wider than eyes on frontal faces.
+  const isFrontalGeometry = eyeDist >= w * 0.24 && mouthWidth >= w * 0.2;
+  if (isFrontalGeometry && (noseRelY > 0.80 || noseRelY < 0.22 || mouthWidth > eyeDist * 1.48)) {
+    return false;
+  }
+
+  // Upright side profiles (including children looking sideways at score >= 0.45) foreshorten horizontal eye/mouth span sharply.
+  const isUprightProfile =
+    det.score >= 0.45 &&
+    aspect >= 0.45 &&
+    aspect <= 1.05 &&
+    rollDeg <= 38 &&
+    eyeToMouthRatio >= 0.22 &&
+    eyeToMouthRatio <= 0.58 &&
+    noseRelY >= 0.22 &&
+    noseRelY <= 0.82;
+
+  const minEyeDist = isUprightProfile ? w * 0.045 : w * 0.14;
+  if (eyeDist < minEyeDist || eyeDist > w * 0.90) return false;
+
+  const minMouthWidth = isUprightProfile ? w * 0.02 : w * 0.1;
+  if (mouthWidth < minMouthWidth || mouthWidth > w * 0.88) return false;
 
   return true;
+}
+
+/**
+ * Lightweight pixel-level guard on aligned 112x112 crops to filter obvious non-human
+ * painted deity idols (highly saturated blue/green/metallic-gold skin) and extreme
+ * golden-orange animal fur coats without rejecting grayscale, sepia, faded prints,
+ * children, glasses, beards, or any natural human skin tone (including deep brown).
+ */
+export function hasSyntheticNonHumanFaceTint(
+  rgba: Uint8ClampedArray | Uint8Array,
+  width: number,
+  height: number
+): boolean {
+  if (width < 16 || height < 16 || rgba.length < width * height * 4) return false;
+  const x0 = Math.floor(width * 0.22);
+  const x1 = Math.ceil(width * 0.78);
+  const y0 = Math.floor(height * 0.20);
+  const y1 = Math.ceil(height * 0.78);
+
+  let total = 0;
+  let syntheticDeityPx = 0; // strongly saturated blue, cyan, green, magenta, or pure gold paint
+  let brightOrangeFurPx = 0; // saturated tawny/amber fur covering the whole face
+
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const i = (y * width + x) * 4;
+      const r = rgba[i] / 255;
+      const g = rgba[i + 1] / 255;
+      const b = rgba[i + 2] / 255;
+      const max = Math.max(r, g, b);
+      const min = Math.min(r, g, b);
+      const delta = max - min;
+      const sat = max > 1e-4 ? delta / max : 0;
+      total += 1;
+
+      if (sat < 0.36 || max < 0.22) continue;
+
+      let hue = 0;
+      if (delta > 1e-4) {
+        if (max === r) hue = ((g - b) / delta) % 6;
+        else if (max === g) hue = (b - r) / delta + 2;
+        else hue = (r - g) / delta + 4;
+        hue *= 60;
+        if (hue < 0) hue += 360;
+      }
+
+      // Blue/cyan/green/purple/magenta deity paint or vivid artificial idol finish.
+      if (sat >= 0.44 && hue >= 75 && hue <= 315) {
+        syntheticDeityPx += 1;
+      }
+      // Vivid bright amber/gold-orange fur/statue coat (well outside natural human skin/sepia saturation).
+      if (sat >= 0.62 && max >= 0.55 && hue >= 28 && hue <= 52) {
+        brightOrangeFurPx += 1;
+      }
+    }
+  }
+
+  if (total === 0) return false;
+  if (syntheticDeityPx / total >= 0.42) return true;
+  if (brightOrangeFurPx / total >= 0.58) return true;
+  return false;
 }
 
 export interface SelfieSearchMatch {

@@ -26,7 +26,7 @@ export function buildUnsupportedPasteNote(accepts: UploadAcceptKind[]): string {
 
 function makeNamedFile(blob: Blob, prefix: string, index: number): File {
   const type = blob.type || 'image/png';
-  const ext = type.includes('jpeg') || type.includes('jpg')
+  const ext = type.includes('jpeg') || type.includes('jpg') || type.includes('pjpeg') || type.includes('jfif')
     ? 'jpg'
     : type.includes('webp')
       ? 'webp'
@@ -41,7 +41,7 @@ function makeNamedFile(blob: Blob, prefix: string, index: number): File {
               : 'png';
   if (blob instanceof File && blob.name) return blob;
   return new File([blob], `${prefix}_${Date.now()}_${index + 1}.${ext}`, {
-    type,
+    type: ext === 'jpg' && !type.includes('jpeg') ? 'image/jpeg' : type,
     lastModified: Date.now(),
   });
 }

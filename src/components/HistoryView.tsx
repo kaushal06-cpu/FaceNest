@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Cloud, CloudOff, Download, Film, HardDrive, LogIn, LogOut, Pencil, RefreshCw, Search, Trash2, UploadCloud, Video } from 'lucide-react';
 import { backendApi, mediaUrl, runZipUrl } from '../api/backendClient';
+import { isFirebaseConfigured } from '../firebase';
 import {
   backupRunToCloud,
   deleteAllCloudBackups,
@@ -544,11 +545,17 @@ export function HistoryView({
               <h2 className="fn-serif text-2xl font-medium">Optional cloud backup</h2>
             </div>
             <p className="text-xs text-[var(--fn-muted)] leading-relaxed">
-              Off by default. Sign in with Google only if you want to back up group names, counts, sample filenames, and face embeddings to reopen on another device. Original photos and videos always stay on your device.
+              {isFirebaseConfigured
+                ? 'Off by default. Sign in with Google only if you want to back up group names, counts, sample filenames, and face embeddings to reopen on another device. Original photos and videos always stay on your device.'
+                : 'Cloud backup is not configured in this build. Everything stays locally on your device — no account or cloud requests are made.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {!cloudUser ? (
+            {!isFirebaseConfigured ? (
+              <span className="px-3 py-1.5 border border-[var(--fn-border)] text-xs text-[var(--fn-muted)] inline-flex items-center gap-1.5">
+                <CloudOff className="w-3.5 h-3.5" /> Local-only build
+              </span>
+            ) : !cloudUser ? (
               <button
                 type="button"
                 disabled={cloudBusy}

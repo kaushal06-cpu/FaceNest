@@ -16,8 +16,9 @@ import {
 } from 'lucide-react';
 import { mediaUrl } from '../api/backendClient';
 import { isSideOrProfileFace, type ClusteringConstraints } from '../engine/facenestEngine';
-import type { EngineImportResult, EnginePersonCluster } from '../types/facenest';
+import type { EngineImportResult, EnginePersonCluster, ReviewReasonCode } from '../types/facenest';
 import type { StoredBrowserRun, StoredRunItem } from '../utils/facenestDb';
+import { makeFaceCropDataUrl } from '../utils/previewUtils';
 import { scoreFaceShotFactors } from '../utils/scrfdMath';
 import { getReviewTopSuggestions } from '../utils/suspiciousMatches';
 import { PhotoLightbox, type LightboxPhotoItem } from './PhotoLightbox';
@@ -263,24 +264,57 @@ export function SortedResultsBrowser({
   // Best photo per person (sharpness + face size + detection confidence + framing)
   const bestPhotoByCluster = useMemo(() => {
     const faceById = new Map((activeResult.all_faces ?? []).map((f) => [f.face_id, f]));
-    const best = new Map<string, string>();
+    const best = new Map<
+      string,
+      {
+        photoPath: string;
+        faceId: string;
+        bboxNorm?: [number, number, number, number];
+        score: number;
+      }
+    >();
     for (const c of activeResult.clusters) {
-      let bestPid: string | null = null;
-      let bestScore = -1;
+      let bestEntry: {
+        photoPath: string;
+        faceId: string;
+        bboxNorm?: [number, number, number, number];
+        score: number;
+      } | null = null;
       for (const fid of c.face_ids ?? []) {
         const f = faceById.get(fid);
         if (!f) continue;
         const total = scoreFaceShotFactors(f).total;
-        if (total > bestScore) {
-          bestScore = total;
-          bestPid = f.photo_path;
+        if (!bestEntry || total > bestEntry.score) {
+          bestEntry = {
+            photoPath: f.photo_path,
+            faceId: f.face_id,
+            bboxNorm: f.bbox_norm,
+            score: total,
+          };
         }
       }
-      if (bestPid) best.set(c.cluster_id, bestPid);
+      if (bestEntry) best.set(c.cluster_id, bestEntry);
     }
     return best;
   }, [activeResult.all_faces, activeResult.clusters]);
-  const activeBestPhotoId = activeCluster ? bestPhotoByCluster.get(activeCluster.cluster_id) ?? null : null;
+  const activeBestEntry = activeCluster ? bestPhotoByCluster.get(activeCluster.cluster_id) ?? null : null;
+  const activeBestPhotoId = activeBestEntry?.photoPath ?? null;
+  const [bestFaceCropUrl, setBestFaceCropUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setBestFaceCropUrl(null);
+    if (!activeBestEntry?.bboxNorm) return;
+    const rec = storedItemById.get(activeBestEntry.photoPath);
+    const liveBlob = originalBlobById.get(activeBestEntry.photoPath);
+    const blob = liveBlob ?? (rec && rec.isPreviewable !== false ? rec.blob : null);
+    if (!blob || blob.size === 0) return;
+    void makeFaceCropDataUrl(blob, activeBestEntry.bboxNorm, 160, 0.82).then((url) => {
+      if (!cancelled && url) setBestFaceCropUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBestEntry, storedItemById, originalBlobById]);
   const personPager = useProgressiveCount(
     activePersonPaths.length,
     `person:${runIdKey}:${activeCluster?.cluster_id ?? ''}`
@@ -359,15 +393,30 @@ export function SortedResultsBrowser({
     setLightboxState({ items, index: startIdx, title, clusterId: opts?.clusterId });
   };
 
-  const getReviewReasonText = (face: { blur_score: number; det_score: number; face_size_px: number; landmarks_5?: number[][] }) => {
+  const REVIEW_REASON_LABELS: Record<ReviewReasonCode, string> = {
+    low_score: 'Low score',
+    blur: 'Blur',
+    small: 'Small',
+    side_angle: 'Side angle',
+    ambiguous: 'Two possible people',
+  };
+
+  const getReviewReasonText = (face: {
+    blur_score: number;
+    det_score: number;
+    face_size_px: number;
+    landmarks_5?: number[][];
+    review_reasons?: ReviewReasonCode[];
+  }) => {
+    if (face.review_reasons && face.review_reasons.length > 0) {
+      return `${face.review_reasons.map((r) => REVIEW_REASON_LABELS[r] ?? r).join(' · ')} — kept in Review`;
+    }
     const tags: string[] = [];
-    if (face.blur_score < 15) tags.push('Very blurry');
-    else if (face.blur_score < 45) tags.push('Blurry');
-    if (face.face_size_px < 36) tags.push('Tiny face');
-    else if (face.face_size_px < 40) tags.push('Small face');
+    if (face.det_score < 0.52) tags.push('Low score');
+    if (face.blur_score < 45) tags.push('Blur');
+    if (face.face_size_px < 40) tags.push('Small');
     if (isSideOrProfileFace(face as Parameters<typeof isSideOrProfileFace>[0], 0.35)) tags.push('Side angle');
-    if (face.det_score < 0.60) tags.push('Low confidence');
-    if (tags.length === 0) return 'Uncertain match — kept in Review';
+    if (tags.length === 0) return 'Two possible people — kept in Review';
     return `${tags.join(' · ')} — kept in Review`;
   };
 
@@ -714,6 +763,33 @@ export function SortedResultsBrowser({
             <div className="flex-1 min-w-0 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[var(--fn-border)]">
                 <div className="flex flex-wrap items-center gap-2">
+                  {activeBestEntry && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const idx = activePersonPaths.indexOf(activeBestEntry.photoPath);
+                        openLightboxForIds(activePersonPaths, idx >= 0 ? idx : 0, activeCluster.name, {
+                          clusterId: activeCluster.cluster_id,
+                          showGroupBadge: true,
+                        });
+                      }}
+                      title="Open best photo for this person"
+                      className="w-12 h-12 shrink-0 border border-[var(--fn-accent)] bg-[var(--fn-surface)] overflow-hidden relative cursor-pointer"
+                      aria-label={`Best face crop for ${activeCluster.name}`}
+                    >
+                      <ProgressiveThumb
+                        src={bestFaceCropUrl ?? personThumbs[activeCluster.cluster_id] ?? null}
+                        blob={
+                          bestFaceCropUrl || personThumbs[activeCluster.cluster_id]
+                            ? null
+                            : getThumbProps(activeBestEntry.photoPath).blob
+                        }
+                        name={activeCluster.name}
+                        eager
+                        compact
+                      />
+                    </button>
+                  )}
                   <input
                     type="text"
                     value={renameDraft}

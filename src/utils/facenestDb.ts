@@ -95,6 +95,8 @@ export interface CachedFaceRecord {
   width?: number;
   height?: number;
   cachedAt: number;
+  /** True only when padded close-up, 90°/270° rotation, and crowd tile retries all returned 0 faces without error. */
+  zeroFaceVerified?: boolean;
 }
 
 export interface StoredVideoFrameRecord {

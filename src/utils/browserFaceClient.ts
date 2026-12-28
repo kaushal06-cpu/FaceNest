@@ -30,7 +30,7 @@ import {
   makeFaceCropDataUrl,
   normalizeBbox,
 } from './previewUtils';
-import { hydrateClusterPhotoPaths, isValidFaceCacheEntry } from './scrfdMath';
+import { hydrateClusterPhotoPaths, isValidFaceCacheEntry, scoreFaceShotFactors } from './scrfdMath';
 import { publicAssetUrl } from './assetUrl';
 import {
   deleteCachedEngineUrls,
@@ -46,13 +46,15 @@ import { recordSafeUploadSignals } from './learnerWorkerClient';
 /**
  * Shared cache key used by BOTH Sort and Find People so nothing is ever scanned twice.
  */
+export const FACE_CACHE_VERSION = 'v5';
+
 export function sharedFaceCacheKey(
   sha256: string,
   inputSize: number,
   recModel: RecModelKind,
   crowdMode: boolean
 ): string {
-  return `${sha256}:${inputSize}:${recModel}:${crowdMode ? 'crowd' : 'std'}:v4`;
+  return `${sha256}:${inputSize}:${recModel}:${crowdMode ? 'crowd' : 'std'}:${FACE_CACHE_VERSION}`;
 }
 
 /**
@@ -69,14 +71,16 @@ export function getCandidateCacheKeys(
   const sizes = Array.from(new Set([inputSize, 640, 480, 320]));
   const keys: string[] = [];
   for (const s of sizes) {
+    keys.push(`${sha256}:${s}:${recModel}:${mode}:${FACE_CACHE_VERSION}`);
+  }
+  // A crowd scan has strictly higher recall so non-crowd callers can safely reuse it.
+  if (!crowdMode) {
+    keys.push(`${sha256}:${inputSize}:${recModel}:crowd:${FACE_CACHE_VERSION}`);
+  }
+  // Legacy keys for non-empty valid face entries only (zero-face legacy entries are ALWAYS rejected).
+  for (const s of sizes) {
     keys.push(`${sha256}:${s}:${recModel}:${mode}:v4`);
   }
-  // If crowdMode wasn't cached, a non-crowd scan isn't high enough recall; conversely a crowd
-  // scan has strictly higher recall so non-crowd callers can safely reuse it.
-  if (!crowdMode) {
-    keys.push(`${sha256}:${inputSize}:${recModel}:crowd:v4`);
-  }
-  // Legacy keys so existing user caches aren't thrown away after upgrading.
   keys.push(`${sha256}:${inputSize}:${recModel}:${mode}:cpu3`);
   keys.push(`${sha256}:${inputSize}:${recModel}:${mode}:fp1`);
   return keys;
@@ -85,18 +89,18 @@ export function getCandidateCacheKeys(
 /**
  * Decides whether a cached face entry is safe to reuse.
  * - Non-empty valid entries can be reused from exact, higher-res, crowd, or legacy keys.
- * - Empty ([]) entries MUST come from the exact requested key (never a legacy :cpu3/:fp1
- *   key or a lower-resolution detector pass), preventing stale/failed zero-face runs from
- *   silently turning every photo into "No Face".
+ * - Empty ([]) entries are ONLY trusted when they came from :v5 with zeroFaceVerified === true
+ *   (padded close-up, 90°/270° retries, and crowd tile pass all ran without error and found 0 faces).
  */
 export function shouldTrustCachedFaceEntry(
   requestedKey: string,
   candidateKey: string,
-  faces: Array<{ det_score: number; embedding?: number[] }>
+  faces: Array<{ det_score: number; embedding?: number[] }>,
+  zeroFaceVerified = false
 ): boolean {
   if (!isValidFaceCacheEntry(faces)) return false;
   if (faces.length > 0) return true;
-  if (candidateKey === requestedKey) return true;
+  if (!zeroFaceVerified) return false;
   const reqParts = requestedKey.split(':');
   const candParts = candidateKey.split(':');
   const reqSize = Number(reqParts[1] ?? 0);
@@ -104,9 +108,7 @@ export function shouldTrustCachedFaceEntry(
   const reqCrowd = reqParts[3] === 'crowd';
   const candCrowd = candParts[3] === 'crowd';
   const candVer = candParts[4] ?? '';
-  // Reject legacy versions for empty results.
-  if (candVer !== 'v4') return false;
-  // Accept empty result only if candidate scan had >= resolution and >= recall mode.
+  if (candVer !== FACE_CACHE_VERSION) return false;
   return candSize >= reqSize && (!reqCrowd || candCrowd);
 }
 
@@ -122,7 +124,7 @@ async function lookupSharedFaceCache(
     const cached = await getCachedFaces(key);
     if (
       cached &&
-      shouldTrustCachedFaceEntry(requestedKey, key, cached.faces) &&
+      shouldTrustCachedFaceEntry(requestedKey, key, cached.faces, cached.zeroFaceVerified === true) &&
       hasValidNormalizedBoxes(cached.faces, cached.width, cached.height)
     ) {
       return cached;
@@ -355,6 +357,7 @@ type WorkerPending = {
     gpuRecovered: boolean;
     numThreads: number;
     crossOriginIsolated: boolean;
+    zeroFaceVerified?: boolean;
   }) => void;
   reject: (err: Error) => void;
 };
@@ -414,6 +417,7 @@ function createWorkerSlot(): WorkerSlot {
       numThreads?: number;
       crossOriginIsolated?: boolean;
       faces?: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
+      zeroFaceVerified?: boolean;
       elapsedMs?: number;
       message?: string;
     };
@@ -456,6 +460,7 @@ function createWorkerSlot(): WorkerSlot {
           gpuRecovered: Boolean(msg.gpuRecovered),
           numThreads: slot.numThreads,
           crossOriginIsolated: slot.crossOriginIsolated,
+          zeroFaceVerified: Boolean(msg.zeroFaceVerified),
         });
       }
       return;
@@ -1264,6 +1269,7 @@ export async function analyzeBlobWithSlot(
     gpuRecovered: boolean;
     numThreads: number;
     crossOriginIsolated: boolean;
+    zeroFaceVerified?: boolean;
   }>((resolve, reject) => {
     slot.pending.set(id, { resolve, reject });
     slot.worker.postMessage(
@@ -1287,13 +1293,16 @@ export async function analyzeBlobWithSlot(
   });
 
   const normalizedFaces = hydrateNormalizedBoxes(res.faces, decoded.width, decoded.height);
-  if (useCache && cacheKey && isValidFaceCacheEntry(normalizedFaces)) {
+  const safeToCache =
+    normalizedFaces.length > 0 || res.zeroFaceVerified === true;
+  if (useCache && cacheKey && isValidFaceCacheEntry(normalizedFaces) && safeToCache) {
     void setCachedFaces({
       key: cacheKey,
       faces: normalizedFaces,
       width: decoded.width,
       height: decoded.height,
       cachedAt: Date.now(),
+      zeroFaceVerified: res.zeroFaceVerified === true,
     }).catch(() => {
       // ignore quota failure
     });
@@ -1335,7 +1344,7 @@ export function buildResultFromObservations(
   const { clusters: baseClusters, review } = clusterByAverageLink(
     allFaces,
     matchThreshold,
-    0.60,
+    0.52,
     15.0,
     36.0,
     effectiveConstraints
@@ -1492,6 +1501,7 @@ export async function runBrowserFaceSort(
     onProgress: (p: BrowserSortProgress) => void;
     controllerRef?: { current: BrowserSortController | null };
     forceFreshEngine?: boolean;
+    ignoreCache?: boolean;
   }
 ): Promise<StoredBrowserRun> {
   let paused = false;
@@ -1657,6 +1667,14 @@ export async function runBrowserFaceSort(
   const unreadableFiles: Array<{ path: string; reason: string }> = cp ? [...cp.unreadableFiles] : [];
   const storedItems: StoredRunItem[] = cp ? [...cp.storedItems] : [];
   const thumbnails: string[] = cp ? [...cp.thumbnails] : [];
+  const pendingCacheWrites: Array<{
+    key: string;
+    faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
+    width: number;
+    height: number;
+    cachedAt: number;
+    zeroFaceVerified: boolean;
+  }> = [];
   const keepLocalCopy = Boolean(options.keepLocalCopy);
   let faceSeq = cp?.faceSeq ?? 0;
 
@@ -1777,12 +1795,14 @@ export async function runBrowserFaceSort(
     try {
       const hash = await fastSha256Blob(item.blob);
       const cacheKey = sharedFaceCacheKey(hash, inputSize, recModel, Boolean(options.crowdMode));
-      const validCached = await lookupSharedFaceCache(
-        hash,
-        inputSize,
-        recModel,
-        Boolean(options.crowdMode)
-      );
+      const validCached = options.ignoreCache
+        ? null
+        : await lookupSharedFaceCache(
+            hash,
+            inputSize,
+            recModel,
+            Boolean(options.crowdMode)
+          );
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
       let directThumbBlob: Blob | undefined;
@@ -1824,6 +1844,7 @@ export async function runBrowserFaceSort(
           gpuRecovered: boolean;
           numThreads: number;
           crossOriginIsolated: boolean;
+          zeroFaceVerified?: boolean;
         }>((resolve, reject) => {
           slot.pending.set(reqId, { resolve, reject });
           slot.worker.postMessage(
@@ -1858,14 +1879,20 @@ export async function runBrowserFaceSort(
           throw new Error('Scan returned invalid face data; result was not cached.');
         }
         rawFaces = hydrateNormalizedBoxes(workerRes.faces, decoded.width, decoded.height);
-        // Write to IndexedDB asynchronously so storage commits never stall the worker feeder loop.
-        void setCachedFaces({
-          key: cacheKey,
-          faces: rawFaces,
-          width: decoded.width,
-          height: decoded.height,
-          cachedAt: Date.now(),
-        }).catch(() => {});
+        // Never cache zero-face entries unless all retries & crowd pass verified 0 faces without error.
+        if (
+          !options.ignoreCache &&
+          (rawFaces.length > 0 || workerRes.zeroFaceVerified === true)
+        ) {
+          pendingCacheWrites.push({
+            key: cacheKey,
+            faces: rawFaces,
+            width: decoded.width,
+            height: decoded.height,
+            cachedAt: Date.now(),
+            zeroFaceVerified: workerRes.zeroFaceVerified === true,
+          });
+        }
       }
 
       if (keepLocalCopy) {
@@ -2082,6 +2109,15 @@ export async function runBrowserFaceSort(
   const providerLabel = `${baseProviderLabel}${recModel === 'r50' ? ' · ResNet-50' : ''} · ${activeWorkerCount}w×${activeNumThreads}t (${activeTotalThreads}t)${
     gpuRecoveredCount > 0 ? ` · ${gpuRecoveredCount} redone on CPU` : ''
   }`;
+  // Commit face cache writes only when the run actually found faces on a decoded batch
+  // (prevents a broken/zero-face run from poisoning the reusable cache).
+  const decodedCount = Math.max(0, items.length - unreadableFiles.length);
+  if (!options.ignoreCache && (allFaces.length > 0 || decodedCount === 0)) {
+    for (const rec of pendingCacheWrites) {
+      void setCachedFaces(rec).catch(() => {});
+    }
+  }
+
   const result = buildResultFromObservations(
     runId,
     options.sourceLabel,
@@ -2106,7 +2142,7 @@ export async function runBrowserFaceSort(
     const candidateFaces = cluster.face_ids
       .map((fid) => faceById.get(fid))
       .filter((f): f is EngineFaceObservation => Boolean(f))
-      .sort((a, b) => (b.det_score * Math.min(200, b.face_size_px)) - (a.det_score * Math.min(200, a.face_size_px)));
+      .sort((a, b) => scoreFaceShotFactors(b).total - scoreFaceShotFactors(a).total);
 
     for (const best of candidateFaces.slice(0, 3)) {
       const rec = storedItemById.get(best.photo_path);

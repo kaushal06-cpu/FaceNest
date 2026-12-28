@@ -7,7 +7,7 @@
 
 import { computeLaplacianVariance } from '../engine/facenestEngine';
 
-const IMAGE_EXT = /\.(jpe?g|png|webp|bmp|gif|heic|heif)$/i;
+const IMAGE_EXT = /\.(jpe?g|jpe|jfif|png|webp|bmp|gif|heic|heif)$/i;
 const VIDEO_EXT = /\.(mp4|mov|avi|mkv|webm|m4v|3gp)$/i;
 const AUDIO_EXT = /\.(mp3|wav|m4a|aac|flac|ogg)$/i;
 const PDF_EXT = /\.pdf$/i;

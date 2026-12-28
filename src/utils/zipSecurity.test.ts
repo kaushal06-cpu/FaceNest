@@ -4,6 +4,8 @@ import { deflateRawSync } from 'node:zlib';
 import {
   extractSafeZipBuffer,
   extractSafeZipFromBlob,
+  guessMimeType,
+  isExtensionAllowed,
   validateZipEntryPath,
   ZIP_LIMITS,
 } from './zipSecurity';
@@ -285,3 +287,11 @@ test('extractSafeZipFromBlob streams ZIP64 entries and enforces free-storage che
     /Not enough free browser storage/i
   );
 });
+
+test('zipSecurity allows .jfif and .jpe images and maps them to image/jpeg', () => {
+  assert.equal(isExtensionAllowed('family/photo.jfif', new Set(['images'])), true);
+  assert.equal(isExtensionAllowed('family/photo.JPE', new Set(['images'])), true);
+  assert.equal(guessMimeType('family/photo.jfif'), 'image/jpeg');
+  assert.equal(guessMimeType('family/photo.jpe'), 'image/jpeg');
+});
+

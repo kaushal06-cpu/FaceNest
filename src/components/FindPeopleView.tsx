@@ -2673,7 +2673,7 @@ export function FindPeopleView({
           <input
             ref={newRefInputRef}
             type="file"
-            accept="image/*,.heic,.heif"
+            accept="image/*,.heic,.heif,.jfif,.jpe"
             multiple
             className="hidden"
             onChange={(e: ChangeEvent<HTMLInputElement>) => {
@@ -2685,7 +2685,7 @@ export function FindPeopleView({
           <input
             ref={addMoreRefInputRef}
             type="file"
-            accept="image/*,.heic,.heif"
+            accept="image/*,.heic,.heif,.jfif,.jpe"
             multiple
             className="hidden"
             onChange={(e: ChangeEvent<HTMLInputElement>) => {
@@ -2920,7 +2920,7 @@ export function FindPeopleView({
           <input
             ref={photosInputRef}
             type="file"
-            accept="image/*,.heic,.heif"
+            accept="image/*,.heic,.heif,.jfif,.jpe"
             multiple
             className="hidden"
             onChange={(e) => {

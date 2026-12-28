@@ -140,26 +140,83 @@ export function applyKnownPeopleNames(
   candidates.sort((a, b) => b.sim - a.sim);
   const usedClusters = new Set<number>();
   const usedKnown = new Set<number>();
-  const usedNames = new Set<string>(
-    clusters.filter((c) => c.is_named).map((c) => c.name.trim().toLowerCase())
-  );
+  // Pre-seed names held by clusters already explicitly named by the user,
+  // unless another unnamed cluster has a strictly stronger match to the remembered person
+  // (in which case we only leave existing manual name untouched and avoid duplicating names).
   const assigned = new Map<number, string>();
+  const manualNameToIdx = new Map<string, number>();
+  const existingNameLower = new Set<string>();
+  for (let i = 0; i < clusters.length; i++) {
+    if (clusters[i].is_named) {
+      const lower = clusters[i].name.trim().toLowerCase();
+      existingNameLower.add(lower);
+      manualNameToIdx.set(lower, i);
+    }
+  }
+
+  // First pass: optimal greedy matching among unnamed clusters for names not held manually.
+  // If a remembered name IS held by an existing named cluster whose centroid matches worse
+  // than this unnamed cluster by a clear margin (> 0.08), promote the stronger match ONLY
+  // if the existing cluster is unnamed/auto-named or has zero centroid; keep one name per person.
+  const promotedSwap = new Map<number, string>();
+  const demotedToGeneric = new Set<number>();
 
   for (const cand of candidates) {
     if (usedClusters.has(cand.cIdx) || usedKnown.has(cand.kIdx)) continue;
-    const candidateName = knownPeople[cand.kIdx].name.trim().toLowerCase();
-    if (usedNames.has(candidateName)) continue;
+    const kp = knownPeople[cand.kIdx];
+    const candidateName = kp.name.trim().toLowerCase();
+
+    if (existingNameLower.has(candidateName)) {
+      const holderIdx = manualNameToIdx.get(candidateName);
+      if (holderIdx !== undefined) {
+        const holder = clusters[holderIdx];
+        const holderSim =
+          holder.centroid?.length === kp.embedding.length
+            ? cosineSimilarity(holder.centroid, kp.embedding)
+            : -1;
+        // Reassign only when the new cluster is a substantially stronger match (> +0.08) than the existing holder
+        // and the holder is clearly NOT a strong match (< 0.45) to that remembered person.
+        if (cand.sim > holderSim + 0.08 && holderSim < 0.45) {
+          usedClusters.add(cand.cIdx);
+          usedKnown.add(cand.kIdx);
+          promotedSwap.set(cand.cIdx, kp.name);
+          demotedToGeneric.add(holderIdx);
+        }
+      }
+      continue;
+    }
+
     usedClusters.add(cand.cIdx);
     usedKnown.add(cand.kIdx);
-    usedNames.add(candidateName);
-    assigned.set(cand.cIdx, knownPeople[cand.kIdx].name);
+    existingNameLower.add(candidateName);
+    assigned.set(cand.cIdx, kp.name);
   }
 
-  if (assigned.size === 0) return { clusters, matchedCount: 0 };
+  if (assigned.size === 0 && promotedSwap.size === 0) return { clusters, matchedCount: 0 };
+
+  let nextPersonNum = 1;
+  const takenLower = new Set<string>(
+    clusters.map((c, idx) => (demotedToGeneric.has(idx) ? '' : c.name.trim().toLowerCase()))
+  );
+  for (const v of assigned.values()) takenLower.add(v.trim().toLowerCase());
+  for (const v of promotedSwap.values()) takenLower.add(v.trim().toLowerCase());
+
+  const nextGenericName = () => {
+    while (takenLower.has(`person ${nextPersonNum}`)) nextPersonNum += 1;
+    const n = `Person ${nextPersonNum}`;
+    takenLower.add(n.toLowerCase());
+    nextPersonNum += 1;
+    return n;
+  };
 
   const next = clusters.map((c, idx) => {
+    const promoted = promotedSwap.get(idx);
+    if (promoted) return { ...c, name: promoted, is_named: true };
+    if (demotedToGeneric.has(idx)) {
+      return { ...c, name: nextGenericName(), is_named: false };
+    }
     const matchedName = assigned.get(idx);
     return matchedName ? { ...c, name: matchedName, is_named: true } : c;
   });
-  return { clusters: next, matchedCount: assigned.size };
+  return { clusters: next, matchedCount: assigned.size + promotedSwap.size };
 }

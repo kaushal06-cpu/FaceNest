@@ -377,29 +377,39 @@ test('computeWorkerAndThreadPlan strictly keeps workers x threads below hardware
   assert.equal(noCoi.workers, 4);
 });
 
-test('shouldRunDetailedPass skips 640px only for 1-3 clear large faces', async () => {
+test('shouldRunDetailedPass skips 640px only for 1 large clear plausible face', async () => {
   const { shouldRunDetailedPass } = await import('../utils/scrfdMath');
-  const face = (x1: number, y1: number, x2: number, y2: number, score: number) => ({
-    bbox: [x1, y1, x2, y2] as [number, number, number, number],
-    score,
-    landmarks5: [] as Array<[number, number]>,
-  });
+  const plausibleFace = (x1: number, y1: number, x2: number, y2: number, score: number) => {
+    const w = x2 - x1;
+    const h = y2 - y1;
+    return {
+      bbox: [x1, y1, x2, y2] as [number, number, number, number],
+      score,
+      landmarks5: [
+        [x1 + w * 0.3, y1 + h * 0.38],
+        [x1 + w * 0.7, y1 + h * 0.38],
+        [x1 + w * 0.5, y1 + h * 0.58],
+        [x1 + w * 0.34, y1 + h * 0.78],
+        [x1 + w * 0.66, y1 + h * 0.78],
+      ] as Array<[number, number]>,
+    };
+  };
   // 0 faces -> must escalate to 640px
   assert.equal(shouldRunDetailedPass([], 960, 720), true);
-  // 1 clear large face -> skip 640px
-  assert.equal(shouldRunDetailedPass([face(200, 100, 420, 360, 0.88)], 960, 720), false);
-  // Small face -> escalate to 640px
-  assert.equal(shouldRunDetailedPass([face(200, 100, 250, 160, 0.88)], 960, 720), true);
+  // 1 large clear plausible face (>= 12% of photo area) -> skip 640px
+  assert.equal(shouldRunDetailedPass([plausibleFace(200, 100, 560, 520, 0.88)], 960, 720), false);
+  // 1 implausible detection (missing landmarks) -> must escalate to 640px
+  assert.equal(shouldRunDetailedPass([{ bbox: [200, 100, 560, 520], score: 0.88, landmarks5: [] }], 960, 720), true);
+  // 1 medium face occupying < 12% of photo area -> escalate so nearby people aren't missed
+  assert.equal(shouldRunDetailedPass([plausibleFace(200, 100, 420, 360, 0.88)], 960, 720), true);
   // Borderline score -> escalate to 640px
-  assert.equal(shouldRunDetailedPass([face(200, 100, 420, 360, 0.52)], 960, 720), true);
-  // 4+ faces (group photo) -> escalate to 640px
+  assert.equal(shouldRunDetailedPass([plausibleFace(200, 100, 560, 520, 0.52)], 960, 720), true);
+  // 2+ faces (group photo) -> always escalate to 640px
   assert.equal(
     shouldRunDetailedPass(
       [
-        face(10, 10, 180, 200, 0.9),
-        face(200, 10, 370, 200, 0.9),
-        face(400, 10, 570, 200, 0.9),
-        face(600, 10, 770, 200, 0.9),
+        plausibleFace(100, 100, 420, 480, 0.9),
+        plausibleFace(480, 100, 800, 480, 0.9),
       ],
       960,
       720
@@ -743,23 +753,24 @@ test('resolveScanSettings handles all 16 combinations of scan toggles consistent
   }
 });
 
-test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People', async () => {
+test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People on v5', async () => {
   const { sharedFaceCacheKey, getCandidateCacheKeys } = await import('../utils/browserFaceClient');
   const hash = 'abc123def456';
   const sortKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
   const findKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
   assert.equal(sortKey, findKey);
-  assert.ok(sortKey.endsWith(':v4'));
+  assert.ok(sortKey.endsWith(':v5'));
 
   const cands = getCandidateCacheKeys(hash, 480, 'mbf', false);
   assert.equal(cands[0], sharedFaceCacheKey(hash, 480, 'mbf', false));
   assert.ok(cands.includes(sharedFaceCacheKey(hash, 640, 'mbf', false)), 'Should reuse higher-res 640px Sort scan in 480px Find People');
   assert.ok(cands.includes(sharedFaceCacheKey(hash, 480, 'mbf', true)), 'Non-crowd scan should reuse higher-recall crowd scan');
+  assert.ok(cands.includes(`${hash}:480:mbf:std:v4`), 'Should still read non-empty v4 entries');
   assert.ok(cands.includes(`${hash}:480:mbf:std:cpu3`), 'Should still read legacy Sort cache');
   assert.ok(cands.includes(`${hash}:480:mbf:std:fp1`), 'Should still read legacy Find People cache');
 
   const crowdCands = getCandidateCacheKeys(hash, 640, 'mbf', true);
-  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v4`), 'Crowd mode must not silently reuse lower-recall standard scan');
+  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v5`), 'Crowd mode must not silently reuse lower-recall standard scan');
 });
 
 test('matchResumedItems skips finished items after reload by id, relPath, or name', async () => {
@@ -786,30 +797,34 @@ test('matchResumedItems skips finished items after reload by id, relPath, or nam
   assert.equal(res.matchedCompletedIds.size, 3);
 });
 
-test('shouldTrustCachedFaceEntry blocks empty results from legacy or lower-resolution cache keys', async () => {
+test('shouldTrustCachedFaceEntry never trusts empty [] from v4, legacy, unverified v5, or lower-res keys', async () => {
   const { sharedFaceCacheKey, shouldTrustCachedFaceEntry } = await import('../utils/browserFaceClient');
   const hash = 'deadbeef01';
   const req640 = sharedFaceCacheKey(hash, 640, 'mbf', false);
   const req480 = sharedFaceCacheKey(hash, 480, 'mbf', false);
   const validFace = [{ det_score: 0.92, embedding: [0.6, 0.8] }];
 
-  // Empty [] from exact key is trusted
-  assert.equal(shouldTrustCachedFaceEntry(req640, req640, []), true);
-  // Empty [] from legacy keys must NEVER be trusted
-  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:cpu3`, []), false);
-  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:fp1`, []), false);
+  // Empty [] from unverified v5 key must NEVER be trusted
+  assert.equal(shouldTrustCachedFaceEntry(req640, req640, [], false), false);
+  // Empty [] from verified v5 exact key IS trusted
+  assert.equal(shouldTrustCachedFaceEntry(req640, req640, [], true), true);
+  // Empty [] from legacy or v4 keys must NEVER be trusted even if flag is true
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:v4`, [], true), false);
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:cpu3`, [], true), false);
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:fp1`, [], true), false);
   // Empty [] from lower-resolution pass (320 or 480 for 640) must NEVER be trusted
-  assert.equal(shouldTrustCachedFaceEntry(req640, sharedFaceCacheKey(hash, 320, 'mbf', false), []), false);
-  assert.equal(shouldTrustCachedFaceEntry(req640, req480, []), false);
-  // Empty [] from higher-res or crowd v4 pass IS safe
-  assert.equal(shouldTrustCachedFaceEntry(req480, req640, []), true);
-  assert.equal(shouldTrustCachedFaceEntry(req640, sharedFaceCacheKey(hash, 640, 'mbf', true), []), true);
+  assert.equal(shouldTrustCachedFaceEntry(req640, sharedFaceCacheKey(hash, 320, 'mbf', false), [], true), false);
+  assert.equal(shouldTrustCachedFaceEntry(req640, req480, [], true), false);
+  // Empty [] from verified higher-res or crowd v5 pass IS safe
+  assert.equal(shouldTrustCachedFaceEntry(req480, req640, [], true), true);
+  assert.equal(shouldTrustCachedFaceEntry(req640, sharedFaceCacheKey(hash, 640, 'mbf', true), [], true), true);
   // Crowd mode must not accept empty result from standard mode
-  assert.equal(shouldTrustCachedFaceEntry(sharedFaceCacheKey(hash, 640, 'mbf', true), req640, []), false);
-  // Valid non-empty face hit can still be reused from legacy or other keys
-  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:cpu3`, validFace), true);
+  assert.equal(shouldTrustCachedFaceEntry(sharedFaceCacheKey(hash, 640, 'mbf', true), req640, [], true), false);
+  // Valid non-empty face hit can still be reused from v4 or legacy keys
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:v4`, validFace, false), true);
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:cpu3`, validFace, false), true);
   // Invalid embeddings are always rejected
-  assert.equal(shouldTrustCachedFaceEntry(req640, req640, [{ det_score: 0.9, embedding: [0, 0] }]), false);
+  assert.equal(shouldTrustCachedFaceEntry(req640, req640, [{ det_score: 0.9, embedding: [0, 0] }], true), false);
 });
 
 test('splitFaceToNewCluster assigns the smallest unused consecutive Person N label', () => {
@@ -986,3 +1001,94 @@ test('moveAllFlaggedFaces exposes blockedMoves and forceMoveFaceIntoCluster allo
   assert.ok(c1?.face_ids.includes('f_live'));
   assert.ok(c1?.face_ids.includes('f_print'));
 });
+
+test('isSupportedImage accepts .jfif and .jpe extensions', () => {
+  assert.equal(isSupportedImage('portrait.jfif'), true);
+  assert.equal(isSupportedImage('PORTRAIT.JFIF'), true);
+  assert.equal(isSupportedImage('family.jpe'), true);
+  assert.equal(isSupportedImage('family.JPE'), true);
+});
+
+test('clusterByAverageLink promotes clear solo portrait at 0.54, attaches unambiguous 0.46 match, and populates review_reasons', async () => {
+  const { clusterByAverageLink } = await import('./facenestEngine');
+  const faces: EngineFaceObservation[] = [
+    { face_id: 'anchor', photo_path: '/a.jpg', bbox: [0, 0, 120, 120], det_score: 0.92, blur_score: 160, face_size_px: 120, embedding: basis(0) },
+    // Strong unambiguous match with det_score 0.46 (< 0.50) must join existing person
+    { face_id: 'low_match', photo_path: '/m.jpg', bbox: [0, 0, 90, 90], det_score: 0.46, blur_score: 80, face_size_px: 90, embedding: basis(0) },
+    // Clear solo portrait with det_score 0.54 (old printed portrait) must become a Person folder
+    { face_id: 'solo_print', photo_path: '/print.jpg', bbox: [0, 0, 110, 110], det_score: 0.54, blur_score: 65, face_size_px: 110, embedding: basis(1) },
+    // Unmatched low-score small blurry face must go to Review with structured reasons
+    { face_id: 'rv_face', photo_path: '/rv.jpg', bbox: [0, 0, 30, 30], det_score: 0.44, blur_score: 10, face_size_px: 30, embedding: basis(2) },
+  ];
+  const res = clusterByAverageLink(faces, 0.34, 0.52, 15.0, 36.0);
+  const anchorCluster = res.clusters.find((c) => c.face_ids.includes('anchor'));
+  const soloCluster = res.clusters.find((c) => c.face_ids.includes('solo_print'));
+  assert.ok(anchorCluster?.face_ids.includes('low_match'), 'Strong unambiguous 0.46 match should join existing person');
+  assert.ok(soloCluster, 'Clear solo portrait at det_score 0.54 should become a Person folder');
+  const rv = res.review.find((f) => f.face_id === 'rv_face');
+  assert.ok(rv, 'Low-score tiny blurry unmatched face should stay in Review');
+  assert.ok(rv.review_reasons?.includes('low_score'));
+  assert.ok(rv.review_reasons?.includes('blur'));
+  assert.ok(rv.review_reasons?.includes('small'));
+});
+
+test('hasSamePhotoViolation stays false across autoMergeConfidentSplits even with 1 shared photo', async () => {
+  const { autoMergeConfidentSplits, hasSamePhotoViolation } = await import('./facenestEngine');
+  const norm = (v: number[]) => {
+    const n = Math.hypot(...v);
+    return v.map((x) => x / n);
+  };
+  const allFaces: EngineFaceObservation[] = [
+    { face_id: 'a1', photo_path: '/p1.jpg', bbox: [0, 0, 120, 120], det_score: 0.95, blur_score: 180, face_size_px: 120, embedding: norm([1, 0, 0, 0]) },
+    { face_id: 'a2', photo_path: '/p2.jpg', bbox: [0, 0, 120, 120], det_score: 0.95, blur_score: 180, face_size_px: 120, embedding: norm([0.99, 0.1, 0, 0]) },
+    { face_id: 'b1', photo_path: '/p1.jpg', bbox: [180, 0, 300, 120], det_score: 0.95, blur_score: 180, face_size_px: 120, embedding: norm([0.99, 0.08, 0, 0]) },
+    { face_id: 'b2', photo_path: '/p3.jpg', bbox: [0, 0, 120, 120], det_score: 0.95, blur_score: 180, face_size_px: 120, embedding: norm([0.98, 0.14, 0, 0]) },
+  ];
+  const merged = autoMergeConfidentSplits(
+    [
+      { cluster_id: 'c1', name: 'Person 1', is_named: false, face_ids: ['a1', 'a2'], centroid: norm([0.995, 0.05, 0, 0]) },
+      { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['b1', 'b2'], centroid: norm([0.985, 0.11, 0, 0]) },
+    ],
+    allFaces,
+    0.34
+  );
+  assert.equal(merged.mergedCount, 0, 'Must never merge clusters that share even 1 photo');
+  assert.equal(hasSamePhotoViolation(merged.clusters, allFaces), false);
+});
+
+test('separateOthersFromClusters keeps clear main subject in a 2-face photo as a Person', async () => {
+  const { separateOthersFromClusters } = await import('./facenestEngine');
+  const allFaces: EngineFaceObservation[] = [
+    { face_id: 'main', photo_path: '/two.jpg', bbox: [0, 0, 160, 160], det_score: 0.94, blur_score: 150, face_size_px: 160, embedding: basis(0) },
+    { face_id: 'bg', photo_path: '/two.jpg', bbox: [220, 0, 290, 70], det_score: 0.85, blur_score: 90, face_size_px: 70, embedding: basis(1) },
+  ];
+  const out = separateOthersFromClusters(
+    [
+      { cluster_id: 'c1', name: 'Person 1', is_named: false, face_ids: ['main'], centroid: basis(0) },
+      { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['bg'], centroid: basis(1) },
+    ],
+    allFaces
+  );
+  assert.ok(out.clusters.some((c) => c.face_ids.includes('main')), 'Clear main subject must stay a Person');
+  assert.ok(out.others.some((f) => f.face_id === 'bg'), 'Small secondary face should move to Others');
+});
+
+test('applyKnownPeopleNames lets a much better-matching cluster reclaim a weakly held remembered name', async () => {
+  const { applyKnownPeopleNames } = await import('../utils/knownPeople');
+  const known = [
+    { id: 'k1', name: 'Riya', embedding: [1, 0, 0, 0], sampleCount: 3, updatedAt: 1 },
+  ];
+  const clusters = [
+    // Weakly matched cluster already holding "Riya" (sim = 0.35 < 0.45)
+    { cluster_id: 'c_weak', name: 'Riya', is_named: true, face_ids: ['f1'], centroid: [0.35, 0.936, 0, 0] },
+    // Much stronger unnamed match for "Riya" (sim = 0.95)
+    { cluster_id: 'c_strong', name: 'Person 2', is_named: false, face_ids: ['f2'], centroid: [0.95, 0.312, 0, 0] },
+  ];
+  const { clusters: mapped, matchedCount } = applyKnownPeopleNames(clusters, known, 0.52);
+  assert.equal(matchedCount, 1);
+  assert.equal(mapped.find((c) => c.cluster_id === 'c_strong')?.name, 'Riya');
+  assert.equal(mapped.find((c) => c.cluster_id === 'c_weak')?.is_named, false);
+  const names = mapped.map((c) => c.name.toLowerCase());
+  assert.equal(new Set(names).size, names.length, 'No duplicate names allowed');
+});
+

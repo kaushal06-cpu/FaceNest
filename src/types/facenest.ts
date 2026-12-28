@@ -1,10 +1,17 @@
-export type SupportedExt = 'jpg' | 'jpeg' | 'png' | 'webp' | 'heic' | 'heif';
+export type SupportedExt = 'jpg' | 'jpeg' | 'jpe' | 'jfif' | 'png' | 'webp' | 'heic' | 'heif';
 
 export type ThemeMode = 'light' | 'dark';
 
 export type LogoVariant = 'woven' | 'brush' | 'etched';
 
 export type AppTab = 'sort' | 'find' | 'video' | 'studio' | 'history' | 'extras';
+
+export type ReviewReasonCode =
+  | 'low_score'
+  | 'blur'
+  | 'small'
+  | 'side_angle'
+  | 'ambiguous';
 
 export interface EngineFaceObservation {
   face_id: string;
@@ -17,6 +24,7 @@ export interface EngineFaceObservation {
   face_size_px: number;
   embedding: number[];
   constraint_key?: string;
+  review_reasons?: ReviewReasonCode[];
 }
 
 export interface EnginePersonCluster {

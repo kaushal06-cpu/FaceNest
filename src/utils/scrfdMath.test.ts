@@ -19,6 +19,7 @@ import {
   formatDuration,
   generateCrowdTiles,
   groupUnreadableFiles,
+  hasSyntheticNonHumanFaceTint,
   hydrateClusterPhotoPaths,
   invertAffine2x3,
   isPlausibleHumanFaceDetection,
@@ -898,8 +899,61 @@ test('rotateRgbaQuarterTurn and remapRotatedDetectionToOriginal preserve exact p
     }
   }
 });
+test('hasSyntheticNonHumanFaceTint rejects painted idols and bright orange fur without rejecting real skin, sepia, or grayscale', () => {
+  const mkSolid = (r: number, g: number, b: number) => {
+    const out = new Uint8ClampedArray(64 * 64 * 4);
+    for (let i = 0; i < 64 * 64; i++) {
+      out[i * 4] = r;
+      out[i * 4 + 1] = g;
+      out[i * 4 + 2] = b;
+      out[i * 4 + 3] = 255;
+    }
+    return out;
+  };
+  // Saturated blue painted idol & vivid green/purple deity tint -> rejected
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(25, 110, 235), 64, 64), true);
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(30, 195, 70), 64, 64), true);
+  // Vivid orange/amber lion fur -> rejected
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(235, 150, 25), 64, 64), true);
+  // Real Indian skin tones (warm brown, medium tan, light wheatish), grayscale, sepia/faded print -> accepted
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(140, 95, 68), 64, 64), false);
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(196, 146, 112), 64, 64), false);
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(224, 186, 156), 64, 64), false);
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(128, 128, 128), 64, 64), false);
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(172, 150, 120), 64, 64), false);
+});
 
+test('isPlausibleHumanFaceDetection accepts upright sideways child profile (0.47) and rejects wide lion snout', () => {
+  const childSideProfile: ScrfdDetection = {
+    bbox: [50, 40, 140, 190], // aspect 0.60
+    score: 0.47,
+    landmarks5: [
+      [110, 96],
+      [119, 98],
+      [126, 122],
+      [108, 146],
+      [114, 147],
+    ],
+  };
+  assert.equal(isPlausibleHumanFaceDetection(childSideProfile, 0.42), true);
 
+  const wideLionSnout: ScrfdDetection = {
+    bbox: [100, 100, 240, 220], // aspect 1.17
+    score: 0.78,
+    landmarks5: [
+      [148, 140],
+      [192, 140], // eyeDist = 44
+      [170, 186], // nose far below eyes
+      [130, 198],
+      [210, 198], // mouthWidth = 80 > eyeDist * 1.48
+    ],
+  };
+  assert.equal(isPlausibleHumanFaceDetection(wideLionSnout, 0.42), false);
+});
 
-
-
+test('classifyUploadedFiles accepts .jfif and .jpe image extensions', () => {
+  const mk = (name: string, type = '') => new File([new Uint8Array(32)], name, { type });
+  const stats = classifyUploadedFiles([mk('portrait.jfif'), mk('family.JPE'), mk('notes.txt', 'text/plain')]);
+  assert.equal(stats.images.count, 2);
+  assert.equal(stats.unsupported.count, 1);
+});

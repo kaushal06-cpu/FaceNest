@@ -404,7 +404,7 @@ export function FindBlurPanel({
       <input
         ref={photosInputRef}
         type="file"
-        accept="image/*,.zip,application/zip"
+        accept="image/*,.jfif,.jpe,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose photos or ZIP to check for blur"

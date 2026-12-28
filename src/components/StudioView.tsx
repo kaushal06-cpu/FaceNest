@@ -1042,7 +1042,7 @@ export function StudioView({
       <input
         ref={photosInputRef}
         type="file"
-        accept="image/*,.zip,application/zip"
+        accept="image/*,.jfif,.jpe,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose slideshow photos input"

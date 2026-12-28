@@ -1,11 +1,13 @@
 /// <reference lib="webworker" />
 import * as ort from 'onnxruntime-web';
 import { computeLaplacianVariance } from '../engine/facenestEngine';
+import type { EngineFaceObservation } from '../types/facenest';
 import {
   compareDetectorOutputTensors,
   compareProviderOutputs,
   decodeScrfdStrides,
   generateCrowdTiles,
+  hasSyntheticNonHumanFaceTint,
   isPlausibleHumanFaceDetection,
   isValidFaceCacheEntry,
   l2NormalizeFloat32,
@@ -1072,30 +1074,46 @@ self.onmessage = async (event: MessageEvent) => {
         let padOffX = 0;
         let padOffY = 0;
         let appliedRotation: QuarterTurnDegrees | 0 = 0;
-        if (dets.length === 0 && msg.retryCloseup) {
+        let ranPaddedRetry = false;
+        let ranRot270Retry = false;
+        let ranRot90Retry = false;
+        let ranCrowdTilePass = shouldTile;
+
+        const minHumanScore = msg.crowdMode
+          ? Math.max(0.30, Math.min(scoreThresh, 0.36))
+          : Math.max(0.42, Math.min(scoreThresh, 0.48));
+        const minFacePx = msg.crowdMode ? 12 : 18;
+
+        // Treat raw detections that fail plausibility as absent so retries still run.
+        let plausibleDets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
+
+        if (plausibleDets.length === 0 && msg.retryCloseup) {
+          ranPaddedRetry = true;
           const p = padRgbaImage(rgba, msg.width, msg.height, 0.5);
-          const retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
+          const retryDets = (await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh)).filter(
+            (d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx)
+          );
           if (retryDets.length > 0) {
             workRgba = p.padded;
             workW = p.width;
             workH = p.height;
             padOffX = p.offX;
             padOffY = p.offY;
-            dets = retryDets;
+            plausibleDets = retryDets;
           } else {
             // Sideways fallback (e.g. phone videos rotated 90° mid-clip):
-            // keep workRgba rotated so ArcFace alignment sees upright faces, then
-            // remap final boxes/landmarks back to original image coordinates.
+            ranRot270Retry = true;
             const rot270 = rotateRgbaQuarterTurn(rgba, msg.width, msg.height, 270);
             const dets270 = (await detectOnRgba(rot270.rgba, rot270.width, rot270.height, inputSize, scoreThresh)).filter(
-              (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
+              (d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx)
             );
             // Skip the second 90° pass when 270° already found clear human faces.
             const rot270Clear = dets270.length > 0 && dets270.every((d) => d.score >= 0.72);
+            ranRot90Retry = !rot270Clear;
             const rot90 = rot270Clear ? null : rotateRgbaQuarterTurn(rgba, msg.width, msg.height, 90);
             const dets90 = rot90
               ? (await detectOnRgba(rot90.rgba, rot90.width, rot90.height, inputSize, scoreThresh)).filter(
-                  (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
+                  (d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx)
                 )
               : [];
             if (dets270.length >= dets90.length && dets270.length > 0) {
@@ -1103,33 +1121,54 @@ self.onmessage = async (event: MessageEvent) => {
               workW = rot270.width;
               workH = rot270.height;
               appliedRotation = 270;
-              dets = dets270;
+              plausibleDets = dets270;
             } else if (rot90 && dets90.length > 0) {
               workRgba = rot90.rgba;
               workW = rot90.width;
               workH = rot90.height;
               appliedRotation = 90;
-              dets = dets90;
+              plausibleDets = dets90;
             }
           }
         }
 
-        const minHumanScore = msg.crowdMode
-          ? Math.max(0.30, Math.min(scoreThresh, 0.36))
-          : Math.max(0.45, Math.min(scoreThresh, 0.5));
-        const minFacePx = msg.crowdMode ? 12 : 18;
-        dets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
+        // Before accepting a zero-face result for caching, also run a crowd tile pass on larger images.
+        if (plausibleDets.length === 0 && !ranCrowdTilePass && Math.max(msg.width, msg.height) >= 700 && msg.retryCloseup) {
+          ranCrowdTilePass = true;
+          const tiled = await detectCrowdTiled(rgba, msg.width, msg.height, inputSize, scoreThresh, dets);
+          const tiledPlausible = tiled.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
+          if (tiledPlausible.length > 0) {
+            workRgba = rgba;
+            workW = msg.width;
+            workH = msg.height;
+            padOffX = 0;
+            padOffY = 0;
+            appliedRotation = 0;
+            plausibleDets = tiledPlausible;
+          }
+        }
+
+        dets = plausibleDets;
 
         if (!recSession) throw new Error('Recognition session not initialized.');
         const recInputName = recSession.inputNames[0];
         const recOutputName = recSession.outputNames[0];
 
         const alignedList: Array<{ det: ScrfdDetection; aligned: Uint8ClampedArray; blurScore: number }> =
-          dets.map((det) => {
-            const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
-            const blurScore = computeLaplacianVariance(aligned, 112, 112);
-            return { det, aligned, blurScore };
-          });
+          dets
+            .map((det) => {
+              const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
+              const blurScore = computeLaplacianVariance(aligned, 112, 112);
+              return { det, aligned, blurScore };
+            })
+            .filter((entry) => !hasSyntheticNonHumanFaceTint(entry.aligned, 112, 112));
+
+        const zeroFaceVerified =
+          alignedList.length === 0 &&
+          ranPaddedRetry &&
+          ranRot270Retry &&
+          ranRot90Retry &&
+          (ranCrowdTilePass || Math.max(msg.width, msg.height) < 700);
 
         const embeddings: number[][] = new Array(alignedList.length);
         const useFlipTTA = msg.retryCloseup !== false || msg.speedProfile === 'responsive';
@@ -1265,12 +1304,15 @@ self.onmessage = async (event: MessageEvent) => {
         if (!isValidFaceCacheEntry(faces)) {
           throw new Error('Face recognition produced invalid embedding values.');
         }
-        return faces;
+        return { faces, zeroFaceVerified };
       };
 
-      let faces;
+      let analysis: {
+        faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
+        zeroFaceVerified: boolean;
+      };
       try {
-        faces = await runFullPhotoAnalysis();
+        analysis = await runFullPhotoAnalysis();
       } catch (err) {
         if (
           activeProvider === 'WebGPU' &&
@@ -1286,7 +1328,7 @@ self.onmessage = async (event: MessageEvent) => {
             gpuReason: activeGpuReason,
           };
           gpuRecovered = true;
-          faces = await runFullPhotoAnalysis();
+          analysis = await runFullPhotoAnalysis();
         } else {
           throw err;
         }
@@ -1303,7 +1345,8 @@ self.onmessage = async (event: MessageEvent) => {
         gpuRecovered,
         numThreads: info.numThreads,
         crossOriginIsolated: info.crossOriginIsolated,
-        faces,
+        faces: analysis.faces,
+        zeroFaceVerified: analysis.zeroFaceVerified,
         elapsedMs: Math.round(performance.now() - t0),
       });
     }

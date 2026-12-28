@@ -107,6 +107,8 @@ export function guessMimeType(fileName: string): string {
   switch (ext) {
     case 'jpg':
     case 'jpeg':
+    case 'jpe':
+    case 'jfif':
       return 'image/jpeg';
     case 'png':
       return 'image/png';
@@ -154,7 +156,7 @@ export type ZipAllowedCategory = 'images' | 'pdfs' | 'videos' | 'audio';
 
 export function isExtensionAllowed(fileName: string, allowed: ReadonlySet<ZipAllowedCategory>): boolean {
   const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
-  if (allowed.has('images') && /^(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/.test(ext)) return true;
+  if (allowed.has('images') && /^(jpe?g|jpe|jfif|png|webp|gif|bmp|heic|heif|avif)$/.test(ext)) return true;
   if (allowed.has('pdfs') && ext === 'pdf') return true;
   if (allowed.has('videos') && /^(mp4|m4v|mov|webm|3gp|mkv)$/.test(ext)) return true;
   if (allowed.has('audio') && /^(mp3|wav|m4a|aac|ogg|flac)$/.test(ext)) return true;

@@ -811,7 +811,8 @@ export function SortView({
 
   const runSortWithOptionalResume = async (
     checkpoint: SortCheckpointState | null,
-    forceFreshEngine = false
+    forceFreshEngine = false,
+    ignoreCache = false
   ) => {
     if (checkedItems.length === 0) {
       if (checkpoint) {
@@ -911,6 +912,7 @@ export function SortView({
         keepLocalCopy,
         resumeCheckpoint: checkpoint,
         forceFreshEngine,
+        ignoreCache,
         onPartialResult: (partial) => {
           setPartialRun(partial);
         },
@@ -1143,6 +1145,15 @@ export function SortView({
     if (!activeCluster || !renameDraft.trim()) return;
     const trimmed = renameDraft.trim();
     if (activeBrowserRun) {
+      const duplicate = activeBrowserRun.result.clusters.find(
+        (c) => c.cluster_id !== activeCluster.cluster_id && c.name.trim().toLowerCase() === trimmed.toLowerCase()
+      );
+      if (duplicate) {
+        setError(
+          `Another group is already named "${duplicate.name}". Use Merge to combine them, or pick a different name.`
+        );
+        return;
+      }
       if (activeCluster.centroid?.length) {
         const updatedKnown = rememberKnownPerson(trimmed, activeCluster.centroid, activeCluster.face_ids.length);
         setKnownPeople(updatedKnown);
@@ -1156,17 +1167,10 @@ export function SortView({
           embedding: activeCluster.centroid,
         });
       }
-      const duplicate = activeBrowserRun.result.clusters.find(
-        (c) => c.cluster_id !== activeCluster.cluster_id && c.name.trim().toLowerCase() === trimmed.toLowerCase()
-      );
       const next = renameEngineCluster(activeBrowserRun.result, activeCluster.cluster_id, trimmed);
       applyBrowserMutation(`Rename to ${trimmed}`, next);
       setRenameDraft(trimmed);
-      setNotice(
-        duplicate
-          ? `Renamed to "${trimmed}". Another group already has this name — use Merge to combine them if they are the same person.`
-          : `Renamed to "${trimmed}" and remembered for future sorts.`
-      );
+      setNotice(`Renamed to "${trimmed}" and remembered for future sorts.`);
     } else if (activeRunId && health?.ok) {
       try {
         const res = await backendApi.renameCluster(activeRunId, activeCluster.cluster_id, trimmed);
@@ -1619,8 +1623,20 @@ export function SortView({
     if (activeBrowserRun && activeResult) {
       const entries: Array<{ name: string; data: Uint8Array }> = [];
       let usedThumbOnly = false;
+      const usedFolders = new Set<string>();
+      const claimFolder = (folder: string): string => {
+        const base = sanitizeFolderName(folder);
+        let candidate = base;
+        let idx = 2;
+        while (usedFolders.has(candidate.toLowerCase())) {
+          candidate = `${base} (${idx})`;
+          idx++;
+        }
+        usedFolders.add(candidate.toLowerCase());
+        return candidate;
+      };
       const addFromList = async (folder: string, ids: string[]) => {
-        const clean = sanitizeFolderName(folder);
+        const clean = claimFolder(folder);
         const used = new Set<string>();
         for (const pid of ids) {
           if (only instanceof Set && !only.has(pid)) continue;
@@ -1841,7 +1857,7 @@ export function SortView({
       <input
         ref={photosInputRef}
         type="file"
-        accept="image/*,application/pdf,.zip,application/zip"
+        accept="image/*,.jfif,.jpe,application/pdf,.zip,application/zip"
         multiple
         className="sr-only"
         aria-label="Choose photos input"
@@ -2954,6 +2970,29 @@ export function SortView({
                 {lastRunModeSummary ??
                   `Speed: ${fastMode ? 'Fast' : speedProfile} · Retry close-up: ${retryCloseup ? 'On' : 'Off'} · Crowd tiles: ${crowdMode ? 'On' : 'Off'} · Graphics: ${activeResult.provider || 'WASM'}`}
               </p>
+              {activeBrowserRun &&
+                activeResult.total_images_scanned > activeResult.unreadable_files.length &&
+                activeResult.clusters.length === 0 &&
+                activeResult.review_faces.length === 0 &&
+                (activeResult.others_faces?.length ?? 0) === 0 && (
+                  <div className="mt-3 p-3 border border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs space-y-2 max-w-xl">
+                    <p className="font-medium text-[var(--fn-ink)] flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-[var(--fn-accent)] shrink-0" />
+                      No faces were found in any of the {activeResult.total_images_scanned - activeResult.unreadable_files.length} decoded photo(s).
+                    </p>
+                    <p className="text-[var(--fn-muted)] leading-relaxed">
+                      If these photos contain real people, an older saved scan may have cached an empty result. Rescan fresh without using saved faces.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={isWorking}
+                      onClick={() => void runSortWithOptionalResume(null, true, true)}
+                      className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer disabled:opacity-40"
+                    >
+                      Rescan ignoring saved faces
+                    </button>
+                  </div>
+                )}
             </div>
 
             <div className="flex flex-col items-start lg:items-end gap-2.5">
