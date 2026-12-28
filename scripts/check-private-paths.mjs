@@ -23,6 +23,7 @@ const FORBIDDEN_DIRS = new Set([
   'test-uploads',
   'user_uploads',
   'user-uploads',
+  '.facenest-test-data',
 ]);
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'dev-dist', 'coverage']);

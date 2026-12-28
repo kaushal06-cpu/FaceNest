@@ -22,3 +22,11 @@ public/assets/aistudio/
 **/user_uploads/
 **/user-uploads/
 test-data/
+.facenest-test-data/
+
+# Prevent committing Android signing secrets
+key.properties
+*.jks
+*.keystore
+
+.facenest-test-data/
