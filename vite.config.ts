@@ -86,76 +86,111 @@ export default defineConfig(() => {
         },
       }),
       // Serve local onnxruntime-web worker scripts (.mjs/.wasm) and ONNX models directly in dev
-      // AND preview with explicit binary MIME types and real 404s (never SPA index.html fallback).
+      // AND preview with explicit binary MIME types, COOP/COEP/CORP headers, Range/HEAD support,
+      // and real 404s (never SPA index.html fallback).
       {
         name: 'facenest-serve-ort-assets',
         configureServer(server) {
           const publicRoot = path.resolve(__dirname, 'public');
-          const serveOrt = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => {
-            const clean = (req.url ?? '').split('?')[0];
-            if (!/^\/[a-zA-Z0-9._-]+\.(mjs|wasm)$/.test(clean)) return next();
-            const filePath = path.resolve(publicRoot, 'ort', clean.slice(1));
-            if (!fs.existsSync(filePath)) {
-              res.statusCode = 404;
-              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-              res.end(`Missing ORT asset: /ort${clean}`);
+          const sendIsolation = process.env.VITE_COOP_COEP !== '0';
+          const sendBinaryAsset = (
+            req: http.IncomingMessage,
+            res: http.ServerResponse,
+            filePath: string,
+            contentType: string
+          ) => {
+            const stat = fs.statSync(filePath);
+            res.setHeader('Content-Type', contentType);
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            res.setHeader('Accept-Ranges', 'bytes');
+            if (sendIsolation) {
+              res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+              res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+              res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+            }
+            if (req.method === 'HEAD') {
+              res.setHeader('Content-Length', String(stat.size));
+              res.end();
               return;
             }
-            const stat = fs.statSync(filePath);
-            res.setHeader(
-              'Content-Type',
-              clean.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
-            );
-            res.setHeader('Content-Length', String(stat.size));
-            res.setHeader('Cache-Control', 'public, max-age=3600');
-            fs.createReadStream(filePath).pipe(res);
+            const rangeHeader = req.headers.range;
+            let start = 0;
+            let end = stat.size - 1;
+            if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+              const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+              if (match) {
+                const reqStart = match[1] ? Number(match[1]) : 0;
+                const reqEnd = match[2] ? Math.min(stat.size - 1, Number(match[2])) : stat.size - 1;
+                if (
+                  !Number.isFinite(reqStart) ||
+                  !Number.isFinite(reqEnd) ||
+                  reqStart > reqEnd ||
+                  reqStart >= stat.size
+                ) {
+                  res.statusCode = 416;
+                  res.setHeader('Content-Range', `bytes */${stat.size}`);
+                  res.end();
+                  return;
+                }
+                start = reqStart;
+                end = reqEnd;
+                res.statusCode = 206;
+                res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+              }
+            }
+            res.setHeader('Content-Length', String(end - start + 1));
+            const stream = fs.createReadStream(filePath, {start, end});
+            res.on('close', () => {
+              if (!stream.destroyed) stream.destroy();
+            });
+            stream.on('error', () => {
+              if (!res.headersSent) res.statusCode = 500;
+              res.end();
+            });
+            stream.pipe(res);
           };
-          const serveModels = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => {
+          const serveStaticBinary = (
+            folder: 'ort' | 'models' | 'ffmpeg',
+            allowRe: RegExp,
+            req: http.IncomingMessage,
+            res: http.ServerResponse,
+            next: () => void
+          ) => {
             const clean = (req.url ?? '').split('?')[0];
-            if (!/^\/[a-zA-Z0-9._/-]+$/.test(clean) || clean.includes('..')) return next();
-            if (!/\.(onnx|json|part\d+)$/i.test(clean)) return next();
-            const modelsRoot = path.resolve(publicRoot, 'models');
-            const filePath = path.resolve(modelsRoot, clean.slice(1));
-            if (!filePath.startsWith(modelsRoot + path.sep) || !fs.existsSync(filePath)) {
+            if (!allowRe.test(clean) || clean.includes('..')) return next();
+            const baseDir = path.resolve(publicRoot, folder);
+            const filePath = path.resolve(baseDir, clean.slice(1));
+            if (!filePath.startsWith(baseDir + path.sep) || !fs.existsSync(filePath)) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-              res.end(`Missing model asset: /models${clean}`);
+              if (sendIsolation) {
+                res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+              }
+              res.end(`Missing ${folder} asset: /${folder}${clean}`);
               return;
             }
-            const stat = fs.statSync(filePath);
-            res.setHeader(
-              'Content-Type',
-              clean.endsWith('.json') ? 'application/json; charset=utf-8' : 'application/octet-stream'
-            );
-            res.setHeader('Content-Length', String(stat.size));
-            res.setHeader('Cache-Control', 'public, max-age=3600');
-            fs.createReadStream(filePath).pipe(res);
+            const ct = clean.endsWith('.wasm')
+              ? 'application/wasm'
+              : clean.endsWith('.mjs') || clean.endsWith('.js')
+                ? 'text/javascript; charset=utf-8'
+                : clean.endsWith('.json')
+                  ? 'application/json; charset=utf-8'
+                  : 'application/octet-stream';
+            sendBinaryAsset(req, res, filePath, ct);
           };
-          const serveFfmpeg = (req: http.IncomingMessage, res: http.ServerResponse, next: () => void) => {
-            const clean = (req.url ?? '').split('?')[0];
-            if (!/^\/[a-zA-Z0-9._-]+\.(js|wasm)$/.test(clean)) return next();
-            const filePath = path.resolve(publicRoot, 'ffmpeg', clean.slice(1));
-            if (!fs.existsSync(filePath)) {
-              res.statusCode = 404;
-              res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-              res.end(`Missing FFmpeg asset: /ffmpeg${clean}`);
-              return;
-            }
-            const stat = fs.statSync(filePath);
-            res.setHeader(
-              'Content-Type',
-              clean.endsWith('.wasm') ? 'application/wasm' : 'text/javascript; charset=utf-8'
-            );
-            res.setHeader('Content-Length', String(stat.size));
-            res.setHeader('Cache-Control', 'public, max-age=3600');
-            fs.createReadStream(filePath).pipe(res);
-          };
-          server.middlewares.use('/ort', serveOrt);
-          server.middlewares.use('/models', serveModels);
-          server.middlewares.use('/ffmpeg', serveFfmpeg);
+          server.middlewares.use('/ort', (req, res, next) =>
+            serveStaticBinary('ort', /^\/[a-zA-Z0-9._-]+\.(mjs|wasm)$/, req, res, next)
+          );
+          server.middlewares.use('/models', (req, res, next) =>
+            serveStaticBinary('models', /\.(onnx|json|part\d+)$/i, req, res, next)
+          );
+          server.middlewares.use('/ffmpeg', (req, res, next) =>
+            serveStaticBinary('ffmpeg', /^\/[a-zA-Z0-9._-]+\.(js|wasm)$/, req, res, next)
+          );
         },
         configurePreviewServer(server) {
           const distRoot = path.resolve(__dirname, 'dist');
+          const sendIsolation = process.env.VITE_COOP_COEP !== '0';
           const serveStaticBinary = (
             folder: 'ort' | 'models' | 'ffmpeg',
             allowRe: RegExp,
@@ -170,6 +205,9 @@ export default defineConfig(() => {
             if (!filePath.startsWith(baseDir + path.sep) || !fs.existsSync(filePath)) {
               res.statusCode = 404;
               res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+              if (sendIsolation) {
+                res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+              }
               res.end(`Missing ${folder} asset: /${folder}${clean}`);
               return;
             }
@@ -182,9 +220,53 @@ export default defineConfig(() => {
                   ? 'application/json; charset=utf-8'
                   : 'application/octet-stream';
             res.setHeader('Content-Type', ct);
-            res.setHeader('Content-Length', String(stat.size));
             res.setHeader('Cache-Control', 'public, max-age=3600');
-            fs.createReadStream(filePath).pipe(res);
+            res.setHeader('Accept-Ranges', 'bytes');
+            if (sendIsolation) {
+              res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+              res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+              res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+            }
+            if (req.method === 'HEAD') {
+              res.setHeader('Content-Length', String(stat.size));
+              res.end();
+              return;
+            }
+            const rangeHeader = req.headers.range;
+            let start = 0;
+            let end = stat.size - 1;
+            if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+              const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+              if (match) {
+                const reqStart = match[1] ? Number(match[1]) : 0;
+                const reqEnd = match[2] ? Math.min(stat.size - 1, Number(match[2])) : stat.size - 1;
+                if (
+                  !Number.isFinite(reqStart) ||
+                  !Number.isFinite(reqEnd) ||
+                  reqStart > reqEnd ||
+                  reqStart >= stat.size
+                ) {
+                  res.statusCode = 416;
+                  res.setHeader('Content-Range', `bytes */${stat.size}`);
+                  res.end();
+                  return;
+                }
+                start = reqStart;
+                end = reqEnd;
+                res.statusCode = 206;
+                res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+              }
+            }
+            res.setHeader('Content-Length', String(end - start + 1));
+            const stream = fs.createReadStream(filePath, {start, end});
+            res.on('close', () => {
+              if (!stream.destroyed) stream.destroy();
+            });
+            stream.on('error', () => {
+              if (!res.headersSent) res.statusCode = 500;
+              res.end();
+            });
+            stream.pipe(res);
           };
           server.middlewares.use('/ort', (req, res, next) =>
             serveStaticBinary('ort', /^\/[a-zA-Z0-9._-]+\.(mjs|wasm)$/, req, res, next)

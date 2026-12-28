@@ -161,15 +161,23 @@ async function readHeadBytes(resp: Response, maxBytes = 64): Promise<Uint8Array>
 
 export async function isValidAssetResponse(
   urlOrPath: string,
-  resp: Response
+  resp: Response,
+  options?: { allowPartial?: boolean; consumeBody?: boolean }
 ): Promise<{ ok: boolean; reason?: string }> {
   const ct = (resp?.headers?.get('content-type') || '').toLowerCase();
+  const isPartial = Boolean(options?.allowPartial && resp?.status === 206);
+  const contentRange = resp?.headers?.get('content-range') || '';
+  const rangeTotalMatch = /\/(\d+)$/.exec(contentRange.trim());
   const lenHeader = resp?.headers?.get('content-length');
-  const parsedLen = lenHeader ? Number(lenHeader) : undefined;
+  const parsedLen = isPartial && rangeTotalMatch
+    ? Number(rangeTotalMatch[1])
+    : lenHeader
+      ? Number(lenHeader)
+      : undefined;
   const totalLength = parsedLen && Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : undefined;
   const meta = `HTTP ${resp?.status ?? 'none'}, type=${ct || 'unknown'}, bytes=${totalLength ?? 'unknown'}`;
 
-  if (!resp || resp.status !== 200 || resp.type === 'opaque' || resp.type === 'error') {
+  if (!resp || (resp.status !== 200 && !isPartial) || resp.type === 'opaque' || resp.type === 'error') {
     return {
       ok: false,
       reason: `${meta} (${resp?.type ?? 'unknown'} response)`,
@@ -187,7 +195,9 @@ export async function isValidAssetResponse(
   }
 
   try {
-    const head = await readHeadBytes(resp, 64);
+    const head = options?.consumeBody && isPartial
+      ? new Uint8Array(await resp.arrayBuffer()).subarray(0, 64)
+      : await readHeadBytes(resp, 64);
     const headCheck = isValidAssetHead(urlOrPath, head, totalLength);
     if (!headCheck.ok) {
       return { ok: false, reason: `${headCheck.reason} (${meta})` };
@@ -286,15 +296,30 @@ export async function preflightVerifyEngineAssets(
       const fetchUrl = options?.bypassCache
         ? `${url}${url.includes('?') ? '&' : '?'}fncheck=${Date.now()}`
         : url;
-      const resp = await fetch(fetchUrl, {
-        cache: options?.bypassCache ? 'reload' : 'default',
-      });
-      const check = await isValidAssetResponse(url, resp);
-      // Immediately cancel body stream after header check to avoid buffering 30+ MB.
+      let resp: Response;
       try {
-        await resp.body?.cancel();
+        resp = await fetch(fetchUrl, {
+          cache: options?.bypassCache ? 'reload' : 'default',
+          headers: { Range: 'bytes=0-63' },
+        });
       } catch {
-        // ignore
+        // Fallback once without Range header in case a proxy rejects partial requests.
+        resp = await fetch(fetchUrl, {
+          cache: options?.bypassCache ? 'reload' : 'default',
+        });
+      }
+      const isPartial = resp.status === 206;
+      const check = await isValidAssetResponse(url, resp, {
+        allowPartial: true,
+        consumeBody: isPartial,
+      });
+      // Immediately cancel full-body stream after header check to avoid buffering 30+ MB.
+      if (!isPartial) {
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // ignore
+        }
       }
       if (!check.ok) {
         const reason = check.reason || 'Invalid engine file.';
