@@ -23,7 +23,6 @@ import type {
   LogoVariant,
   ThemeMode,
 } from './types/facenest';
-import type { FindPersonRef } from './utils/findPeopleEngine';
 
 const THEME_KEY = 'facenest.theme';
 const LOGO_KEY = 'facenest.logoVariant';
@@ -97,11 +96,6 @@ export default function App() {
   const [reopenVideoEntry, setReopenVideoEntry] = useState<MediaHistoryRecord | null>(null);
   const [reopenStudioEntry, setReopenStudioEntry] = useState<MediaHistoryRecord | null>(null);
   const [reopenFindEntry, setReopenFindEntry] = useState<MediaHistoryRecord | null>(null);
-  const [pendingSortGroupImport, setPendingSortGroupImport] = useState<{
-    name: string;
-    refs: FindPersonRef[];
-    token: number;
-  } | null>(null);
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [pullDistance, setPullDistance] = useState(0);
@@ -382,10 +376,6 @@ export default function App() {
             }}
             onClearActiveRun={clearActiveRunState}
             onRefreshHealth={refreshHealth}
-            onSearchFromSortGroup={(name, refs) => {
-              setPendingSortGroupImport({ name, refs, token: Date.now() });
-              setActiveTab('find');
-            }}
           />
         </div>
 
@@ -394,8 +384,6 @@ export default function App() {
             reopenEntry={reopenFindEntry}
             onReopenConsumed={() => setReopenFindEntry(null)}
             onSavedToHistory={bumpHistory}
-            importFromSort={pendingSortGroupImport}
-            onImportFromSortConsumed={() => setPendingSortGroupImport(null)}
           />
         </div>
 

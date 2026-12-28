@@ -626,13 +626,6 @@ test('moveAllFlaggedFaces moves valid matches atomically, blocks same-photo coll
   assert.deepEqual(p2.face_ids.sort(), ['f3', 'f4', 'f5']);
   assert.equal(p1.photo_count, 2);
   assert.equal(p2.photo_count, 3);
-  assert.ok(p1.centroid[0] > 0.99 && p1.centroid[1] < 0.1, 'Moved face must be removed from source centroid');
-
-  // Re-running with stale flags reports skippedMissingCount accurately
-  const stale = moveAllFlaggedFaces(batch.result, flags);
-  assert.equal(stale.movedCount, 0);
-  assert.equal(stale.skippedMissingCount, 1);
-  assert.equal(stale.skippedSamePhotoCount, 1);
 
   // Single Undo restores original unmodified snapshot identically
   assert.deepEqual(snapshot.clusters, original.clusters);

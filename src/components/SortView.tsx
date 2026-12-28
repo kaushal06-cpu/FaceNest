@@ -100,10 +100,6 @@ import {
   type SuspiciousMatchFlag,
 } from '../utils/suspiciousMatches';
 import {
-  buildReferencesFromSortCluster,
-  type FindPersonRef,
-} from '../utils/findPeopleEngine';
-import {
   OfflineReadyBadge,
   cacheAllOfflineAssets,
   checkOfflineReady,
@@ -132,7 +128,6 @@ interface SortViewProps {
   onResultReady: (result: EngineImportResult, runId?: string, undoDepth?: number) => void;
   onClearActiveRun: () => void;
   onRefreshHealth: () => void;
-  onSearchFromSortGroup?: (personName: string, refs: FindPersonRef[]) => void;
 }
 
 async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
@@ -232,7 +227,6 @@ export function SortView({
   onResultReady,
   onClearActiveRun,
   onRefreshHealth,
-  onSearchFromSortGroup,
 }: SortViewProps) {
   const [sourceLabel, setSourceLabel] = useState<string | null>(null);
   const [pickedItems, setPickedItems] = useState<PickedSortItem[]>([]);
@@ -332,11 +326,6 @@ export function SortView({
   });
   const [renameDraft, setRenameDraft] = useState('');
   const [suspiciousFlags, setSuspiciousFlags] = useState<SuspiciousMatchFlag[] | null>(null);
-  const [moveAllFeedback, setMoveAllFeedback] = useState<{
-    kind: 'ok' | 'info' | 'error';
-    message: string;
-    canUndo?: boolean;
-  } | null>(null);
   const [storageInfo, setStorageInfo] = useState<StorageEstimateInfo | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
 
@@ -988,26 +977,14 @@ export function SortView({
     setMatchThreshold(clean);
   };
 
-  const flushPaint = () =>
-    new Promise<void>((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        resolve();
-      };
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(finish);
-      }
-      window.setTimeout(finish, 32);
-    });
+  const flushPaint = () => new Promise<void>((r) => requestAnimationFrame(() => r()));
 
   const applyBrowserMutation = (
     action: string,
     nextResult: EngineImportResult,
     constraintsSnapshot?: ClusteringConstraints,
     clearPersonThumbs = false
-  ): Promise<void> | void => {
+  ) => {
     if (!activeBrowserRun) return;
     const hydrated: EngineImportResult = {
       ...nextResult,
@@ -1028,8 +1005,8 @@ export function SortView({
         },
       ],
     };
+    onBrowserRunUpdated(updated);
     setSuspiciousFlags(null);
-    return onBrowserRunUpdated(updated);
   };
 
   const handleRegroup = async (requestedThreshold: number) => {
@@ -1298,73 +1275,28 @@ export function SortView({
   };
 
   const handleMoveAllSuggested = async () => {
-    if (!suspiciousFlags) return;
-    if (!activeBrowserRun) {
-      const msg = 'Batch moving flagged faces is only available on local browser runs. Re-open this run in browser mode to move faces.';
-      setMoveAllFeedback({ kind: 'error', message: msg });
-      setError(msg);
-      return;
-    }
+    if (!activeBrowserRun || !suspiciousFlags) return;
     setBusyAction('move-all');
-    setMoveAllFeedback(null);
     await flushPaint();
     try {
-      const prevConstraints = loadClusteringConstraints();
       const outcome = moveAllFlaggedFaces(activeBrowserRun.result, suspiciousFlags);
       if (outcome.movedCount === 0) {
-        const parts: string[] = [];
-        if (outcome.skippedSamePhotoCount > 0) {
-          parts.push(`${outcome.skippedSamePhotoCount} skipped to avoid placing two faces from the same photo in one person`);
-        }
-        if (outcome.skippedMissingCount > 0) {
-          parts.push(`${outcome.skippedMissingCount} no longer matched the previous groups (re-run Check matches)`);
-        }
-        const msg = parts.length > 0 ? `Nothing moved — ${parts.join('; ')}.` : 'No flagged faces had an eligible target suggestion.';
-        setMoveAllFeedback({ kind: 'info', message: msg });
-        setNotice(msg);
+        setNotice(
+          outcome.skippedSamePhotoCount > 0
+            ? `Skipped ${outcome.skippedSamePhotoCount} move(s) to avoid placing two faces from the same photo in one person.`
+            : 'No flagged faces had a target suggestion.'
+        );
         return;
       }
-
-      const allFaces = activeBrowserRun.result.all_faces ?? [];
-      const faceById = new Map(allFaces.map((f) => [f.face_id, f]));
-      let latestConstraints = prevConstraints;
-      for (const flag of outcome.movedFlags) {
-        const moved = faceById.get(flag.faceId);
-        if (!moved || !flag.closestOtherClusterId) continue;
-        const mk = faceConstraintKey(moved);
-        const srcCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === flag.clusterId);
-        const dstCluster = activeBrowserRun.result.clusters.find((c) => c.cluster_id === flag.closestOtherClusterId);
-        if (srcCluster) {
-          const srcKeys = srcCluster.face_ids
-            .filter((fid) => fid !== flag.faceId)
-            .map((fid) => faceById.get(fid))
-            .filter((f): f is NonNullable<typeof f> => Boolean(f))
-            .map(faceConstraintKey);
-          if (srcKeys.length > 0) latestConstraints = recordSplitConstraint(mk, srcKeys);
-        }
-        if (dstCluster) {
-          const dstKeys = dstCluster.face_ids
-            .map((fid) => faceById.get(fid))
-            .filter((f): f is NonNullable<typeof f> => Boolean(f))
-            .map(faceConstraintKey);
-          if (dstKeys.length > 0) latestConstraints = recordMergeConstraint([mk], dstKeys);
-        }
-      }
-      updateConstraints(latestConstraints);
-
-      await Promise.resolve(
-        applyBrowserMutation(`Move ${outcome.movedCount} flagged face(s)`, outcome.result, prevConstraints)
-      );
-      const summary =
+      applyBrowserMutation(`Move ${outcome.movedCount} flagged face(s)`, outcome.result);
+      setSuspiciousFlags(null);
+      setNotice(
         `Moved ${outcome.movedCount} face(s)` +
-        (outcome.skippedSamePhotoCount > 0 ? ` (${outcome.skippedSamePhotoCount} skipped for same-photo safety)` : '') +
-        '. Saved locally — tap Undo if any are wrong.';
-      setMoveAllFeedback({ kind: 'ok', message: summary, canUndo: true });
-      setNotice(summary);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Move all failed unexpectedly.';
-      setMoveAllFeedback({ kind: 'error', message: msg });
-      setError(msg);
+          (outcome.skippedSamePhotoCount > 0
+            ? ` (${outcome.skippedSamePhotoCount} skipped for same-photo safety)`
+            : '') +
+          '. Use Undo if any are wrong.'
+      );
     } finally {
       setBusyAction(null);
     }
@@ -1661,7 +1593,6 @@ export function SortView({
 
   const handleCheckMatches = () => {
     if (!activeResult) return;
-    setMoveAllFeedback(null);
     const flags = findSuspiciousMatches(activeResult, matchThreshold);
     setSuspiciousFlags(flags);
     setNotice(
@@ -2155,7 +2086,7 @@ export function SortView({
                     className="mt-0.5 accent-[var(--fn-accent)]"
                   />
                   <span className="text-[var(--fn-muted)]">
-                    <span className="text-[var(--fn-ink)] font-medium">Try graphics acceleration</span> — falls back automatically to CPU if it errors, mismatches CPU output, or misses faces that CPU finds.
+                    <span className="text-[var(--fn-ink)] font-medium">Try graphics acceleration</span> — falls back automatically to CPU if it errors or finds no faces.
                   </span>
                 </label>
                 <div className="pt-2 border-t border-[var(--fn-border)] space-y-2">
@@ -3122,52 +3053,16 @@ export function SortView({
             </div>
           )}
 
-          {/* Move-all inline confirmation (stays visible right where Move all was clicked) */}
-          {!suspiciousFlags && moveAllFeedback && (
-            <div
-              className={`fn-card p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs border ${
-                moveAllFeedback.kind === 'error'
-                  ? 'border-[var(--fn-accent)] text-[var(--fn-accent)]'
-                  : 'border-[var(--fn-border)] text-[var(--fn-ink)]'
-              }`}
-              role="status"
-            >
-              <span>{moveAllFeedback.message}</span>
-              <div className="flex items-center gap-2">
-                {moveAllFeedback.canUndo && activeBrowserRun && activeBrowserRun.undoStack.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() => {
-                      void handleUndo(1);
-                      setMoveAllFeedback(null);
-                    }}
-                    className="px-2.5 py-1 border border-[var(--fn-accent)] text-[var(--fn-accent)] text-[11px] font-medium cursor-pointer disabled:opacity-45"
-                  >
-                    Undo move
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setMoveAllFeedback(null)}
-                  className="text-[11px] text-[var(--fn-muted)] cursor-pointer"
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          )}
-
           {/* Wrong-Match Check Report */}
           {suspiciousFlags && (
             <div className="fn-card p-4 space-y-3 border border-[var(--fn-border)]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium">
                   {suspiciousFlags.length === 0
                     ? 'Match check: every face looks well matched.'
                     : `Match check: ${suspiciousFlags.length} potentially mis-matched face(s)`}
                 </p>
-                {activeBrowserRun && suspiciousFlags.some((f) => f.closestOtherClusterId) && (
+                {suspiciousFlags.some((f) => f.closestOtherClusterId) && (
                   <button
                     type="button"
                     disabled={busyAction !== null}
@@ -3182,27 +3077,12 @@ export function SortView({
                 )}
                 <button
                   type="button"
-                  onClick={() => {
-                    setSuspiciousFlags(null);
-                    setMoveAllFeedback(null);
-                  }}
+                  onClick={() => setSuspiciousFlags(null)}
                   className="text-xs text-[var(--fn-muted)] cursor-pointer"
                 >
                   Dismiss
                 </button>
               </div>
-              {moveAllFeedback && (
-                <div
-                  className={`p-2.5 text-xs border ${
-                    moveAllFeedback.kind === 'error'
-                      ? 'border-[var(--fn-accent)] text-[var(--fn-accent)]'
-                      : 'border-[var(--fn-border)] bg-[var(--fn-surface)] text-[var(--fn-ink)]'
-                  }`}
-                  role="status"
-                >
-                  {moveAllFeedback.message}
-                </div>
-              )}
               {suspiciousFlags.length > 0 && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                   {suspiciousFlags.map((flag) => {
@@ -3318,24 +3198,6 @@ export function SortView({
             onBulkAssignReviewFaces={handleBulkAssignUnclearFaces}
             onCompareClusters={(targetId, sourceId) => setComparePair({ targetId, sourceId })}
             onMarkNotSamePerson={handleMarkNotSamePerson}
-            onSearchClusterInFindPeople={
-              onSearchFromSortGroup
-                ? (clusterId) => {
-                    const cluster = activeResult.clusters.find((c) => c.cluster_id === clusterId);
-                    if (!cluster) return;
-                    const refs = buildReferencesFromSortCluster(
-                      cluster,
-                      activeResult.all_faces ?? [],
-                      6
-                    );
-                    if (refs.length === 0) {
-                      setError('No clear face embeddings were found in that group.');
-                      return;
-                    }
-                    onSearchFromSortGroup(cluster.name, refs);
-                  }
-                : undefined
-            }
             constraints={constraintsState}
             forceReviewOpen={showReviewScreen}
             onReviewClose={() => setShowReviewScreen(false)}
