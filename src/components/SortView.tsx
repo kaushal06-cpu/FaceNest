@@ -1156,10 +1156,17 @@ export function SortView({
           embedding: activeCluster.centroid,
         });
       }
+      const duplicate = activeBrowserRun.result.clusters.find(
+        (c) => c.cluster_id !== activeCluster.cluster_id && c.name.trim().toLowerCase() === trimmed.toLowerCase()
+      );
       const next = renameEngineCluster(activeBrowserRun.result, activeCluster.cluster_id, trimmed);
       applyBrowserMutation(`Rename to ${trimmed}`, next);
       setRenameDraft(trimmed);
-      setNotice(`Renamed to "${trimmed}" and remembered for future sorts.`);
+      setNotice(
+        duplicate
+          ? `Renamed to "${trimmed}". Another group already has this name — use Merge to combine them if they are the same person.`
+          : `Renamed to "${trimmed}" and remembered for future sorts.`
+      );
     } else if (activeRunId && health?.ok) {
       try {
         const res = await backendApi.renameCluster(activeRunId, activeCluster.cluster_id, trimmed);

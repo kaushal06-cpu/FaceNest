@@ -1132,6 +1132,7 @@ self.onmessage = async (event: MessageEvent) => {
           });
 
         const embeddings: number[][] = new Array(alignedList.length);
+        const useFlipTTA = msg.retryCloseup !== false || msg.speedProfile === 'responsive';
         let usedBatch = false;
         if (recSupportsBatch && alignedList.length > 1) {
           try {
@@ -1158,8 +1159,38 @@ self.onmessage = async (event: MessageEvent) => {
               if (!embDim || embDim * count !== data.length) {
                 throw new Error('Unexpected batched recognition output shape.');
               }
-              for (let b = 0; b < count; b++) {
-                embeddings[start + b] = l2NormalizeFloat32(data.subarray(b * embDim, (b + 1) * embDim));
+              if (useFlipTTA) {
+                // Keep a copy of unflipped embeddings before reusing the batch scratch buffer.
+                const origCopy = new Float32Array(data.length);
+                origCopy.set(data);
+                const flipBuf = getRecBatchScratch(count);
+                for (let b = 0; b < count; b++) {
+                  const aligned = alignedList[start + b].aligned;
+                  const off = b * stride;
+                  for (let y = 0; y < 112; y++) {
+                    const rowBase = y * 112;
+                    for (let x = 0; x < 112; x++) {
+                      const s = (rowBase + (111 - x)) << 2;
+                      const d = off + rowBase + x;
+                      flipBuf[d] = (aligned[s] - 127.5) * INV_1275;
+                      flipBuf[d + plane] = (aligned[s + 1] - 127.5) * INV_1275;
+                      flipBuf[d + 2 * plane] = (aligned[s + 2] - 127.5) * INV_1275;
+                    }
+                  }
+                }
+                const flipTensor = new ort.Tensor('float32', flipBuf, [count, 3, 112, 112]);
+                const flipOut = await recSession.run({ [recInputName]: flipTensor });
+                const flipData = flipOut[recOutputName].data as Float32Array;
+                const sum = new Float32Array(embDim);
+                for (let b = 0; b < count; b++) {
+                  const base = b * embDim;
+                  for (let k = 0; k < embDim; k++) sum[k] = origCopy[base + k] + flipData[base + k];
+                  embeddings[start + b] = l2NormalizeFloat32(sum);
+                }
+              } else {
+                for (let b = 0; b < count; b++) {
+                  embeddings[start + b] = l2NormalizeFloat32(data.subarray(b * embDim, (b + 1) * embDim));
+                }
               }
             }
             usedBatch = true;
@@ -1176,7 +1207,7 @@ self.onmessage = async (event: MessageEvent) => {
             const recOut = await recSession.run({ [recInputName]: recTensor });
             const embRaw = recOut[recOutputName].data as Float32Array;
             // Lightweight horizontal-flip test-time augmentation improves beard, glasses, age, and printed-photo matching
-            if (msg.retryCloseup !== false || msg.speedProfile === 'responsive') {
+            if (useFlipTTA) {
               const flipped = new Uint8ClampedArray(aligned.length);
               for (let y = 0; y < 112; y++) {
                 for (let x = 0; x < 112; x++) {

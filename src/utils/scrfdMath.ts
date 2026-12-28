@@ -1034,7 +1034,6 @@ export function isPlausibleHumanFaceDetection(
   const eyeDx = re[0] - le[0];
   const eyeDy = re[1] - le[1];
   const eyeDist = Math.hypot(eyeDx, eyeDy);
-  if (eyeDist < w * 0.14 || eyeDist > w * 0.92) return false;
   // Reject upside-down / severely inverted eye ordering unless clearly slight head tilt.
   const rollDeg = Math.abs((Math.atan2(eyeDy, eyeDx) * 180) / Math.PI);
   if (rollDeg > 55) return false;
@@ -1048,8 +1047,24 @@ export function isPlausibleHumanFaceDetection(
   const noseRelY = (nose[1] - eyeMidY) / Math.max(1e-6, eyeToMouth);
   if (noseRelY < 0.12 || noseRelY > 0.92) return false;
 
+  // High-confidence upright side profiles foreshorten horizontal eye/mouth span sharply.
+  const eyeToMouthRatio = eyeToMouth / Math.max(1e-6, h);
+  const isHighConfUprightProfile =
+    det.score >= 0.58 &&
+    aspect >= 0.48 &&
+    aspect <= 0.90 &&
+    rollDeg <= 32 &&
+    eyeToMouthRatio >= 0.25 &&
+    eyeToMouthRatio <= 0.55 &&
+    noseRelY >= 0.28 &&
+    noseRelY <= 0.78;
+
+  const minEyeDist = isHighConfUprightProfile ? w * 0.05 : w * 0.14;
+  if (eyeDist < minEyeDist || eyeDist > w * 0.92) return false;
+
   const mouthWidth = Math.hypot(rm[0] - lm[0], rm[1] - lm[1]);
-  if (mouthWidth < w * 0.1 || mouthWidth > w * 0.95) return false;
+  const minMouthWidth = isHighConfUprightProfile ? w * 0.025 : w * 0.1;
+  if (mouthWidth < minMouthWidth || mouthWidth > w * 0.95) return false;
 
   return true;
 }

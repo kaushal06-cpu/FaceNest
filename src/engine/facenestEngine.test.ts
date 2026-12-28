@@ -221,6 +221,16 @@ test('knownPeople ignores generic names and matches clusters one-to-one', async 
   assert.equal(mapped[2].name, 'Rohan');
   assert.equal(mapped[2].is_named, true);
   assert.equal(mapped[3].name, 'Manual');
+
+  // Must not duplicate a name already assigned to an existing named cluster
+  const withExistingNamed = [
+    { cluster_id: 'c_named', name: 'Priya', is_named: true, face_ids: ['f0'], centroid: [1, 0, 0, 0] },
+    { cluster_id: 'c_unnamed', name: 'Person 9', is_named: false, face_ids: ['f9'], centroid: [0.99, 0.14, 0, 0] },
+  ];
+  const deduped = applyKnownPeopleNames(withExistingNamed, known, 0.52);
+  assert.equal(deduped.matchedCount, 0);
+  assert.equal(deduped.clusters[1].name, 'Person 9');
+  assert.equal(deduped.clusters[1].is_named, false);
 });
 
 test('findSuggestedClusterMerges detects close split groups and prefers named target', async () => {

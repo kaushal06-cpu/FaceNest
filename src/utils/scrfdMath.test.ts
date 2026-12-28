@@ -364,6 +364,22 @@ test('isPlausibleHumanFaceDetection accepts valid human faces and rejects animal
   assert.equal(isPlausibleHumanFaceDetection(smallCrowdFace, 0.5), false);
   assert.equal(isPlausibleHumanFaceDetection(smallCrowdFace, 0.32, 12), true);
   assert.equal(isPlausibleHumanFaceDetection(smallCrowdFace, 0.32, 18), false);
+
+  // High-confidence upright side-profile face (foreshortened eye/mouth span, clean proportions)
+  const uprightSideProfile: ScrfdDetection = {
+    bbox: [50, 40, 140, 190], // 90x150, aspect 0.60
+    score: 0.72,
+    landmarks5: [
+      [110, 96],
+      [119, 98], // eyeDist=9.2px (0.10*w)
+      [126, 122], // nose cleanly mid-way
+      [108, 146],
+      [114, 147], // mouthWidth=6.1px (0.068*w)
+    ],
+  };
+  assert.equal(isPlausibleHumanFaceDetection(uprightSideProfile, 0.35), true);
+  // Same narrow foreshortened landmarks with low score must still be rejected
+  assert.equal(isPlausibleHumanFaceDetection({ ...uprightSideProfile, score: 0.42 }, 0.35), false);
 });
 
 test('matchSelfieEmbedding matches all_faces and falls back to cluster centroids when all_faces is empty', () => {

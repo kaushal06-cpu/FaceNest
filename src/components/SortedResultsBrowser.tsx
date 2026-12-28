@@ -18,6 +18,7 @@ import { mediaUrl } from '../api/backendClient';
 import { isSideOrProfileFace, type ClusteringConstraints } from '../engine/facenestEngine';
 import type { EngineImportResult, EnginePersonCluster } from '../types/facenest';
 import type { StoredBrowserRun, StoredRunItem } from '../utils/facenestDb';
+import { scoreFaceShotFactors } from '../utils/scrfdMath';
 import { getReviewTopSuggestions } from '../utils/suspiciousMatches';
 import { PhotoLightbox, type LightboxPhotoItem } from './PhotoLightbox';
 import { ProgressiveThumb } from './ProgressiveThumb';
@@ -258,6 +259,28 @@ export function SortedResultsBrowser({
 
   // Active collection items for progressive grid
   const activePersonPaths = activeCluster?.photo_paths ?? [];
+
+  // Best photo per person (sharpness + face size + detection confidence + framing)
+  const bestPhotoByCluster = useMemo(() => {
+    const faceById = new Map((activeResult.all_faces ?? []).map((f) => [f.face_id, f]));
+    const best = new Map<string, string>();
+    for (const c of activeResult.clusters) {
+      let bestPid: string | null = null;
+      let bestScore = -1;
+      for (const fid of c.face_ids ?? []) {
+        const f = faceById.get(fid);
+        if (!f) continue;
+        const total = scoreFaceShotFactors(f).total;
+        if (total > bestScore) {
+          bestScore = total;
+          bestPid = f.photo_path;
+        }
+      }
+      if (bestPid) best.set(c.cluster_id, bestPid);
+    }
+    return best;
+  }, [activeResult.all_faces, activeResult.clusters]);
+  const activeBestPhotoId = activeCluster ? bestPhotoByCluster.get(activeCluster.cluster_id) ?? null : null;
   const personPager = useProgressiveCount(
     activePersonPaths.length,
     `person:${runIdKey}:${activeCluster?.cluster_id ?? ''}`
@@ -840,6 +863,11 @@ export function SortedResultsBrowser({
                             {isGroup && (
                               <span className="absolute bottom-1 left-1 bg-[var(--fn-ink)]/85 text-[var(--fn-bg)] text-[9px] px-1 uppercase tracking-wider">
                                 Group
+                              </span>
+                            )}
+                            {activeBestPhotoId === pid && activePersonPaths.length > 1 && (
+                              <span className="absolute top-1 left-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[9px] font-medium px-1.5 py-0.5 uppercase tracking-wider">
+                                Best photo
                               </span>
                             )}
                           </button>

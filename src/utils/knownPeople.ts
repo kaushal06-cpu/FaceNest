@@ -140,12 +140,18 @@ export function applyKnownPeopleNames(
   candidates.sort((a, b) => b.sim - a.sim);
   const usedClusters = new Set<number>();
   const usedKnown = new Set<number>();
+  const usedNames = new Set<string>(
+    clusters.filter((c) => c.is_named).map((c) => c.name.trim().toLowerCase())
+  );
   const assigned = new Map<number, string>();
 
   for (const cand of candidates) {
     if (usedClusters.has(cand.cIdx) || usedKnown.has(cand.kIdx)) continue;
+    const candidateName = knownPeople[cand.kIdx].name.trim().toLowerCase();
+    if (usedNames.has(candidateName)) continue;
     usedClusters.add(cand.cIdx);
     usedKnown.add(cand.kIdx);
+    usedNames.add(candidateName);
     assigned.set(cand.cIdx, knownPeople[cand.kIdx].name);
   }
 

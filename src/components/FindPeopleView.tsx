@@ -45,7 +45,6 @@ import {
   applyDecisionToMatches,
   applyPersonFeedback,
   assessFaceQuality,
-  buildAllDetectedFaceGroups,
   buildFaceGroupSuggestions,
   buildFindMatchId,
   buildFindPeopleCsv,
@@ -59,7 +58,6 @@ import {
   formatTimecode,
   rematchAllSources,
   sortMatchesRanked,
-  type AllDetectedFaceGroup,
   type FaceGroupSuggestion,
   type FindDetectedFace,
   type FindMatchEntry,
@@ -339,9 +337,6 @@ export function FindPeopleView({
   const [pickingGroupId, setPickingGroupId] = useState<string | null>(null);
   const [pickedGroupMatchIds, setPickedGroupMatchIds] = useState<Set<string>>(() => new Set());
   const [dismissedGroupIds, setDismissedGroupIds] = useState<Set<string>>(() => new Set());
-  const [pickingAllGroupId, setPickingAllGroupId] = useState<string | null>(null);
-  const [pickedAllGroupKeys, setPickedAllGroupKeys] = useState<Set<string>>(() => new Set());
-  const [dismissedAllGroupIds, setDismissedAllGroupIds] = useState<Set<string>>(() => new Set());
   const [lastEngineSummary, setLastEngineSummary] = useState<{
     speedProfile: SpeedProfile;
     crowdMode: boolean;
@@ -928,14 +923,6 @@ export function FindPeopleView({
       ),
     [matches, people, dismissedGroupIds]
   );
-  const allDetectedGroups = useMemo<AllDetectedFaceGroup[]>(
-    () =>
-      buildAllDetectedFaceGroups(scannedSources, matches, people, {
-        groupSimilarityThreshold: 0.44,
-        groupMatchThreshold: 0.36,
-      }).filter((g) => !dismissedAllGroupIds.has(g.id)),
-    [scannedSources, matches, people, dismissedAllGroupIds]
-  );
   const strictnessChangedSinceFreeze =
     frozenMatches.length > 0 && Math.abs(confidentThreshold - strictnessAtFreeze) >= 0.005;
 
@@ -1290,9 +1277,6 @@ export function FindPeopleView({
     setPickingGroupId(null);
     setPickedGroupMatchIds(new Set());
     setDismissedGroupIds(new Set());
-    setPickingAllGroupId(null);
-    setPickedAllGroupKeys(new Set());
-    setDismissedAllGroupIds(new Set());
     setLastEngineSummary(null);
     setVideoScanSummaries([]);
     setLightboxMatch(null);
@@ -3711,150 +3695,6 @@ export function FindPeopleView({
             </div>
           )}
 
-          {allDetectedGroups.length > 0 && (
-            <div className="fn-card p-4 space-y-3 border border-[var(--fn-accent)]/40 bg-[var(--fn-surface)]">
-              <div>
-                <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-accent)]">
-                  Extra photos found by grouping all detected faces ({allDetectedGroups.length})
-                </p>
-                <p className="text-[11px] text-[var(--fn-muted)]">
-                  Includes faces that scored below your match threshold. Nothing is added until you approve with Add all, Pick, or Reject.
-                </p>
-              </div>
-              <div className="space-y-3">
-                {allDetectedGroups.map((grp) => {
-                  const isPicking = pickingAllGroupId === grp.id;
-                  const addSuggestedToFrozen = (selectedRefs: typeof grp.newSuggestedFaces, decision: 'confirmed' | 'rejected') => {
-                    if (selectedRefs.length === 0) return;
-                    const newEntries: FindMatchEntry[] = selectedRefs.map((ref) => ({
-                      id: buildFindMatchId(grp.personId, ref.sourceItem, ref.faceIndex),
-                      personId: grp.personId,
-                      sourceItem: ref.sourceItem,
-                      faceIndex: ref.faceIndex,
-                      faceCountInSource: ref.faceCountInSource,
-                      bboxNorm: ref.bboxNorm,
-                      score: ref.scoreToPerson,
-                      rawScore: ref.scoreToPerson,
-                      status: decision,
-                      autoStatus: 'possible',
-                      reasonTags: [],
-                      blurScore: ref.blurScore,
-                      faceSizePx: ref.faceSizePx,
-                      embedding: ref.embedding,
-                    }));
-                    setFrozenMatches((prev) => {
-                      const have = new Set(prev.map((m) => m.id));
-                      return [...prev, ...newEntries.filter((e) => !have.has(e.id))];
-                    });
-                    setMatchOverrides((prev) => {
-                      const next = new Map(prev);
-                      for (const e of newEntries) next.set(e.id, decision);
-                      return next;
-                    });
-                    setPeople((prev) =>
-                      prev.map((p) => {
-                        if (p.id !== grp.personId) return p;
-                        let cur = p;
-                        for (const e of newEntries) cur = applyPersonFeedback(cur, e.embedding, decision);
-                        return cur;
-                      })
-                    );
-                    setNotice(`${decision === 'confirmed' ? 'Approved' : 'Rejected'} ${newEntries.length} grouped suggestion(s) for ${grp.personName}.`);
-                    setDismissedAllGroupIds((prev) => new Set(prev).add(grp.id));
-                    if (isPicking) setPickingAllGroupId(null);
-                  };
-                  const pickedRefs = grp.newSuggestedFaces.filter((r) => pickedAllGroupKeys.has(r.key));
-                  return (
-                    <div key={grp.id} className="border border-[var(--fn-border)] bg-[var(--fn-card)] p-3 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-xs">
-                          <span className="font-medium text-sm">{grp.personName}</span>
-                          <span className="text-[var(--fn-muted)] ml-2 tabular-nums">
-                            {grp.newSuggestedCount} new below-threshold face(s) in group of {grp.totalFaceCount} · best {(grp.bestScore * 100).toFixed(0)}%
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5 text-[11px]">
-                          <button
-                            type="button"
-                            onClick={() => addSuggestedToFrozen(grp.newSuggestedFaces, 'confirmed')}
-                            className="px-2.5 py-1.5 bg-[#2E7D4F] text-white font-medium cursor-pointer"
-                          >
-                            Add all ({grp.newSuggestedCount})
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isPicking) setPickingAllGroupId(null);
-                              else {
-                                setPickingAllGroupId(grp.id);
-                                setPickedAllGroupKeys(new Set(grp.newSuggestedFaces.map((f) => f.key)));
-                              }
-                            }}
-                            className="px-2.5 py-1.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] font-medium cursor-pointer"
-                          >
-                            {isPicking ? 'Close pick' : 'Pick'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => addSuggestedToFrozen(grp.newSuggestedFaces, 'rejected')}
-                            className="px-2.5 py-1.5 border border-rose-500/50 text-rose-600 font-medium cursor-pointer"
-                          >
-                            Reject
-                          </button>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        {(isPicking ? grp.newSuggestedFaces : grp.newSuggestedFaces.slice(0, 6)).map((f) => {
-                          const url = resolveResultPreviewUrl(f.sourceItem.id);
-                          const checked = pickedAllGroupKeys.has(f.key);
-                          return (
-                            <label
-                              key={f.key}
-                              className={`relative block w-16 h-16 overflow-hidden border bg-[var(--fn-surface)] ${isPicking ? 'cursor-pointer' : ''} ${isPicking && checked ? 'border-[var(--fn-accent)] ring-2 ring-[var(--fn-accent)]/40' : 'border-[var(--fn-border)]'}`}
-                              title={`${f.sourceItem.fileName} (${(f.scoreToPerson * 100).toFixed(0)}%)`}
-                            >
-                              {url ? (
-                                <img src={url} alt={f.sourceItem.fileName} className="w-full h-full object-cover" />
-                              ) : (
-                                <div className="w-full h-full flex items-center justify-center text-[9px] text-[var(--fn-muted)] p-1 text-center truncate">{f.sourceItem.fileName}</div>
-                              )}
-                              <span className="absolute bottom-0 right-0 bg-black/70 text-white text-[9px] px-1 tabular-nums">{(f.scoreToPerson * 100).toFixed(0)}%</span>
-                              {isPicking && (
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() =>
-                                    setPickedAllGroupKeys((prev) => {
-                                      const next = new Set(prev);
-                                      if (next.has(f.key)) next.delete(f.key);
-                                      else next.add(f.key);
-                                      return next;
-                                    })
-                                  }
-                                  className="absolute top-1 left-1 w-3.5 h-3.5 accent-[var(--fn-accent)]"
-                                />
-                              )}
-                            </label>
-                          );
-                        })}
-                      </div>
-                      {isPicking && (
-                        <button
-                          type="button"
-                          disabled={pickedRefs.length === 0}
-                          onClick={() => addSuggestedToFrozen(pickedRefs, 'confirmed')}
-                          className="px-3 py-1.5 bg-[#2E7D4F] text-white text-[11px] font-medium cursor-pointer disabled:opacity-40"
-                        >
-                          Confirm selected ({pickedRefs.length})
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
           {faceGroupSuggestions.length > 0 && (
             <div className="fn-card p-4 space-y-3 border border-[var(--fn-border)] bg-[var(--fn-surface)]">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4223,23 +4063,6 @@ export function FindPeopleView({
                             {m.status === 'confident' && <span>· Sure</span>}
                             {m.status === 'possible' && <span className="text-amber-700 dark:text-amber-400">· Maybe</span>}
                           </div>
-                          {(m.reasonTags.length > 0 || m.rawScore - m.score >= 0.02) && (
-                            <div className="flex flex-wrap gap-1 text-[10px] text-amber-700 dark:text-amber-400">
-                              {m.reasonTags.map((tag) => (
-                                <span key={tag} className="px-1 py-0.5 bg-amber-500/10 border border-amber-500/30">
-                                  {tag}
-                                </span>
-                              ))}
-                              {m.rawScore - m.score >= 0.02 && (
-                                <span
-                                  className="px-1 py-0.5 bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-400 tabular-nums"
-                                  title="Score reduced because this face closely resembled a rejected match"
-                                >
-                                  Raw {(m.rawScore * 100).toFixed(0)}% (penalized)
-                                </span>
-                              )}
-                            </div>
-                          )}
                         </div>
                         <div className="flex gap-1.5 pt-1">
                           <button
