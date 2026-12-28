@@ -4,6 +4,7 @@ import {
   ChevronRight,
   ClipboardPaste,
   Download,
+  FileArchive,
   Film,
   Maximize2,
   Play,
@@ -1213,6 +1214,13 @@ export function VideoExtractView({
                 className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
               >
                 <Film className="w-4 h-4" /> Choose video
+              </button>
+              <button
+                type="button"
+                onClick={() => videoInputRef.current?.click()}
+                className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+              >
+                <FileArchive className="w-4 h-4" /> Choose ZIP
               </button>
               <button
                 type="button"

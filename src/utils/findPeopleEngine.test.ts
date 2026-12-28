@@ -17,6 +17,7 @@ import {
   matchFacesInSourceToPeople,
   rematchAllSources,
   scoreFaceAgainstPerson,
+  sortMatchesRanked,
   type FindDetectedFace,
   type FindPerson,
   type FindSearchSourceItem,
@@ -471,3 +472,44 @@ test('buildAllDetectedFaceGroups groups ALL detected faces including below-thres
   assert.equal(aliceGroup!.newSuggestedFaces[0].sourceItem.id, 's2');
 });
 
+test('multi-age references keep max similarity without diluting matches and sortMatchesRanked orders descending', () => {
+  const childRef = unitVec([1, 0, 0, 0]);
+  const adultRef = unitVec([0, 1, 0, 0]);
+  const multiAgePerson = makePerson('p_age', 'Karan', [childRef, adultRef]);
+
+  const scanned: Array<{ sourceItem: FindSearchSourceItem; faces: FindDetectedFace[] }> = [
+    {
+      sourceItem: { id: 'child_photo', sourceKind: 'image', fileName: 'child.jpg', relPath: 'child.jpg' },
+      faces: [{ faceIndex: 0, bboxNorm: [0.1, 0.1, 0.4, 0.4], detScore: 0.95, blurScore: 160, faceSizePx: 120, embedding: unitVec([0.92, 0.1, 0.1, 0]) }],
+    },
+    {
+      sourceItem: { id: 'adult_photo', sourceKind: 'image', fileName: 'adult.jpg', relPath: 'adult.jpg' },
+      faces: [{ faceIndex: 0, bboxNorm: [0.1, 0.1, 0.4, 0.4], detScore: 0.95, blurScore: 160, faceSizePx: 120, embedding: unitVec([0.05, 0.95, 0.05, 0]) }],
+    },
+    {
+      sourceItem: { id: 'mid_photo', sourceKind: 'image', fileName: 'mid.jpg', relPath: 'mid.jpg' },
+      faces: [{ faceIndex: 0, bboxNorm: [0.1, 0.1, 0.4, 0.4], detScore: 0.85, blurScore: 90, faceSizePx: 80, embedding: unitVec([0.52, 0.52, 0.67, 0]) }],
+    },
+  ];
+
+  // Ensure adding a second very different-age reference NEVER drops the child match score
+  const singleRefMatches = rematchAllSources(scanned, [makePerson('p_age', 'Karan', [childRef])], {
+    confidentThreshold: 0.48,
+    possibleThreshold: 0.34,
+  });
+  const multiMatches = rematchAllSources(scanned, [multiAgePerson], {
+    confidentThreshold: 0.48,
+    possibleThreshold: 0.34,
+  });
+  const singleChild = singleRefMatches.find((m) => m.sourceItem.id === 'child_photo')!;
+  const multiChild = multiMatches.find((m) => m.sourceItem.id === 'child_photo')!;
+  const multiAdult = multiMatches.find((m) => m.sourceItem.id === 'adult_photo')!;
+  assert.ok(multiChild.score >= singleChild.score - 1e-9, 'Adding adult ref must not lower child ref match');
+  assert.ok(multiAdult.score > 0.9, 'Adult photo should strongly match adult ref');
+
+  const ranked = multiMatches.slice().reverse();
+  const sorted = sortMatchesRanked(ranked);
+  assert.equal(sorted[0].sourceItem.id, 'adult_photo');
+  assert.equal(sorted[1].sourceItem.id, 'child_photo');
+  assert.ok(sorted[0].score >= sorted[1].score);
+});

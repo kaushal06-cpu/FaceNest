@@ -58,6 +58,7 @@ import {
   DEFAULT_FIND_POSSIBLE_THRESHOLD,
   formatTimecode,
   rematchAllSources,
+  sortMatchesRanked,
   type AllDetectedFaceGroup,
   type FaceGroupSuggestion,
   type FindDetectedFace,
@@ -334,6 +335,7 @@ export function FindPeopleView({
   const [activeResultFilter, setActiveResultFilter] = useState<
     'all' | 'pending' | 'confident' | 'possible' | 'confirmed' | 'rejected' | 'not-found'
   >('all');
+  const [resultLayout, setResultLayout] = useState<'ranked' | 'grouped'>('ranked');
   const [pickingGroupId, setPickingGroupId] = useState<string | null>(null);
   const [pickedGroupMatchIds, setPickedGroupMatchIds] = useState<Set<string>>(() => new Set());
   const [dismissedGroupIds, setDismissedGroupIds] = useState<Set<string>>(() => new Set());
@@ -1797,6 +1799,82 @@ export function FindPeopleView({
         let durationSec = 0;
 
         try {
+          const maxInFlight = Math.max(2, slots.length * 2);
+          const inFlight = new Set<Promise<void>>();
+          const processFrame = async (
+            frame: { blob: Blob; timestampSeconds: number },
+            doneFrame: number,
+            expectedFrames: number,
+            slot: typeof slots[number]
+          ) => {
+            if (cancelScanRef.current) return;
+            const frameId = `${vidItem.id}_t${Math.round(frame.timestampSeconds * 100)}`;
+            const res = await analyzeBlobWithSlot(slot, frame.blob, {
+              name: `${vidItem.file.name}_${formatTimecode(frame.timestampSeconds)}`,
+              inputSize: 640,
+              maxDecodeSide: 1280,
+              crowdMode: crowdTilesEnabled,
+              detScoreThreshold: crowdTilesEnabled ? 0.36 : 0.42,
+              retryCloseup: true,
+              speedProfile,
+              useCache: false,
+            });
+            const detected = normalizeDetectedFaces(res.faces, res.width, res.height);
+            videoFacesFound += detected.length;
+            expectedFramesCount = Math.max(expectedFramesCount, expectedFrames);
+            const rec: ScannedSourceRecord = {
+              sourceItem: {
+                id: frameId,
+                sourceKind: 'video-frame',
+                fileName: `${sanitizeFilename(vidItem.file.name.replace(/\.[^.]+$/, ''))}_${formatTimecode(frame.timestampSeconds).replace(/:/g, '-')}.jpg`,
+                relPath: vidItem.relPath,
+                videoId: vidItem.id,
+                videoFileName: vidItem.file.name,
+                timestampSeconds: frame.timestampSeconds,
+              },
+              faces: detected,
+            };
+            collectedSources.push(rec);
+            // Only allocate preview URL / keep blob in memory for frames that actually contain faces
+            let recMatches: FindMatchEntry[] = [];
+            if (detected.length > 0) {
+              trackBlob(frameId, frame.blob, true);
+              recMatches = rematchAllSources([rec], readyPeople, {
+                confidentThreshold,
+                possibleThreshold: livePossibleThresh,
+              });
+            }
+            const hasMatch = recMatches.length > 0;
+            pushLivePreview(
+              frame.blob,
+              {
+                sourceKind: 'video-frame',
+                fileName: vidItem.file.name,
+                label: hasMatch
+                  ? `Video ${formatTimecode(frame.timestampSeconds)} · ${recMatches.length} match${recMatches.length === 1 ? '' : 'es'}`
+                  : `Video ${formatTimecode(frame.timestampSeconds)} · ${detected.length} face${detected.length === 1 ? '' : 's'}`,
+                faces: detected,
+                sourceMatches: recMatches,
+              },
+              doneFrame === 1 || hasMatch
+            );
+            if (hasMatch) flushLiveResults(true);
+            framesDone = Math.max(framesDone, doneFrame);
+            completedSourceIds.push(frameId);
+            if (framesDone === 1 || framesDone % 4 === 0 || doneFrame === expectedFrames) {
+              setMonotonicProgress({
+                label: 'Scanning video',
+                message: `${vidItem.file.name} · ${formatTimecode(frame.timestampSeconds)} (${framesDone}/${expectedFrames} frames @ ${videoFps} fps)`,
+                done: doneUnits,
+                total: totalUnits,
+                elapsedSeconds: (performance.now() - startMs) / 1000,
+                workerCount: slots.length,
+                totalThreads: pool.totalThreads,
+                crossOriginIsolated: pool.crossOriginIsolated,
+              });
+            }
+          };
+
           const streamRes = await streamBrowserVideoFrames(vidItem.file, {
             mode: 'fps',
             fps: videoFps,
@@ -1808,73 +1886,18 @@ export function FindPeopleView({
               if (cancelScanRef.current) return;
               const slot = slots[frameRoundRobin % slots.length];
               frameRoundRobin += 1;
-              const frameId = `${vidItem.id}_t${Math.round(frame.timestampSeconds * 100)}`;
-              const res = await analyzeBlobWithSlot(slot, frame.blob, {
-                name: `${vidItem.file.name}_${formatTimecode(frame.timestampSeconds)}`,
-                inputSize: 640,
-                maxDecodeSide: 1280,
-                crowdMode: crowdTilesEnabled,
-                detScoreThreshold: crowdTilesEnabled ? 0.36 : 0.42,
-                retryCloseup: true,
-                speedProfile,
-                useCache: false,
+              if (inFlight.size >= maxInFlight) {
+                await Promise.race(inFlight);
+              }
+              const task = processFrame(frame, doneFrame, expectedFrames, slot).finally(() => {
+                inFlight.delete(task);
               });
-              const detected = normalizeDetectedFaces(res.faces, res.width, res.height);
-              videoFacesFound += detected.length;
-              expectedFramesCount = Math.max(expectedFramesCount, expectedFrames);
-              const rec: ScannedSourceRecord = {
-                sourceItem: {
-                  id: frameId,
-                  sourceKind: 'video-frame',
-                  fileName: `${sanitizeFilename(vidItem.file.name.replace(/\.[^.]+$/, ''))}_${formatTimecode(frame.timestampSeconds).replace(/:/g, '-')}.jpg`,
-                  relPath: vidItem.relPath,
-                  videoId: vidItem.id,
-                  videoFileName: vidItem.file.name,
-                  timestampSeconds: frame.timestampSeconds,
-                },
-                faces: detected,
-              };
-              collectedSources.push(rec);
-              // Only allocate preview URL / keep blob in memory for frames that actually contain faces
-              let recMatches: FindMatchEntry[] = [];
-              if (detected.length > 0) {
-                trackBlob(frameId, frame.blob, true);
-                recMatches = rematchAllSources([rec], readyPeople, {
-                  confidentThreshold,
-                  possibleThreshold: livePossibleThresh,
-                });
-              }
-              const hasMatch = recMatches.length > 0;
-              pushLivePreview(
-                frame.blob,
-                {
-                  sourceKind: 'video-frame',
-                  fileName: vidItem.file.name,
-                  label: hasMatch
-                    ? `Video ${formatTimecode(frame.timestampSeconds)} · ${recMatches.length} match${recMatches.length === 1 ? '' : 'es'}`
-                    : `Video ${formatTimecode(frame.timestampSeconds)} · ${detected.length} face${detected.length === 1 ? '' : 's'}`,
-                  faces: detected,
-                  sourceMatches: recMatches,
-                },
-                doneFrame === 1 || hasMatch
-              );
-              if (hasMatch) flushLiveResults(true);
-              framesDone = doneFrame;
-              completedSourceIds.push(frameId);
-              if (framesDone === 1 || framesDone % 4 === 0 || doneFrame === expectedFrames) {
-                setMonotonicProgress({
-                  label: 'Scanning video',
-                  message: `${vidItem.file.name} · ${formatTimecode(frame.timestampSeconds)} (${doneFrame}/${expectedFrames} frames @ ${videoFps} fps)`,
-                  done: doneUnits,
-                  total: totalUnits,
-                  elapsedSeconds: (performance.now() - startMs) / 1000,
-                  workerCount: slots.length,
-                  totalThreads: pool.totalThreads,
-                  crossOriginIsolated: pool.crossOriginIsolated,
-                });
-              }
+              inFlight.add(task);
             },
           });
+          if (inFlight.size > 0) {
+            await Promise.all(inFlight);
+          }
           durationSec = streamRes.durationSeconds;
           for (const rec of collectedSources) {
             if (rec.sourceItem.videoId === vidItem.id) {
@@ -4009,29 +4032,55 @@ export function FindPeopleView({
             </div>
           )}
 
-          <div className="flex flex-wrap gap-2 text-xs">
-            {[
-              { id: 'all' as const, label: `All (${matchCounts.total})` },
-              { id: 'pending' as const, label: `Pending (${matchCounts.pending})` },
-              { id: 'confident' as const, label: `Sure pending (${matchCounts.surePending})` },
-              { id: 'possible' as const, label: `Maybe pending (${matchCounts.maybePending})` },
-              { id: 'confirmed' as const, label: `Confirmed (${matchCounts.confirmed})` },
-              { id: 'rejected' as const, label: `Rejected (${matchCounts.rejected})` },
-              { id: 'not-found' as const, label: `Not found (${notFoundPeople.length})` },
-            ].map((tab) => (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap gap-2">
+              {[
+                { id: 'all' as const, label: `All (${matchCounts.total})` },
+                { id: 'pending' as const, label: `Pending (${matchCounts.pending})` },
+                { id: 'confident' as const, label: `Sure pending (${matchCounts.surePending})` },
+                { id: 'possible' as const, label: `Maybe pending (${matchCounts.maybePending})` },
+                { id: 'confirmed' as const, label: `Confirmed (${matchCounts.confirmed})` },
+                { id: 'rejected' as const, label: `Rejected (${matchCounts.rejected})` },
+                { id: 'not-found' as const, label: `Not found (${notFoundPeople.length})` },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveResultFilter(tab.id)}
+                  className={`px-3 py-1.5 border cursor-pointer tabular-nums ${
+                    activeResultFilter === tab.id
+                      ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)] font-medium'
+                      : 'border-[var(--fn-border)] text-[var(--fn-muted)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-0.5">
               <button
-                key={tab.id}
                 type="button"
-                onClick={() => setActiveResultFilter(tab.id)}
-                className={`px-3 py-1.5 border cursor-pointer tabular-nums ${
-                  activeResultFilter === tab.id
-                    ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)] font-medium'
-                    : 'border-[var(--fn-border)] text-[var(--fn-muted)]'
+                onClick={() => setResultLayout('ranked')}
+                className={`px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
+                  resultLayout === 'ranked'
+                    ? 'bg-[var(--fn-accent)] text-[var(--fn-accent-ink)]'
+                    : 'text-[var(--fn-muted)] hover:text-[var(--fn-ink)]'
                 }`}
               >
-                {tab.label}
+                Ranked list
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setResultLayout('grouped')}
+                className={`px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
+                  resultLayout === 'grouped'
+                    ? 'bg-[var(--fn-accent)] text-[var(--fn-accent-ink)]'
+                    : 'text-[var(--fn-muted)] hover:text-[var(--fn-ink)]'
+                }`}
+              >
+                By status
+              </button>
+            </div>
           </div>
 
           {/* Not Found summary */}
@@ -4171,8 +4220,26 @@ export function FindPeopleView({
                             <span>{sourceLabel}</span>
                             {m.status === 'confirmed' && <span className="text-[#2E7D4F] font-medium">· Confirmed</span>}
                             {m.status === 'rejected' && <span className="text-rose-600 font-medium">· Rejected</span>}
-                            {(m.status === 'confident' || m.status === 'possible') && <span>· Pending</span>}
+                            {m.status === 'confident' && <span>· Sure</span>}
+                            {m.status === 'possible' && <span className="text-amber-700 dark:text-amber-400">· Maybe</span>}
                           </div>
+                          {(m.reasonTags.length > 0 || m.rawScore - m.score >= 0.02) && (
+                            <div className="flex flex-wrap gap-1 text-[10px] text-amber-700 dark:text-amber-400">
+                              {m.reasonTags.map((tag) => (
+                                <span key={tag} className="px-1 py-0.5 bg-amber-500/10 border border-amber-500/30">
+                                  {tag}
+                                </span>
+                              ))}
+                              {m.rawScore - m.score >= 0.02 && (
+                                <span
+                                  className="px-1 py-0.5 bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-400 tabular-nums"
+                                  title="Score reduced because this face closely resembled a rejected match"
+                                >
+                                  Raw {(m.rawScore * 100).toFixed(0)}% (penalized)
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                         <div className="flex gap-1.5 pt-1">
                           <button
@@ -4321,10 +4388,23 @@ export function FindPeopleView({
                       </div>
                     )}
 
-                    {renderBucket(`${person.id}_sure`, 'Sure pending', 'text-[var(--fn-muted)]', visibleSure, `${person.name} Sure pending`, true)}
-                    {renderBucket(`${person.id}_maybe`, 'Maybe pending', 'text-amber-700 dark:text-amber-400', visibleMaybe, `${person.name} Maybe pending`, true)}
-                    {renderBucket(`${person.id}_confirmed`, 'Confirmed', 'text-[#2E7D4F]', visibleConfirmed, `${person.name} Confirmed`, false)}
-                    {renderBucket(`${person.id}_rejected`, 'Rejected', 'text-rose-600', visibleRejected, `${person.name} Rejected`, false)}
+                    {resultLayout === 'ranked' ? (
+                      renderBucket(
+                        `${person.id}_ranked`,
+                        'All candidates (ranked high → low)',
+                        'text-[var(--fn-muted)]',
+                        sortMatchesRanked([...visibleSure, ...visibleMaybe, ...visibleConfirmed, ...visibleRejected]),
+                        `${person.name} Ranked`,
+                        activeResultFilter === 'pending' || activeResultFilter === 'confident' || activeResultFilter === 'possible'
+                      )
+                    ) : (
+                      <>
+                        {renderBucket(`${person.id}_sure`, 'Sure pending', 'text-[var(--fn-muted)]', visibleSure, `${person.name} Sure pending`, true)}
+                        {renderBucket(`${person.id}_maybe`, 'Maybe pending', 'text-amber-700 dark:text-amber-400', visibleMaybe, `${person.name} Maybe pending`, true)}
+                        {renderBucket(`${person.id}_confirmed`, 'Confirmed', 'text-[#2E7D4F]', visibleConfirmed, `${person.name} Confirmed`, false)}
+                        {renderBucket(`${person.id}_rejected`, 'Rejected', 'text-rose-600', visibleRejected, `${person.name} Rejected`, false)}
+                      </>
+                    )}
                   </div>
                 );
               })}

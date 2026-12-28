@@ -348,5 +348,5 @@ for (const thr of [0.32, 0.34, 0.38, 0.42, 0.45]) {
   );
 }
 
-testCrowdTiling([10, 100, 500, 1200]);
+testCrowdTiling([10, 100, 250, 500, 1200]);
 testAlignmentConditions();

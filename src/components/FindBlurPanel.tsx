@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react';
 import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   EyeOff,
+  FileArchive,
   FolderOpen,
   Images,
   RotateCcw,
@@ -14,6 +16,12 @@ import {
 import type { EngineImportResult } from '../types/facenest';
 import type { StoredBrowserRun } from '../utils/facenestDb';
 import { isImageFile, measureWholePhotoBlurScore } from '../utils/browserMedia';
+import {
+  buildUnsupportedPasteNote,
+  extractFilesFromClipboardEvent,
+  readFilesFromClipboardButton,
+} from '../utils/clipboardUpload';
+import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
 import { findBlurryPhotosWithWholeScores, type BlurryPhotoItem } from '../utils/scrfdMath';
 import { ProgressiveThumb } from './ProgressiveThumb';
 
@@ -294,12 +302,25 @@ export function FindBlurPanel({
     void scanBlobsForWholeBlur('run', entries, activeResult);
   };
 
-  const handleStandaloneFiles = (e: ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files ? Array.from(e.target.files) : [];
-    e.currentTarget.value = '';
-    const images = files.filter(isImageFile);
+  const loadStandaloneFiles = async (rawFiles: File[]) => {
+    let working = rawFiles;
+    let zipSummary: string | null = null;
+    if (rawFiles.some((f) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip')) {
+      onNotice('Opening ZIP safely on your device...');
+      try {
+        const expanded = await expandZipFiles(rawFiles, ['images'], (p) => {
+          onNotice(`Unpacking ${p.zipName} (${p.done}/${Math.max(1, p.total)}): ${p.currentName}`);
+        });
+        working = expanded.files;
+        zipSummary = formatZipExpandSummary(expanded);
+      } catch (err) {
+        onError(err instanceof Error ? err.message : 'Could not open ZIP file.');
+        return;
+      }
+    }
+    const images = working.filter(isImageFile);
     if (images.length === 0) {
-      onError('No supported images found in your selection.');
+      onError(`${zipSummary ? `${zipSummary} ` : ''}No supported images found in your selection.`);
       return;
     }
     for (const u of standaloneUrlsRef.current) URL.revokeObjectURL(u);
@@ -311,11 +332,25 @@ export function FindBlurPanel({
     }));
     standaloneUrlsRef.current = created.map((c) => c.url);
     setStandaloneItems(created);
+    if (zipSummary) onNotice(zipSummary);
     void scanBlobsForWholeBlur(
       'files',
       created.map((c) => ({ id: c.id, blob: c.blob })),
       null
     );
+  };
+
+  const handleStandaloneFiles = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.currentTarget.value = '';
+    if (files.length > 0) void loadStandaloneFiles(files);
+  };
+
+  const handleBlurPaste = (e: ClipboardEvent<HTMLElement>) => {
+    const pasted = extractFilesFromClipboardEvent(e, 'pasted_blur');
+    if (pasted.length === 0) return;
+    e.preventDefault();
+    void loadStandaloneFiles(pasted);
   };
 
   const allSelected = blurryItems.length > 0 && selectedPaths.size === blurryItems.length;
@@ -352,7 +387,11 @@ export function FindBlurPanel({
   const runPhotoCount = activeBrowserRun?.items.length ?? allPhotoPaths.length;
 
   return (
-    <section className="fn-card p-6 space-y-5 lg:col-span-2">
+    <section
+      tabIndex={0}
+      onPaste={handleBlurPaste}
+      className="fn-card p-6 space-y-5 lg:col-span-2 focus:outline-none focus:ring-1 focus:ring-[var(--fn-accent)]"
+    >
       <input
         ref={folderInputRef}
         type="file"
@@ -365,10 +404,10 @@ export function FindBlurPanel({
       <input
         ref={photosInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.zip,application/zip"
         multiple
         className="sr-only"
-        aria-label="Choose photos to check for blur"
+        aria-label="Choose photos or ZIP to check for blur"
         onChange={handleStandaloneFiles}
       />
 
@@ -422,6 +461,26 @@ export function FindBlurPanel({
         >
           <Images className="w-3.5 h-3.5" /> Choose photos
         </button>
+        <button
+          type="button"
+          disabled={scanning}
+          onClick={() => photosInputRef.current?.click()}
+          className="px-3.5 py-2 min-h-[42px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <FileArchive className="w-3.5 h-3.5" /> Choose ZIP
+        </button>
+        <button
+          type="button"
+          disabled={scanning}
+          onClick={async () => {
+            const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_blur');
+            if (res.files.length > 0) void loadStandaloneFiles(res.files);
+            else if (res.notice) onNotice(res.notice);
+          }}
+          className="px-3.5 py-2 min-h-[42px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+        >
+          <ClipboardPaste className="w-3.5 h-3.5" /> Paste
+        </button>
         {scanning && (
           <button
             type="button"
@@ -434,6 +493,9 @@ export function FindBlurPanel({
           </button>
         )}
       </div>
+      <p className="text-[11px] text-[var(--fn-muted)]">
+        {buildUnsupportedPasteNote(['images', 'zips'])}
+      </p>
 
       {/* Progress bar during whole-photo scan */}
       {scanning && progress.total > 0 && (

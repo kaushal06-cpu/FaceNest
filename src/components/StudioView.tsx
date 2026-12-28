@@ -4,6 +4,7 @@ import {
   ArrowUp,
   ClipboardPaste,
   Download,
+  FileArchive,
   Film,
   FolderOpen,
   GripVertical,
@@ -1154,6 +1155,13 @@ export function StudioView({
                 className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
               >
                 <Images className="w-4 h-4" /> Choose photos
+              </button>
+              <button
+                type="button"
+                onClick={() => photosInputRef.current?.click()}
+                className="px-4 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+              >
+                <FileArchive className="w-4 h-4" /> Choose ZIP
               </button>
               <button
                 type="button"

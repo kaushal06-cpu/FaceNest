@@ -1047,3 +1047,14 @@ export function buildAllDetectedFaceGroups(
   );
 }
 
+/**
+ * Returns all candidate matches sorted into one ranked list (highest score first),
+ * with deterministic tie-breaking by rawScore and stable match ID.
+ */
+export function sortMatchesRanked(matches: FindMatchEntry[]): FindMatchEntry[] {
+  return [...matches].sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.rawScore !== a.rawScore) return b.rawScore - a.rawScore;
+    return a.id.localeCompare(b.id);
+  });
+}
