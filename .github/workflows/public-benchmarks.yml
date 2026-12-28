@@ -1,0 +1,106 @@
+name: Public Face Recognition Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      datasets:
+        description: 'Comma-separated permitted public datasets (wikimedia_negatives,fairface,lfw,wider_face)'
+        required: false
+        default: 'wikimedia_negatives,fairface'
+      lfw_eval_pairs:
+        description: 'LFW eval pairs per class (when lfw is included)'
+        required: false
+        default: '150'
+      wider_images:
+        description: 'WIDER FACE validation image sample (when wider_face is included)'
+        required: false
+        default: '80'
+  schedule:
+    # Weekly Sunday 03:00 UTC — keeps normal push CI fast.
+    - cron: '0 3 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Run Real-Image ONNX Benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install ffmpeg for real image/media decoding
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: npm ci
+      - name: Ensure official ONNX models are present and valid
+        run: |
+          test -s public/models/det_500m.onnx
+          if [ ! -s public/models/w600k_mbf.onnx ]; then
+            TMP=$(mktemp -d)
+            curl -fL "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip" -o "$TMP/buffalo_sc.zip"
+            unzip -o -j "$TMP/buffalo_sc.zip" "*w600k_mbf.onnx" -d public/models
+            rm -rf "$TMP"
+          fi
+          sha256sum public/models/det_500m.onnx public/models/w600k_mbf.onnx
+      - name: Verify no restricted data is in repo before downloading test data
+        run: npm run check:private
+      - name: Cache downloaded public test datasets
+        uses: actions/cache@v4
+        with:
+          path: .facenest-test-data
+          key: facenest-public-datasets-${{ github.event.inputs.datasets || 'wikimedia_negatives,fairface' }}-v1
+      - name: Download & verify permitted public datasets
+        run: |
+          DATASETS="${{ github.event.inputs.datasets || 'wikimedia_negatives,fairface' }}"
+          python3 scripts/download_test_datasets.py --datasets "$DATASETS"
+      - name: Run FaceNest real-image benchmark suites
+        run: |
+          DATASETS="${{ github.event.inputs.datasets || 'wikimedia_negatives,fairface' }}"
+          if [[ "$DATASETS" == *"wikimedia_negatives"* ]]; then
+            npx tsx scripts/eval_public_benchmarks.ts --suite wikimedia
+          fi
+          if [[ "$DATASETS" == *"fairface"* ]]; then
+            npx tsx scripts/eval_public_benchmarks.ts --suite fairface
+          fi
+          if [[ "$DATASETS" == *"lfw"* ]]; then
+            npx tsx scripts/eval_public_benchmarks.ts --suite lfw --lfw-train 100 --lfw-eval "${{ github.event.inputs.lfw_eval_pairs || '150' }}" --lfw-ids 25
+          fi
+          if [[ "$DATASETS" == *"wider_face"* ]]; then
+            npx tsx scripts/eval_public_benchmarks.ts --suite wider --wider-n "${{ github.event.inputs.wider_images || '80' }}"
+          fi
+      - name: Enforce benchmark acceptance gates
+        run: |
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            const r = JSON.parse(fs.readFileSync('.facenest-test-data/benchmark_results.json', 'utf8'));
+            const failures = [];
+            if (r.wikimedia_negatives && r.wikimedia_negatives.final_fp_rate > 0.25) {
+              failures.push('Wikimedia negative FP rate too high: ' + r.wikimedia_negatives.final_fp_rate);
+            }
+            if (r.fairface_demographics && r.fairface_demographics.final_detect_rate < 0.85) {
+              failures.push('FairFace human detection recall too low: ' + r.fairface_demographics.final_detect_rate);
+            }
+            if (r.lfw?.verification?.eval_roc && r.lfw.verification.eval_roc.roc_auc < 0.90) {
+              failures.push('LFW ROC-AUC too low: ' + r.lfw.verification.eval_roc.roc_auc);
+            }
+            if (failures.length) {
+              console.error('BENCHMARK GATE FAILED:', failures);
+              process.exit(1);
+            }
+            console.log('All executed benchmark acceptance gates passed.');
+          "
+      - name: Upload benchmark reports as workflow artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: facenest-benchmark-reports
+          path: |
+            .facenest-test-data/provenance_report.json
+            .facenest-test-data/benchmark_results.json

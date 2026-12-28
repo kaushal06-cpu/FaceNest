@@ -70,11 +70,40 @@ from backend.core.video_maker import RESOLUTIONS, build_slideshow_mp4
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DIST_DIR = REPO_ROOT / "dist"
 ALLOWED_MEDIA_EXT = {
-    ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif",
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".bmp", ".heic", ".heif",
     ".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v",
     ".mp3", ".wav", ".m4a", ".aac", ".flac",
     ".pdf",
 }
+ALLOWED_IMAGE_EXT = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".bmp", ".heic", ".heif"}
+MAX_SELFIE_UPLOAD_BYTES = 25 * 1024 * 1024
+_BLOCKED_PATH_PARTS = {".ssh", ".aws", ".gnupg", ".kube"}
+_BLOCKED_ROOT_PREFIXES = ("/etc/", "/proc/", "/sys/", "/dev/", "/boot/", "/root/")
+
+
+def _reject_sensitive_path(target: Path) -> None:
+    raw = str(target)
+    if "\x00" in raw:
+        raise HTTPException(status_code=400, detail="Invalid path.")
+    lower = raw.replace("\\", "/").lower()
+    if any(lower.startswith(prefix) or lower == prefix.rstrip("/") for prefix in _BLOCKED_ROOT_PREFIXES):
+        raise HTTPException(status_code=403, detail="Access to system directories is blocked.")
+    parts_lower = {p.lower() for p in target.parts}
+    if parts_lower & _BLOCKED_PATH_PARTS:
+        raise HTTPException(status_code=403, detail="Access to credential directories is blocked.")
+    name_lower = target.name.lower()
+    if name_lower in {"key.properties", ".env"} or name_lower.endswith((".jks", ".keystore", ".pem")):
+        raise HTTPException(status_code=403, detail="Access to secret/signing files is blocked.")
+
+
+def _validate_output_extension(raw_path: str, required_ext: str) -> str:
+    if not raw_path or "\x00" in raw_path:
+        raise HTTPException(status_code=400, detail="Valid output path is required.")
+    target = Path(raw_path).resolve()
+    _reject_sensitive_path(target)
+    if target.suffix.lower() != required_ext:
+        raise HTTPException(status_code=400, detail=f"Output file must end with {required_ext}.")
+    return str(target)
 
 app = FastAPI(title="FaceNest Offline Local Backend", version="3.0.0")
 app.add_middleware(
@@ -213,6 +242,7 @@ def open_folder(body: dict[str, str]) -> dict[str, Any]:
     if not raw:
         raise HTTPException(status_code=400, detail="Folder path is required.")
     target = Path(raw).resolve()
+    _reject_sensitive_path(target)
     if not target.exists() or not target.is_dir():
         raise HTTPException(status_code=404, detail="Folder does not exist.")
     sys_name = platform.system()
@@ -227,7 +257,10 @@ def open_folder(body: dict[str, str]) -> dict[str, Any]:
 
 @app.get("/api/file")
 def serve_local_media(path: str = Query(...), download: bool = Query(False)):
+    if "\x00" in path:
+        raise HTTPException(status_code=400, detail="Invalid path.")
     target = Path(path).resolve()
+    _reject_sensitive_path(target)
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found.")
     if target.suffix.lower() not in ALLOWED_MEDIA_EXT:
@@ -496,10 +529,11 @@ class MakeVideoRequest(BaseModel):
 
 @app.post("/api/make-video")
 def api_make_video(req: MakeVideoRequest) -> dict[str, Any]:
+    safe_out = _validate_output_extension(req.output_path, ".mp4")
     try:
         return build_slideshow_mp4(
             req.image_paths,
-            req.output_path,
+            safe_out,
             seconds_per_image=req.seconds_per_image,
             resolution=req.resolution,
             fade_seconds=req.fade_seconds,
@@ -614,10 +648,11 @@ class ContactSheetRequest(BaseModel):
 
 @app.post("/api/contact-sheet-pdf")
 def api_contact_sheet_pdf(req: ContactSheetRequest) -> dict[str, Any]:
+    safe_out = _validate_output_extension(req.output_path, ".pdf")
     try:
         return generate_contact_sheet_pdf(
             req.image_paths,
-            req.output_path,
+            safe_out,
             title=req.title,
             cols=req.cols,
             rows=req.rows,
@@ -643,9 +678,14 @@ async def api_selfie_search(
             sys.path.insert(0, engine_dir)
         import facenest_sort  # type: ignore
 
-        suffix = Path(file.filename or "selfie.jpg").suffix or ".jpg"
+        suffix = Path(file.filename or "selfie.jpg").suffix.lower() or ".jpg"
+        if suffix not in ALLOWED_IMAGE_EXT:
+            raise HTTPException(status_code=400, detail="Only image files are supported for selfie search.")
+        raw_bytes = await file.read(MAX_SELFIE_UPLOAD_BYTES + 1)
+        if len(raw_bytes) > MAX_SELFIE_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Selfie image exceeds 25 MB limit.")
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-            tmp.write(await file.read())
+            tmp.write(raw_bytes)
             tmp_path = Path(tmp.name)
         try:
             engine = facenest_sort.load_engine(fast=False)
@@ -701,11 +741,12 @@ def api_person_video(run_id: str, cluster_id: str, body: dict[str, Any]) -> dict
         if not run:
             raise HTTPException(status_code=404, detail="Run not found.")
         out = str(Path(run["output_dir"]) / f"{cluster_id}_appearances.mp4")
+    safe_out = _validate_output_extension(out, ".mp4")
     return export_person_appearances_video(
         DB,
         run_id,
         cluster_id,
-        out,
+        safe_out,
         seconds_per_image=float(body.get("seconds_per_image", 2.0)),
         resolution=str(body.get("resolution", "1080p")),
         fade_seconds=float(body.get("fade_seconds", 0.35)),
@@ -717,13 +758,20 @@ def api_person_video(run_id: str, cluster_id: str, body: dict[str, Any]) -> dict
 # Serve rebuilt React UI
 # ----------------------------------------------------------------------
 if DIST_DIR.exists() and (DIST_DIR / "index.html").exists():
+    _DIST_RESOLVED = DIST_DIR.resolve()
     app.mount("/assets", StaticFiles(directory=str(DIST_DIR / "assets")), name="assets")
 
     @app.get("/{full_path:path}")
     def spa_fallback(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API route not found.")
-        candidate = DIST_DIR / full_path
-        if full_path and candidate.exists() and candidate.is_file():
-            return FileResponse(str(candidate))
-        return FileResponse(str(DIST_DIR / "index.html"))
+        if full_path and "\x00" not in full_path:
+            candidate = (_DIST_RESOLVED / full_path).resolve()
+            if (
+                candidate != _DIST_RESOLVED
+                and str(candidate).startswith(str(_DIST_RESOLVED) + "/")
+                and candidate.exists()
+                and candidate.is_file()
+            ):
+                return FileResponse(str(candidate))
+        return FileResponse(str(_DIST_RESOLVED / "index.html"))

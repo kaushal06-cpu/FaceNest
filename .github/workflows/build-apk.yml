@@ -1,7 +1,64 @@
-name: Build Android APK
-on: [push, workflow_dispatch]
+name: Build Android APK & App Bundle
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'flutter_app/**'
+      - '.github/workflows/build-apk.yml'
+  pull_request:
+    branches:
+      - main
+      - master
+    paths:
+      - 'flutter_app/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Build mode: auto (signed release if secrets exist, else smoke), release (require signing), or smoke'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - release
+          - smoke
+
+permissions:
+  contents: read
+
 jobs:
-  apk:
+  check-signing:
+    name: Check Release Signing Config
+    runs-on: ubuntu-latest
+    outputs:
+      has_signing: ${{ steps.detect.outputs.has_signing }}
+      requested_mode: ${{ steps.detect.outputs.requested_mode }}
+    steps:
+      - name: Inspect signing availability via env (never secrets in if:)
+        id: detect
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+        run: |
+          MODE="${INPUT_MODE:-auto}"
+          echo "requested_mode=$MODE" >> "$GITHUB_OUTPUT"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" && -n "${ANDROID_KEYSTORE_PASSWORD}" && -n "${ANDROID_KEY_ALIAS}" && -n "${ANDROID_KEY_PASSWORD}" ]]; then
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing secrets detected."
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release signing secrets are incomplete or missing. Play Store release artifacts will NOT be debug-signed."
+          fi
+
+  analyze-and-test:
+    name: Flutter Analyze & Test
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -16,37 +73,129 @@ jobs:
         with:
           channel: stable
           flutter-version: '3.35.7'
-      - run: bash scripts/fetch_models.sh
+          cache: true
+      - name: Fetch offline face recognition model
+        run: bash scripts/fetch_models.sh
+      - name: Verify bundled model integrity
+        run: |
+          test -s assets/models/w600k_mbf.onnx
+          BYTES=$(wc -c < assets/models/w600k_mbf.onnx)
+          echo "w600k_mbf.onnx size: ${BYTES} bytes"
+          test "$BYTES" -ge 10000000
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
-      - name: Decode release keystore (optional)
-        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+
+  release-signed:
+    name: Build Signed Production Release (APK + AAB)
+    needs: [check-signing, analyze-and-test]
+    if: ${{ needs.check-signing.outputs.has_signing == 'true' || needs.check-signing.outputs.requested_mode == 'release' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: flutter_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.35.7'
+          cache: true
+      - name: Fetch offline face recognition model
+        run: bash scripts/fetch_models.sh
+      - run: flutter pub get
+      - name: Validate & decode mandatory release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [[ -z "${ANDROID_KEYSTORE_BASE64}" || -z "${ANDROID_KEYSTORE_PASSWORD}" || -z "${ANDROID_KEY_ALIAS}" || -z "${ANDROID_KEY_PASSWORD}" ]]; then
+            echo "::error::Mandatory Play Store signing secrets are missing (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). Failing production release job rather than producing a debug-signed artifact."
+            exit 1
+          fi
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/release.jks
+          chmod 600 android/release.jks
+          test -s android/release.jks
           echo "ANDROID_KEYSTORE_PATH=$PWD/android/release.jks" >> "$GITHUB_ENV"
-      - name: Build release APK
+      - name: Build signed release APK
         env:
+          REQUIRE_RELEASE_SIGNING: 'true'
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release
-      - name: Build release App Bundle (Play Store)
+      - name: Build signed release App Bundle (Play Store)
         env:
+          REQUIRE_RELEASE_SIGNING: 'true'
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build appbundle --release
+      - name: Validate signed artifacts
+        run: |
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          AAB="build/app/outputs/bundle/release/app-release.aab"
+          test -s "$APK"
+          test -s "$AAB"
+          echo "APK size: $(wc -c < "$APK") bytes"
+          echo "AAB size: $(wc -c < "$AAB") bytes"
+          jarsigner -verify "$APK" | tail -n 5
+          jarsigner -verify "$AAB" | tail -n 5
+          sha256sum "$APK" "$AAB"
       - name: Clean temporary keystore
         if: always()
         run: rm -f android/release.jks
       - uses: actions/upload-artifact@v4
         with:
-          name: FaceNest-apk
+          name: FaceNest-production-release-apk
           path: flutter_app/build/app/outputs/flutter-apk/app-release.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: FaceNest-aab
+          name: FaceNest-production-release-aab
           path: flutter_app/build/app/outputs/bundle/release/app-release.aab
+
+  smoke-build:
+    name: Development Smoke Build (Debug-Signed — NOT for Play Store)
+    needs: [check-signing, analyze-and-test]
+    if: ${{ needs.check-signing.outputs.has_signing != 'true' && needs.check-signing.outputs.requested_mode != 'release' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: flutter_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.35.7'
+          cache: true
+      - name: Fetch offline face recognition model
+        run: bash scripts/fetch_models.sh
+      - run: flutter pub get
+      - name: Build debug-signed smoke APK (NOT for Play Store)
+        env:
+          REQUIRE_RELEASE_SIGNING: 'false'
+        run: |
+          echo "::warning::Building a DEVELOPMENT SMOKE APK because release signing secrets are not configured. Do NOT upload to Google Play."
+          flutter build apk --release
+      - name: Validate smoke APK
+        run: |
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK"
+          echo "Smoke APK size: $(wc -c < "$APK") bytes"
+          sha256sum "$APK"
+          mv "$APK" build/app/outputs/flutter-apk/FaceNest-SMOKE-NOT-FOR-PLAY-STORE.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FaceNest-smoke-debug-signed-apk-NOT-FOR-PLAY-STORE
+          path: flutter_app/build/app/outputs/flutter-apk/FaceNest-SMOKE-NOT-FOR-PLAY-STORE.apk

@@ -70,11 +70,19 @@ android {
     buildTypes {
         release {
             // Uses release keystore from key.properties or ANDROID_KEYSTORE_* env vars when present.
-            // Without a configured keystore, falls back to debug signing strictly for local/CI smoke builds.
+            // Production CI sets REQUIRE_RELEASE_SIGNING=true (or -PrequireReleaseSigning=true) to forbid debug signing.
+            val requireReleaseSigning =
+                (System.getenv("REQUIRE_RELEASE_SIGNING")?.equals("true", ignoreCase = true) == true) ||
+                    (project.findProperty("requireReleaseSigning")?.toString()?.equals("true", ignoreCase = true) == true)
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
+            } else if (requireReleaseSigning) {
+                throw GradleException(
+                    "FaceNest release keystore is required for production release builds. " +
+                        "Configure key.properties or ANDROID_KEYSTORE_PATH/PASSWORD/ALIAS/KEY_PASSWORD."
+                )
             } else {
-                logger.warn("FaceNest release keystore not configured; falling back to debug signing (NOT for Play Store upload).")
+                logger.warn("FaceNest release keystore not configured; falling back to debug signing (DEV SMOKE ONLY — NOT for Play Store upload).")
                 signingConfig = signingConfigs.getByName("debug")
             }
             isMinifyEnabled = false

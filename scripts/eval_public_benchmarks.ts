@@ -358,7 +358,7 @@ async function analyzeImageMirrored(
     ranCrowdTilePass = true;
   }
 
-  const rawDets = dets;
+  let rawDets = dets;
   const minHumanScore = crowdMode ? Math.max(0.3, Math.min(scoreThresh, 0.36)) : Math.max(0.42, Math.min(scoreThresh, 0.48));
   const minFacePx = crowdMode ? 12 : 18;
   let plausibleDets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
@@ -373,9 +373,9 @@ async function analyzeImageMirrored(
   if (plausibleDets.length === 0 && retryCloseup) {
     ranPaddedRetry = true;
     const p = padRgbaImage(img.rgba, img.width, img.height, 0.5);
-    const rd = (await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh)).filter((d) =>
-      isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx)
-    );
+    const rdRaw = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
+    if (rdRaw.length > rawDets.length) rawDets = rdRaw;
+    const rd = rdRaw.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
     if (rd.length > 0) {
       workRgba = p.padded;
       workW = p.width;
@@ -386,17 +386,15 @@ async function analyzeImageMirrored(
     } else {
       ranRot270Retry = true;
       const r270 = rotateRgbaQuarterTurn(img.rgba, img.width, img.height, 270);
-      const d270 = (await detectOnRgba(r270.rgba, r270.width, r270.height, inputSize, scoreThresh)).filter((d) =>
-        isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx)
-      );
+      const d270Raw = await detectOnRgba(r270.rgba, r270.width, r270.height, inputSize, scoreThresh);
+      if (d270Raw.length > rawDets.length) rawDets = d270Raw;
+      const d270 = d270Raw.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
       const rot270Clear = d270.length > 0 && d270.every((d) => d.score >= 0.72);
       ranRot90Retry = !rot270Clear;
       const r90 = rot270Clear ? null : rotateRgbaQuarterTurn(img.rgba, img.width, img.height, 90);
-      const d90 = r90
-        ? (await detectOnRgba(r90.rgba, r90.width, r90.height, inputSize, scoreThresh)).filter((d) =>
-            isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx)
-          )
-        : [];
+      const d90Raw = r90 ? await detectOnRgba(r90.rgba, r90.width, r90.height, inputSize, scoreThresh) : [];
+      if (d90Raw.length > rawDets.length) rawDets = d90Raw;
+      const d90 = d90Raw.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
       if (d270.length >= d90.length && d270.length > 0) {
         workRgba = r270.rgba;
         workW = r270.width;
@@ -416,6 +414,7 @@ async function analyzeImageMirrored(
   if (plausibleDets.length === 0 && !ranCrowdTilePass && Math.max(img.width, img.height) >= 700 && retryCloseup) {
     ranCrowdTilePass = true;
     const tiled = await detectCrowdTiled(img.rgba, img.width, img.height, inputSize, scoreThresh, dets);
+    if (tiled.length > rawDets.length) rawDets = tiled;
     const tp = tiled.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore, minFacePx));
     if (tp.length > 0) {
       workRgba = img.rgba;
