@@ -722,7 +722,7 @@ test('resolveScanSettings handles all 16 combinations of scan toggles consistent
           if (crowdMode) {
             assert.ok(s.inputSize >= 480, 'Crowd mode must keep detector resolution >= 480');
             assert.ok(s.decodeMaxSide >= 1400, 'Crowd mode must keep decode size >= 1400 for tiling');
-            assert.equal(s.detScoreThreshold, 0.38);
+            assert.equal(s.detScoreThreshold, 0.36);
           } else if (fastMode) {
             assert.equal(s.inputSize, 320);
             assert.equal(s.decodeMaxSide, 640);
@@ -827,4 +827,152 @@ test('splitFaceToNewCluster assigns the smallest unused consecutive Person N lab
   const next = splitFaceToNewCluster(base, 'p1', 'f2');
   const created = next.clusters.find((c) => c.face_ids.includes('f2'));
   assert.equal(created?.name, 'Person 2');
+});
+
+test('resolveScanSettings guarantees identical detection parameters on phone and PC', async () => {
+  const { resolveScanSettings } = await import('../utils/browserFaceClient');
+  for (const fastMode of [false, true]) {
+    for (const retryCloseup of [false, true]) {
+      for (const crowdMode of [false, true]) {
+        for (const speedProfile of ['responsive', 'fast'] as const) {
+          const pc = resolveScanSettings({ fastMode, retryCloseup, crowdMode, speedProfile, isLowRamDevice: false });
+          const phone = resolveScanSettings({ fastMode, retryCloseup, crowdMode, speedProfile, isLowRamDevice: true });
+          assert.equal(phone.inputSize, pc.inputSize);
+          assert.equal(phone.decodeMaxSide, pc.decodeMaxSide);
+          assert.equal(phone.detScoreThreshold, pc.detScoreThreshold);
+        }
+      }
+    }
+  }
+});
+
+test('computeAllRankedShots ranks ALL photos per person with 6-factor breakdown', async () => {
+  const { computeAllRankedShots } = await import('../utils/scrfdMath');
+  const res = {
+    run_id: 'r',
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.42,
+    match_threshold: 0.42,
+    total_images_scanned: 3,
+    model_name: 'm',
+    provider: 'WASM',
+    cache_hits: 0,
+    images_per_sec: 1,
+    elapsed_seconds: 1,
+    all_faces: [
+      { face_id: 'f1', photo_path: 'blurry.jpg', bbox: [0, 0, 50, 50], bbox_norm: [0.05, 0.05, 0.15, 0.15] as [number, number, number, number], det_score: 0.65, blur_score: 20, face_size_px: 50, embedding: [1, 0] },
+      { face_id: 'f2', photo_path: 'sharp.jpg', bbox: [0, 0, 180, 180], bbox_norm: [0.3, 0.25, 0.7, 0.65] as [number, number, number, number], det_score: 0.96, blur_score: 210, face_size_px: 180, embedding: [1, 0] },
+      { face_id: 'f3', photo_path: 'mid.jpg', bbox: [0, 0, 110, 110], bbox_norm: [0.2, 0.2, 0.45, 0.45] as [number, number, number, number], det_score: 0.85, blur_score: 110, face_size_px: 110, embedding: [1, 0] },
+    ],
+    clusters: [{ cluster_id: 'p1', name: 'Asha', is_named: true, face_ids: ['f1', 'f2', 'f3'], centroid: [1, 0] }],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+  const ranked = computeAllRankedShots(res);
+  assert.equal(ranked.length, 1);
+  assert.equal(ranked[0].shots.length, 3);
+  assert.equal(ranked[0].shots[0].photo_path, 'sharp.jpg');
+  assert.equal(ranked[0].shots[2].photo_path, 'blurry.jpg');
+  const bd = ranked[0].shots[0].breakdown;
+  assert.ok(bd);
+  for (const key of ['sharpness', 'openEyes', 'smile', 'pose', 'light', 'framing', 'total'] as const) {
+    assert.ok(Number.isFinite(bd[key]) && bd[key] >= 0 && bd[key] <= 1);
+  }
+});
+
+test('computePhotoTimelineByDate groups items by filename date descending with people names', async () => {
+  const { computePhotoTimelineByDate } = await import('../utils/scrfdMath');
+  const buckets = computePhotoTimelineByDate(
+    [
+      { id: 'p1', name: 'IMG_20230105_120000.jpg' },
+      { id: 'p2', name: 'IMG_20240615_093000.jpg' },
+      { id: 'p3', name: '2024-06-15_evening.jpg' },
+      { id: 'p4', name: 'random.jpg' },
+    ],
+    {
+      run_id: 'r',
+      input_dir: 'in',
+      output_dir: 'out',
+      similarity_threshold: 0.42,
+      match_threshold: 0.42,
+      total_images_scanned: 4,
+      model_name: 'm',
+      provider: 'WASM',
+      cache_hits: 0,
+      images_per_sec: 1,
+      elapsed_seconds: 1,
+      all_faces: [
+        { face_id: 'f1', photo_path: 'p2', bbox: [0, 0, 100, 100], det_score: 0.9, blur_score: 100, face_size_px: 100, embedding: [1, 0] },
+        { face_id: 'f2', photo_path: 'p1', bbox: [0, 0, 100, 100], det_score: 0.9, blur_score: 100, face_size_px: 100, embedding: [0, 1] },
+      ],
+      clusters: [
+        { cluster_id: 'c1', name: 'Asha', is_named: true, face_ids: ['f1'], centroid: [1, 0] },
+        { cluster_id: 'c2', name: 'Ravi', is_named: true, face_ids: ['f2'], centroid: [0, 1] },
+      ],
+      review_faces: [],
+      no_face_paths: [],
+      unreadable_files: [],
+      copy_actions: [],
+    }
+  );
+  assert.equal(buckets[0].dateKey, '2024-06-15');
+  assert.equal(buckets[0].photoCount, 2);
+  assert.deepEqual(buckets[0].peopleNames, ['Asha']);
+  assert.equal(buckets[1].dateKey, '2023-01-05');
+  assert.deepEqual(buckets[1].peopleNames, ['Ravi']);
+  assert.equal(buckets[2].dateKey, 'Unknown date');
+});
+
+test('moveAllFlaggedFaces exposes blockedMoves and forceMoveFaceIntoCluster allows photo-in-photo override', async () => {
+  const { moveAllFlaggedFaces, forceMoveFaceIntoCluster } = await import('../utils/suspiciousMatches');
+  const base = {
+    run_id: 'r',
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.42,
+    match_threshold: 0.42,
+    total_images_scanned: 1,
+    model_name: 'm',
+    provider: 'WASM',
+    cache_hits: 0,
+    images_per_sec: 1,
+    elapsed_seconds: 1,
+    all_faces: [
+      { face_id: 'f_live', photo_path: 'frame.jpg', bbox: [0, 0, 100, 100], det_score: 0.9, blur_score: 120, face_size_px: 100, embedding: [1, 0] },
+      { face_id: 'f_print', photo_path: 'frame.jpg', bbox: [120, 0, 220, 100], det_score: 0.9, blur_score: 100, face_size_px: 100, embedding: [0.95, 0.31] },
+    ],
+    clusters: [
+      { cluster_id: 'c1', name: 'Asha', is_named: true, face_ids: ['f_live'], centroid: [1, 0] },
+      { cluster_id: 'c2', name: 'Person 2', is_named: false, face_ids: ['f_print'], centroid: [0.95, 0.31] },
+    ],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+  const outcome = moveAllFlaggedFaces(base, [
+    {
+      faceId: 'f_print',
+      clusterId: 'c2',
+      clusterName: 'Person 2',
+      photoPath: 'frame.jpg',
+      ownSimilarity: 0.2,
+      closestOtherClusterId: 'c1',
+      closestOtherClusterName: 'Asha',
+      closestOtherSimilarity: 0.95,
+      reason: 'closer to Asha',
+    },
+  ]);
+  assert.equal(outcome.movedCount, 0);
+  assert.equal(outcome.blockedMoves.length, 1);
+  assert.equal(outcome.blockedMoves[0].existingFaceId, 'f_live');
+  assert.equal(outcome.blockedMoves[0].targetClusterId, 'c1');
+
+  const forced = forceMoveFaceIntoCluster(base, 'c2', 'c1', 'f_print');
+  const c1 = forced.clusters.find((c) => c.cluster_id === 'c1');
+  assert.ok(c1?.face_ids.includes('f_live'));
+  assert.ok(c1?.face_ids.includes('f_print'));
 });

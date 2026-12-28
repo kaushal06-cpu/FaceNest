@@ -556,46 +556,202 @@ export function formatDuration(seconds: number | null | undefined): string {
   return `${s}s`;
 }
 
+export interface ShotQualityBreakdown {
+  sharpness: number;
+  openEyes: number;
+  smile: number;
+  pose: number;
+  light: number;
+  framing: number;
+  total: number;
+}
+
 export interface BrowserBestShot {
   cluster_id: string;
   name: string;
   photo_path: string;
+  face_id?: string;
   quality_score: number;
   blur_score: number;
   det_score: number;
+  breakdown?: ShotQualityBreakdown;
+}
+
+export interface PersonRankedShots {
+  cluster_id: string;
+  name: string;
+  shots: BrowserBestShot[];
+}
+
+export function scoreFaceShotFactors(
+  f: EngineFaceObservation,
+  lightScore?: number
+): ShotQualityBreakdown {
+  const sharpness = Math.max(0, Math.min(1, f.blur_score / 220));
+  // Open-eyes proxy from eye detection confidence + horizontal eye alignment stability
+  let openEyes = Math.max(0, Math.min(1, f.det_score));
+  let smile = 0.5;
+  let pose = 0.6;
+  const kp = f.landmarks_5;
+  if (kp && kp.length === 5) {
+    const [le, re, nose, lm, rm] = kp;
+    const eyeDx = re[0] - le[0];
+    const eyeDy = re[1] - le[1];
+    const eyeDist = Math.hypot(eyeDx, eyeDy);
+    if (eyeDist > 1e-3) {
+      // Smile cue: wider mouth corners relative to eye spacing
+      const mouthW = Math.hypot(rm[0] - lm[0], rm[1] - lm[1]);
+      const mouthRatio = mouthW / eyeDist;
+      smile = Math.max(0, Math.min(1, (mouthRatio - 0.62) / 0.45));
+      // Pose cue: nose centered horizontally between eyes + low head roll
+      const eyeMidX = (le[0] + re[0]) / 2;
+      const yawOffset = Math.abs(nose[0] - eyeMidX) / eyeDist;
+      const rollSin = Math.abs(eyeDy) / eyeDist;
+      pose = Math.max(0, Math.min(1, 1 - yawOffset * 1.4 - rollSin * 0.9));
+      // Open-eyes cue rewards clear frontal eyes
+      openEyes = Math.max(0, Math.min(1, f.det_score * (0.75 + 0.25 * pose)));
+    }
+  }
+  const light =
+    typeof lightScore === 'number' && Number.isFinite(lightScore)
+      ? Math.max(0, Math.min(1, lightScore))
+      : 0.65;
+  // Framing: face size + distance from image center (when bbox_norm is present)
+  const sizeNorm = Math.max(0, Math.min(1, f.face_size_px / 220));
+  let centerNorm = 0.65;
+  if (f.bbox_norm && f.bbox_norm.length === 4) {
+    const cx = (f.bbox_norm[0] + f.bbox_norm[2]) / 2;
+    const cy = (f.bbox_norm[1] + f.bbox_norm[3]) / 2;
+    const dist = Math.hypot(cx - 0.5, cy - 0.44);
+    centerNorm = Math.max(0, Math.min(1, 1 - dist * 1.3));
+  }
+  const framing = 0.65 * sizeNorm + 0.35 * centerNorm;
+  const total =
+    0.26 * sharpness +
+    0.16 * openEyes +
+    0.14 * smile +
+    0.18 * pose +
+    0.10 * light +
+    0.16 * framing;
+  return {
+    sharpness: Number(sharpness.toFixed(3)),
+    openEyes: Number(openEyes.toFixed(3)),
+    smile: Number(smile.toFixed(3)),
+    pose: Number(pose.toFixed(3)),
+    light: Number(light.toFixed(3)),
+    framing: Number(framing.toFixed(3)),
+    total: Number(total.toFixed(3)),
+  };
 }
 
 export function computeBestShots(result: EngineImportResult): BrowserBestShot[] {
+  const ranked = computeAllRankedShots(result);
+  return ranked.map((r) => r.shots[0]).filter((s): s is BrowserBestShot => Boolean(s));
+}
+
+/**
+ * Ranks ALL photos of every person (best to worst) by sharpness, open eyes, smile, pose, light, and framing.
+ */
+export function computeAllRankedShots(
+  result: EngineImportResult,
+  lightByPhoto?: Map<string, number>
+): PersonRankedShots[] {
   const faceMap = new Map<string, EngineFaceObservation>();
   for (const f of result.all_faces ?? []) faceMap.set(f.face_id, f);
 
-  const out: BrowserBestShot[] = [];
+  const out: PersonRankedShots[] = [];
   for (const cluster of result.clusters) {
-    let best: EngineFaceObservation | null = null;
-    let bestScore = -1;
+    const shots: BrowserBestShot[] = [];
     for (const fid of cluster.face_ids) {
       const f = faceMap.get(fid);
       if (!f) continue;
-      const sharpNorm = Math.min(1, f.blur_score / 250);
-      const sizeNorm = Math.min(1, f.face_size_px / 220);
-      const q = 0.45 * sharpNorm + 0.35 * f.det_score + 0.20 * sizeNorm;
-      if (q > bestScore) {
-        bestScore = q;
-        best = f;
-      }
-    }
-    if (best) {
-      out.push({
+      const bd = scoreFaceShotFactors(f, lightByPhoto?.get(f.photo_path));
+      shots.push({
         cluster_id: cluster.cluster_id,
         name: cluster.name,
-        photo_path: best.photo_path,
-        quality_score: Number(bestScore.toFixed(3)),
-        blur_score: best.blur_score,
-        det_score: best.det_score,
+        photo_path: f.photo_path,
+        face_id: f.face_id,
+        quality_score: bd.total,
+        blur_score: f.blur_score,
+        det_score: f.det_score,
+        breakdown: bd,
       });
+    }
+    shots.sort((a, b) => b.quality_score - a.quality_score);
+    if (shots.length > 0) {
+      out.push({ cluster_id: cluster.cluster_id, name: cluster.name, shots });
     }
   }
   return out;
+}
+
+export interface DateTimelineBucket {
+  dateKey: string; // YYYY-MM-DD or 'Unknown date'
+  label: string;
+  photoIds: string[];
+  peopleNames: string[];
+  photoCount: number;
+}
+
+/**
+ * Extracts a YYYY-MM-DD date string from common camera filenames (e.g. IMG_20240512_103000.jpg)
+ * or falls back to file.lastModified.
+ */
+export function inferPhotoDateKey(fileName: string, lastModifiedMs?: number): string {
+  const m1 = /(20\d{2})[-_](0[1-9]|1[0-2])[-_](0[1-9]|[12]\d|3[01])/.exec(fileName);
+  if (m1) return `${m1[1]}-${m1[2]}-${m1[3]}`;
+  const m2 = /(?:IMG|VID|PXL|DSC|WA|Screenshot)[-_]?(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])/i.exec(fileName);
+  if (m2) return `${m2[1]}-${m2[2]}-${m2[3]}`;
+  if (typeof lastModifiedMs === 'number' && Number.isFinite(lastModifiedMs) && lastModifiedMs > 0) {
+    const d = new Date(lastModifiedMs);
+    const y = d.getFullYear();
+    const mo = String(d.getMonth() + 1).padStart(2, '0');
+    const da = String(d.getDate()).padStart(2, '0');
+    return `${y}-${mo}-${da}`;
+  }
+  return 'Unknown date';
+}
+
+export function computePhotoTimelineByDate(
+  items: Array<{ id: string; name: string; lastModified?: number }>,
+  result: EngineImportResult
+): DateTimelineBucket[] {
+  const photoToPeople = new Map<string, Set<string>>();
+  const faceById = new Map<string, EngineFaceObservation>();
+  for (const f of result.all_faces ?? []) faceById.set(f.face_id, f);
+  for (const c of result.clusters) {
+    for (const fid of c.face_ids) {
+      const f = faceById.get(fid);
+      if (!f) continue;
+      const set = photoToPeople.get(f.photo_path) ?? new Set<string>();
+      set.add(c.name);
+      photoToPeople.set(f.photo_path, set);
+    }
+  }
+
+  const buckets = new Map<string, { photoIds: string[]; people: Set<string> }>();
+  for (const it of items) {
+    const key = inferPhotoDateKey(it.name, it.lastModified);
+    const b = buckets.get(key) ?? { photoIds: [], people: new Set<string>() };
+    b.photoIds.push(it.id);
+    const pSet = photoToPeople.get(it.id) ?? photoToPeople.get(it.name);
+    if (pSet) for (const n of pSet) b.people.add(n);
+    buckets.set(key, b);
+  }
+
+  return Array.from(buckets.entries())
+    .sort((a, b) => {
+      if (a[0] === 'Unknown date') return 1;
+      if (b[0] === 'Unknown date') return -1;
+      return b[0].localeCompare(a[0]);
+    })
+    .map(([dateKey, v]) => ({
+      dateKey,
+      label: dateKey,
+      photoIds: v.photoIds,
+      peopleNames: Array.from(v.people).sort(),
+      photoCount: v.photoIds.length,
+    }));
 }
 
 export interface BrowserTogetherAlbum {

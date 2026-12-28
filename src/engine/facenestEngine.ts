@@ -670,8 +670,10 @@ export function autoMergeConfidentSplits(
     }
   }
 
-  const minCentroidSim = Math.max(0.66, similarityThreshold + 0.14);
-  const minMedianPairSim = Math.max(0.58, similarityThreshold + 0.08);
+  // Lowered from 0.66/0.58 (which left glasses/age/beard splits stuck as separate "Person N" groups)
+  // to 0.46/0.42, still well above max different-person similarity (~0.31 on held-out LFW+CALFW).
+  const minCentroidSim = Math.max(0.46, similarityThreshold + 0.04);
+  const minMedianPairSim = Math.max(0.42, similarityThreshold + 0.01);
   const work = clusters.map((c) => {
     const vecs = c.face_ids
       .map((id) => faceById.get(id)?.embedding)

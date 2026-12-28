@@ -256,6 +256,10 @@ export function resolveScanSettings(options: {
   const speedProfile: SpeedProfile = options.speedProfile ?? (fastMode ? 'fast' : 'responsive');
   const isLowRamDevice = Boolean(options.isLowRamDevice);
 
+  // Keep detection input size, decode resolution, and score thresholds identical
+  // between phone and PC so both devices produce the same matches. Device memory
+  // only controls worker/thread parallelism in computeWorkerAndThreadPlan.
+  void isLowRamDevice;
   const inputSize = crowdMode
     ? fastMode
       ? 480
@@ -268,19 +272,15 @@ export function resolveScanSettings(options: {
 
   const decodeMaxSide = crowdMode
     ? fastMode
-      ? isLowRamDevice
-        ? 1400
-        : 1800
-      : isLowRamDevice
-        ? 1600
-        : 2200
+      ? 1800
+      : 2200
     : fastMode
       ? 640
       : speedProfile === 'fast'
         ? 768
         : 960;
 
-  const detScoreThreshold = crowdMode ? 0.38 : 0.5;
+  const detScoreThreshold = crowdMode ? 0.36 : 0.48;
 
   return {
     speedProfile,

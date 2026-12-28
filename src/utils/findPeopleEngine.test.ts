@@ -4,6 +4,7 @@ import {
   applyDecisionToMatches,
   applyPersonFeedback,
   assessFaceQuality,
+  buildAllDetectedFaceGroups,
   buildFaceGroupSuggestions,
   buildFindMatchId,
   buildFindPeopleCsv,
@@ -431,5 +432,42 @@ test('3 people x 330 matches: Confirm/Reject only touch targeted IDs, counts alw
   assert.equal(cStrict.confirmed, 1 + maybeIds.length);
   assert.equal(cStrict.rejected, 1);
   assert.equal(cStrict.pending + cStrict.confirmed + cStrict.rejected, cStrict.total);
+});
+
+test('buildAllDetectedFaceGroups groups ALL detected faces including below-threshold ones for approval', () => {
+  const alice = makePerson('alice', 'Alice', [[1, 0, 0, 0]]);
+  // One strong match face + one below-threshold face that is still close to Alice's group centroid
+  const strongVec = unitVec([0.98, 0.2, 0, 0]);
+  const belowThreshVec = unitVec([0.41, 0.91, 0, 0]);
+  // Check cosine(strongVec, belowThreshVec) ≈ 0.58 >= 0.44, cosine(alice, belowThreshVec) = 0.41 < 0.48
+  const unrelatedVec = unitVec([0, 0, 1, 0]);
+
+  const scanned: Array<{ sourceItem: FindSearchSourceItem; faces: FindDetectedFace[] }> = [
+    {
+      sourceItem: { id: 's1', sourceKind: 'image', fileName: 'alice_clear.jpg', relPath: 'alice_clear.jpg' },
+      faces: [{ faceIndex: 0, bboxNorm: [0.1, 0.1, 0.4, 0.4], detScore: 0.96, blurScore: 180, faceSizePx: 140, embedding: strongVec }],
+    },
+    {
+      sourceItem: { id: 's2', sourceKind: 'image', fileName: 'alice_hard.jpg', relPath: 'alice_hard.jpg' },
+      faces: [{ faceIndex: 0, bboxNorm: [0.1, 0.1, 0.4, 0.4], detScore: 0.85, blurScore: 90, faceSizePx: 80, embedding: belowThreshVec }],
+    },
+    {
+      sourceItem: { id: 's3', sourceKind: 'image', fileName: 'stranger.jpg', relPath: 'stranger.jpg' },
+      faces: [{ faceIndex: 0, bboxNorm: [0.1, 0.1, 0.4, 0.4], detScore: 0.92, blurScore: 160, faceSizePx: 120, embedding: unrelatedVec }],
+    },
+  ];
+
+  const existing = rematchAllSources(scanned, [alice], { confidentThreshold: 0.55, possibleThreshold: 0.48 });
+  assert.equal(existing.length, 1); // Only s1 matched directly above 0.48
+  const groups = buildAllDetectedFaceGroups(scanned, existing, [alice], {
+    groupSimilarityThreshold: 0.44,
+    groupMatchThreshold: 0.36,
+  });
+  assert.ok(groups.length >= 1, 'Expected at least 1 matched face group');
+  const aliceGroup = groups.find((g) => g.personId === 'alice');
+  assert.ok(aliceGroup, 'Expected Alice group');
+  assert.equal(aliceGroup!.allFaces.length, 2, 'Group must include BOTH matched and below-threshold face');
+  assert.equal(aliceGroup!.newSuggestedFaces.length, 1, 'Below-threshold photo must appear as an approval suggestion');
+  assert.equal(aliceGroup!.newSuggestedFaces[0].sourceItem.id, 's2');
 });
 

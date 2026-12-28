@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
   Check,
+  ClipboardPaste,
   Columns2,
   Download,
   FileText,
@@ -14,12 +15,18 @@ import {
   Loader2,
   Play,
   RotateCcw,
+  Share2,
   SlidersHorizontal,
   Trash2,
   Upload,
   UserX,
   X,
 } from 'lucide-react';
+import {
+  buildUnsupportedPasteNote,
+  extractFilesFromClipboardEvent,
+  readFilesFromClipboardButton,
+} from '../utils/clipboardUpload';
 import { backendApi, runZipUrl } from '../api/backendClient';
 import {
   cosineSimilarity,
@@ -93,10 +100,12 @@ import {
 import {
   findSuggestedClusterMerges,
   findSuspiciousMatches,
+  forceMoveFaceIntoCluster,
   getGroupPhotoIds,
   moveAllFlaggedFaces,
   moveFaceToCluster,
   runMergeAllFixedPoint,
+  type BlockedSamePhotoMove,
   type SuspiciousMatchFlag,
 } from '../utils/suspiciousMatches';
 import {
@@ -248,6 +257,11 @@ export function SortView({
   const [showSuggestedMerges, setShowSuggestedMerges] = useState(false);
   const [excludedMergePairIds, setExcludedMergePairIds] = useState<Set<string>>(new Set());
   const [comparePair, setComparePair] = useState<{ targetId: string; sourceId: string } | null>(null);
+  const [showSameDiffQueue, setShowSameDiffQueue] = useState(false);
+  const [sameDiffIdx, setSameDiffIdx] = useState(0);
+  const [skippedSameDiffIds, setSkippedSameDiffIds] = useState<Set<string>>(new Set());
+  const [blockedMoves, setBlockedMoves] = useState<BlockedSamePhotoMove[]>([]);
+  const [lastRunModeSummary, setLastRunModeSummary] = useState<string | null>(null);
   const [showRecentActions, setShowRecentActions] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [lastRegroupDiff, setLastRegroupDiff] = useState<{
@@ -940,6 +954,11 @@ export function SortView({
       await deleteDraftRecord('sort_job_checkpoint').catch(() => {});
       onBrowserRunReady(savedRun);
       setSelectedClusterId(savedRun.result.clusters[0]?.cluster_id ?? null);
+      setLastRunModeSummary(
+        `Speed: ${fastMode ? 'Fast' : speedProfile} · Retry close-up: ${retryCloseup ? 'On' : 'Off'} · Crowd tiles: ${crowdMode ? 'On' : 'Off'} · Graphics: ${savedRun.provider || 'WASM'}${
+          progress?.gpuStatus === 'fallback' && progress.gpuReason ? ` (fallback: ${progress.gpuReason})` : ''
+        }`
+      );
       void refreshStorage();
       setNotice(
         `Sorted ${savedRun.result.total_images_scanned} item(s) into ${savedRun.result.clusters.length} people (${savedRun.imagesPerSec.toFixed(1)} img/s · ${savedRun.elapsedSeconds.toFixed(1)}s total · saved to History).`
@@ -1280,10 +1299,11 @@ export function SortView({
     await flushPaint();
     try {
       const outcome = moveAllFlaggedFaces(activeBrowserRun.result, suspiciousFlags);
+      setBlockedMoves(outcome.blockedMoves);
       if (outcome.movedCount === 0) {
         setNotice(
-          outcome.skippedSamePhotoCount > 0
-            ? `Skipped ${outcome.skippedSamePhotoCount} move(s) to avoid placing two faces from the same photo in one person.`
+          outcome.blockedMoves.length > 0
+            ? `${outcome.blockedMoves.length} move(s) paused — same photo appears in both groups (photo-in-photo?). Compare both faces below to decide.`
             : 'No flagged faces had a target suggestion.'
         );
         return;
@@ -1292,13 +1312,31 @@ export function SortView({
       setSuspiciousFlags(null);
       setNotice(
         `Moved ${outcome.movedCount} face(s)` +
-          (outcome.skippedSamePhotoCount > 0
-            ? ` (${outcome.skippedSamePhotoCount} skipped for same-photo safety)`
+          (outcome.blockedMoves.length > 0
+            ? ` (${outcome.blockedMoves.length} paused for same-photo comparison below)`
             : '') +
           '. Use Undo if any are wrong.'
       );
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    const pasted = extractFilesFromClipboardEvent(e, 'pasted_sort');
+    if (pasted.length === 0) return;
+    e.preventDefault();
+    void ingestFiles(pasted, false);
+    setNotice(`Pasted ${pasted.length} file(s).`);
+  };
+
+  const handlePasteButton = async () => {
+    const res = await readFilesFromClipboardButton(['images', 'videos', 'pdfs', 'zips'], 'pasted_sort');
+    if (res.files.length > 0) {
+      void ingestFiles(res.files, false);
+      setNotice(res.notice ?? `Pasted ${res.files.length} photo(s).`);
+    } else if (res.notice) {
+      setNotice(res.notice);
     }
   };
 
@@ -1520,6 +1558,54 @@ export function SortView({
       `Downloaded ${entries.length} ${usedThumbOnly ? 'thumbnail preview(s)' : 'photo(s)'} for ${cluster.name}.` +
         (usedThumbOnly ? ' Reselect original files above for full-resolution ZIPs.' : '')
     );
+  };
+
+  const handleSharePerson = async (clusterId: string) => {
+    const cluster = activeResult?.clusters.find((c) => c.cluster_id === clusterId);
+    if (!cluster || !activeBrowserRun) return;
+    const allPaths = cluster.photo_paths ?? [];
+    const paths = includeGroupInPersonZip
+      ? allPaths
+      : allPaths.filter((p) => !groupPhotoIds.has(p));
+    const entries: Array<{ name: string; data: Uint8Array }> = [];
+    const used = new Set<string>();
+    for (const pid of paths) {
+      const rec = itemById.get(pid);
+      if (!rec || !rec.blob || rec.blob.size === 0) continue;
+      let nm = rec.name;
+      let n = 1;
+      while (used.has(nm.toLowerCase())) {
+        const dot = rec.name.lastIndexOf('.');
+        nm = dot >= 0 ? `${rec.name.slice(0, dot)}_${n}${rec.name.slice(dot)}` : `${rec.name}_${n}`;
+        n++;
+      }
+      used.add(nm.toLowerCase());
+      entries.push({ name: nm, data: new Uint8Array(await rec.blob.arrayBuffer()) });
+    }
+    if (entries.length === 0) {
+      setNotice(`No previewable photos available to share for ${cluster.name}.`);
+      return;
+    }
+    const zipBlob = createZipBlob(entries);
+    const filename = `${sanitizeFilename(cluster.name)}_photos.zip`;
+    const zipFile = new File([zipBlob], filename, { type: 'application/zip' });
+    const summaryText = `${cluster.name}: ${entries.length} photo(s) sorted in FaceNest.`;
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && navigator.canShare?.({ files: [zipFile] })) {
+        await navigator.share({ title: `${cluster.name} photos`, text: summaryText, files: [zipFile] });
+        setNotice(`Shared ${entries.length} photo(s) for ${cluster.name}.`);
+        return;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+    }
+    triggerBlobDownload(zipBlob, filename);
+    try {
+      await navigator.clipboard?.writeText(summaryText);
+    } catch {
+      // ignore clipboard refusal
+    }
+    setNotice(`Downloaded ${filename} and copied summary for ${cluster.name} (browser does not support direct file share).`);
   };
 
   const handleDownloadAllSortedZip = async (only?: unknown) => {
@@ -1903,23 +1989,25 @@ export function SortView({
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         <div className="lg:col-span-7 space-y-5">
           <div
+            tabIndex={0}
+            onPaste={handlePaste}
             onDragOver={(e) => {
               e.preventDefault();
               setIsDragging(true);
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={handleDrop}
-            className={`fn-card p-6 space-y-5 fn-transition ${
+            className={`fn-card p-6 space-y-5 fn-transition focus:outline-none focus:ring-1 focus:ring-[var(--fn-accent)] ${
               isDragging ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]' : ''
             }`}
           >
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-muted)] font-medium">
-                  Pick or drop photos, folders, or PDFs
+                  Pick, drop, or paste photos, folders, or PDFs
                 </p>
                 <span className="text-[11px] text-[var(--fn-muted)] hidden sm:inline-flex items-center gap-1">
-                  <Upload className="w-3 h-3" /> Drag &amp; drop enabled
+                  <Upload className="w-3 h-3" /> Drag &amp; drop / Ctrl+V
                 </span>
               </div>
 
@@ -1956,9 +2044,18 @@ export function SortView({
                   <Upload className="w-4 h-4" />
                   Choose ZIP
                 </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePasteButton()}
+                  className="px-3.5 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 fn-transition cursor-pointer"
+                >
+                  <ClipboardPaste className="w-4 h-4" />
+                  Paste
+                </button>
               </div>
               <p className="text-[11px] text-[var(--fn-muted)]">
-                On phone browsers where folder picking is unsupported, use <strong>Choose photos</strong> for multi-selection.
+                On phone browsers where folder picking is unsupported, use <strong>Choose photos</strong> for multi-selection.{' '}
+                {buildUnsupportedPasteNote(['images', 'videos', 'pdfs', 'zips'])}
               </p>
 
               {uploadStats && (
@@ -2846,6 +2943,10 @@ export function SortView({
                   ? ` · ${activeResult.images_per_sec.toFixed(1)}/s`
                   : ''}
               </p>
+              <p className="text-[11px] text-[var(--fn-muted)] mt-0.5 tabular-nums">
+                {lastRunModeSummary ??
+                  `Speed: ${fastMode ? 'Fast' : speedProfile} · Retry close-up: ${retryCloseup ? 'On' : 'Off'} · Crowd tiles: ${crowdMode ? 'On' : 'Off'} · Graphics: ${activeResult.provider || 'WASM'}`}
+              </p>
             </div>
 
             <div className="flex flex-col items-start lg:items-end gap-2.5">
@@ -2888,13 +2989,29 @@ export function SortView({
                   </button>
                 )}
                 {activeBrowserRun && suggestedMerges.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowSuggestedMerges((s) => !s)}
-                    className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <GitMerge className="w-3.5 h-3.5" /> Merge split groups ({suggestedMerges.length})
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSameDiffQueue((s) => !s);
+                        setSameDiffIdx(0);
+                      }}
+                      className={`px-3.5 py-2 border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+                        showSameDiffQueue
+                          ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[var(--fn-accent)]'
+                          : 'border-[var(--fn-border)] hover:border-[var(--fn-accent)]'
+                      }`}
+                    >
+                      <Columns2 className="w-3.5 h-3.5" /> Same or different? ({suggestedMerges.filter((p) => !skippedSameDiffIds.has(p.id)).length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowSuggestedMerges((s) => !s)}
+                      className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <GitMerge className="w-3.5 h-3.5" /> Merge split groups ({suggestedMerges.length})
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -2913,6 +3030,103 @@ export function SortView({
               </div>
             </div>
           </div>
+
+          {/* Upgrade 2: "Same or different?" pair-review queue */}
+          {showSameDiffQueue && activeBrowserRun && (() => {
+            const queue = suggestedMerges.filter((p) => !skippedSameDiffIds.has(p.id));
+            if (queue.length === 0) {
+              return (
+                <div className="fn-card p-4 border border-[var(--fn-border)] flex items-center justify-between gap-2 text-xs">
+                  <span>All suggested pairs have been reviewed.</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSameDiffQueue(false)}
+                    className="text-[var(--fn-muted)] cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+              );
+            }
+            const pair = queue[Math.min(sameDiffIdx, queue.length - 1)];
+            const allFaces = activeResult.all_faces ?? [];
+            const cA = activeResult.clusters.find((c) => c.cluster_id === pair.targetClusterId);
+            const cB = activeResult.clusters.find((c) => c.cluster_id === pair.sourceClusterId);
+            const fA = cA ? allFaces.find((f) => cA.face_ids.includes(f.face_id)) : undefined;
+            const fB = cB ? allFaces.find((f) => cB.face_ids.includes(f.face_id)) : undefined;
+            const recA = fA ? itemById.get(fA.photo_path) : undefined;
+            const recB = fB ? itemById.get(fB.photo_path) : undefined;
+            return (
+              <div className="fn-card p-4 border border-[var(--fn-accent)] space-y-3">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-medium">
+                    Same or different? ({Math.min(sameDiffIdx + 1, queue.length)} of {queue.length}) · {(pair.similarity * 100).toFixed(0)}% match
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSameDiffQueue(false)}
+                    className="text-[var(--fn-muted)] cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-3 max-w-md">
+                  <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 space-y-1 text-center">
+                    <div className="aspect-square w-full overflow-hidden border border-[var(--fn-border)]">
+                      <ProgressiveThumb
+                        blob={recA?.isPreviewable === false ? null : recA?.blob}
+                        name={pair.targetName}
+                        knownError={recA?.isPreviewable === false ? recA.previewError : null}
+                        compact
+                      />
+                    </div>
+                    <p className="text-xs font-medium truncate">{pair.targetName}</p>
+                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">{pair.targetCount} face(s)</p>
+                  </div>
+                  <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2 space-y-1 text-center">
+                    <div className="aspect-square w-full overflow-hidden border border-[var(--fn-border)]">
+                      <ProgressiveThumb
+                        blob={recB?.isPreviewable === false ? null : recB?.blob}
+                        name={pair.sourceName}
+                        knownError={recB?.isPreviewable === false ? recB.previewError : null}
+                        compact
+                      />
+                    </div>
+                    <p className="text-xs font-medium truncate">{pair.sourceName}</p>
+                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">{pair.sourceCount} face(s)</p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleMergePair(pair.targetClusterId, pair.sourceClusterId, `Merge ${pair.sourceName} into ${pair.targetName}`)}
+                    className="px-3.5 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                  >
+                    <Check className="w-3.5 h-3.5" /> Same person (merge)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => handleMarkNotSamePerson(pair.targetClusterId, pair.sourceClusterId)}
+                    className="px-3.5 py-2 border border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                  >
+                    <UserX className="w-3.5 h-3.5" /> Different person
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSkippedSameDiffIds((prev) => new Set(prev).add(pair.id));
+                      setSameDiffIdx(0);
+                    }}
+                    className="px-3 py-2 border border-[var(--fn-border)] text-xs cursor-pointer"
+                  >
+                    Skip
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Suggested Split-Group Merges */}
           {showSuggestedMerges && activeBrowserRun && suggestedMerges.length > 0 && (
@@ -2978,6 +3192,13 @@ export function SortView({
                 {suggestedMerges.map((pair) => {
                   const isExcluded = excludedMergePairIds.has(pair.id);
                   const isBusyPair = busyAction === `merge:${pair.targetClusterId}:${pair.sourceClusterId}`;
+                  const allFaces = activeResult.all_faces ?? [];
+                  const tCluster = activeResult.clusters.find((c) => c.cluster_id === pair.targetClusterId);
+                  const sCluster = activeResult.clusters.find((c) => c.cluster_id === pair.sourceClusterId);
+                  const tFace = tCluster ? allFaces.find((f) => tCluster.face_ids.includes(f.face_id)) : undefined;
+                  const sFace = sCluster ? allFaces.find((f) => sCluster.face_ids.includes(f.face_id)) : undefined;
+                  const tRec = tFace ? itemById.get(tFace.photo_path) : undefined;
+                  const sRec = sFace ? itemById.get(sFace.photo_path) : undefined;
                   return (
                     <div
                       key={pair.id}
@@ -3005,18 +3226,38 @@ export function SortView({
                           aria-label={`Include merge ${pair.targetName} and ${pair.sourceName}`}
                           className="mt-0.5 accent-[var(--fn-accent)] cursor-pointer"
                         />
-                        <div className="min-w-0 flex-1">
-                          <p className="font-medium truncate">
-                            {pair.targetName} + {pair.sourceName}
-                          </p>
-                          <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
-                            {(pair.similarity * 100).toFixed(0)}% match · {pair.targetCount + pair.sourceCount} faces
-                          </p>
-                          {pair.doubtful && (
-                            <p className="text-[10px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">
-                              Doubtful{pair.doubtfulReason ? `: ${pair.doubtfulReason}` : ''}
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <div className="aspect-square overflow-hidden border border-[var(--fn-border)] bg-[var(--fn-card)]">
+                              <ProgressiveThumb
+                                blob={tRec?.isPreviewable === false ? null : tRec?.blob}
+                                name={pair.targetName}
+                                knownError={tRec?.isPreviewable === false ? tRec.previewError : null}
+                                compact
+                              />
+                            </div>
+                            <div className="aspect-square overflow-hidden border border-[var(--fn-border)] bg-[var(--fn-card)]">
+                              <ProgressiveThumb
+                                blob={sRec?.isPreviewable === false ? null : sRec?.blob}
+                                name={pair.sourceName}
+                                knownError={sRec?.isPreviewable === false ? sRec.previewError : null}
+                                compact
+                              />
+                            </div>
+                          </div>
+                          <div>
+                            <p className="font-medium truncate">
+                              {pair.targetName} + {pair.sourceName}
                             </p>
-                          )}
+                            <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                              {(pair.similarity * 100).toFixed(0)}% match · {pair.targetCount + pair.sourceCount} faces
+                            </p>
+                            {pair.doubtful && (
+                              <p className="text-[10px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">
+                                Doubtful{pair.doubtfulReason ? `: ${pair.doubtfulReason}` : ''}
+                              </p>
+                            )}
+                          </div>
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -3179,6 +3420,88 @@ export function SortView({
             </div>
           )}
 
+          {/* Fix 4: Blocked moves (same-photo collision / photo-in-photo?) */}
+          {blockedMoves.length > 0 && activeBrowserRun && (
+            <div className="fn-card p-4 space-y-3 border border-amber-500/70">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-medium">
+                  Blocked moves — photo-in-photo? Compare both faces ({blockedMoves.length})
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setBlockedMoves([])}
+                  className="text-xs text-[var(--fn-muted)] cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {blockedMoves.map((bm, idx) => {
+                  const rec = itemById.get(bm.photoPath);
+                  const label = rec?.name || bm.photoPath;
+                  return (
+                    <div key={`${bm.flag.faceId}-${bm.existingFaceId}-${idx}`} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-2 text-xs">
+                      <p className="font-medium truncate">{label}</p>
+                      <p className="text-[11px] text-[var(--fn-muted)]">
+                        Moving face into <strong>{bm.targetClusterName}</strong> collided with another face in the same photo.
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-1 text-center">
+                          <div className="aspect-square overflow-hidden border border-[var(--fn-border)]">
+                            <ProgressiveThumb
+                              blob={rec?.isPreviewable === false ? null : rec?.blob}
+                              name={`Face to move (${bm.flag.faceId})`}
+                              knownError={rec?.isPreviewable === false ? rec.previewError : null}
+                              compact
+                            />
+                          </div>
+                          <span className="text-[10px] text-[var(--fn-muted)] block truncate">Face being moved</span>
+                        </div>
+                        <div className="space-y-1 text-center">
+                          <div className="aspect-square overflow-hidden border border-[var(--fn-border)]">
+                            <ProgressiveThumb
+                              blob={rec?.isPreviewable === false ? null : rec?.blob}
+                              name={`Already in ${bm.targetClusterName} (${bm.existingFaceId})`}
+                              knownError={rec?.isPreviewable === false ? rec.previewError : null}
+                              compact
+                            />
+                          </div>
+                          <span className="text-[10px] text-[var(--fn-muted)] block truncate">In {bm.targetClusterName}</span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = forceMoveFaceIntoCluster(
+                              activeBrowserRun.result,
+                              bm.flag.clusterId,
+                              bm.targetClusterId,
+                              bm.flag.faceId
+                            );
+                            applyBrowserMutation(`Allow photo-in-photo move into ${bm.targetClusterName}`, next);
+                            setBlockedMoves((prev) => prev.filter((_, i) => i !== idx));
+                            setNotice(`Moved face into ${bm.targetClusterName} (2 faces from same photo allowed).`);
+                          }}
+                          className="px-2.5 py-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium cursor-pointer"
+                        >
+                          Move anyway (allow 2 faces)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBlockedMoves((prev) => prev.filter((_, i) => i !== idx))}
+                          className="px-2.5 py-1 border border-[var(--fn-border)] bg-[var(--fn-card)] text-[11px] cursor-pointer"
+                        >
+                          Keep separate
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Sorted Results Browser: People cards + Group/Review/No Face cards + Progressive Grids + Full-screen Lightbox */}
           <SortedResultsBrowser
             activeResult={activeResult}
@@ -3193,6 +3516,7 @@ export function SortView({
             onRenameSelected={() => void handleRenameSelected()}
             onMergeIntoSelected={(sourceId) => void handleMergeIntoSelected(sourceId)}
             onDownloadPersonZip={(clusterId) => void handleDownloadPersonZip(clusterId)}
+            onSharePerson={(clusterId) => void handleSharePerson(clusterId)}
             onSplitPhoto={handleSplitPhoto}
             onAssignReviewFace={handleAssignUnclearFace}
             onBulkAssignReviewFaces={handleBulkAssignUnclearFaces}

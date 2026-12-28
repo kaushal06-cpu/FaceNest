@@ -158,17 +158,28 @@ export function moveFaceToCluster(
   return { ...result, clusters };
 }
 
+export interface BlockedSamePhotoMove {
+  flag: SuspiciousMatchFlag;
+  targetClusterId: string;
+  targetClusterName: string;
+  existingFaceId: string;
+  existingPhotoPath: string;
+  photoPath: string;
+}
+
 export interface MoveAllFlaggedResult {
   result: EngineImportResult;
   movedCount: number;
   skippedSamePhotoCount: number;
   movedFlags: SuspiciousMatchFlag[];
+  blockedMoves: BlockedSamePhotoMove[];
 }
 
 /**
  * Atomically moves all flagged faces that have a closestOtherClusterId to their
- * suggested target cluster in a single step (for single-tap Undo), while never
- * placing two faces from the same photo into the same cluster.
+ * suggested target cluster in a single step (for single-tap Undo), while recording
+ * any same-photo collisions in `blockedMoves` so the user can inspect both faces
+ * side-by-side (e.g. photo-in-photo / framed photo cases) and decide.
  */
 export function moveAllFlaggedFaces(
   result: EngineImportResult,
@@ -178,7 +189,7 @@ export function moveAllFlaggedFaces(
     (f) => f.closestOtherClusterId && f.closestOtherClusterId !== f.clusterId
   );
   if (candidates.length === 0) {
-    return { result, movedCount: 0, skippedSamePhotoCount: 0, movedFlags: [] };
+    return { result, movedCount: 0, skippedSamePhotoCount: 0, movedFlags: [], blockedMoves: [] };
   }
 
   const faceById = new Map<string, EngineFaceObservation>();
@@ -186,8 +197,10 @@ export function moveAllFlaggedFaces(
 
   const clusterMembers = new Map<string, Set<string>>();
   const clusterPhotos = new Map<string, Set<string>>();
+  const clusterNameById = new Map<string, string>();
   for (const c of result.clusters) {
     clusterMembers.set(c.cluster_id, new Set(c.face_ids));
+    clusterNameById.set(c.cluster_id, c.name);
     const photos = new Set<string>();
     for (const fid of c.face_ids) {
       const pp = faceById.get(fid)?.photo_path;
@@ -199,6 +212,7 @@ export function moveAllFlaggedFaces(
   let movedCount = 0;
   let skippedSamePhotoCount = 0;
   const movedFlags: SuspiciousMatchFlag[] = [];
+  const blockedMoves: BlockedSamePhotoMove[] = [];
 
   for (const flag of candidates) {
     const targetId = flag.closestOtherClusterId!;
@@ -211,12 +225,21 @@ export function moveAllFlaggedFaces(
     const photoPath = faceById.get(flag.faceId)?.photo_path ?? flag.photoPath;
     if (photoPath && dstPhotos?.has(photoPath)) {
       skippedSamePhotoCount += 1;
+      const existingFaceId =
+        Array.from(dstSet).find((fid) => faceById.get(fid)?.photo_path === photoPath) ?? '';
+      blockedMoves.push({
+        flag,
+        targetClusterId: targetId,
+        targetClusterName: flag.closestOtherClusterName ?? clusterNameById.get(targetId) ?? targetId,
+        existingFaceId,
+        existingPhotoPath: photoPath,
+        photoPath,
+      });
       continue;
     }
 
     srcSet.delete(flag.faceId);
     if (photoPath && srcPhotos) {
-      // Remove photo only if no other face from that same photo remains in source
       const stillHasPhoto = Array.from(srcSet).some(
         (fid) => faceById.get(fid)?.photo_path === photoPath
       );
@@ -230,7 +253,7 @@ export function moveAllFlaggedFaces(
   }
 
   if (movedCount === 0) {
-    return { result, movedCount: 0, skippedSamePhotoCount, movedFlags: [] };
+    return { result, movedCount: 0, skippedSamePhotoCount, movedFlags: [], blockedMoves };
   }
 
   const nextClusters = result.clusters
@@ -245,7 +268,20 @@ export function moveAllFlaggedFaces(
     movedCount,
     skippedSamePhotoCount,
     movedFlags,
+    blockedMoves,
   };
+}
+
+/**
+ * Forces a blocked face move into a target cluster (for confirmed photo-in-photo cases).
+ */
+export function forceMoveFaceIntoCluster(
+  result: EngineImportResult,
+  sourceClusterId: string,
+  targetClusterId: string,
+  faceId: string
+): EngineImportResult {
+  return moveFaceToCluster(result, sourceClusterId, targetClusterId, faceId);
 }
 
 export interface SuggestedClusterMerge {

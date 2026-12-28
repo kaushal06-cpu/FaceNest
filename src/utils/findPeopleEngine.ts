@@ -873,3 +873,177 @@ export function buildFaceGroupSuggestions(
     b.faceCount !== a.faceCount ? b.faceCount - a.faceCount : b.avgScore - a.avgScore
   );
 }
+
+export interface AllDetectedFaceRef {
+  key: string;
+  sourceItem: FindSearchSourceItem;
+  faceIndex: number;
+  faceCountInSource: number;
+  bboxNorm: [number, number, number, number];
+  detScore: number;
+  blurScore: number;
+  faceSizePx: number;
+  embedding: number[];
+  scoreToPerson: number;
+  alreadyMatchedStatus: FindMatchStatus | null;
+}
+
+export interface AllDetectedFaceGroup {
+  id: string;
+  personId: string;
+  personName: string;
+  allFaces: AllDetectedFaceRef[];
+  /** Faces in this group that were below threshold or not yet confirmed/rejected — suggested for user approval only. */
+  newSuggestedFaces: AllDetectedFaceRef[];
+  totalFaceCount: number;
+  newSuggestedCount: number;
+  bestScore: number;
+  avgScore: number;
+}
+
+/**
+ * Groups ALL detected faces across every scanned source (including faces BELOW the Find People threshold),
+ * then matches each face group against each target person. Any group containing at least one strong match
+ * (or centroid match >= groupMatchThreshold) surfaces the remaining un-matched faces in that group as
+ * approval-only suggestions — never adding them automatically.
+ */
+export function buildAllDetectedFaceGroups(
+  scanned: Array<{ sourceItem: FindSearchSourceItem; faces: FindDetectedFace[] }>,
+  existingMatches: FindMatchEntry[],
+  people: FindPerson[],
+  options?: {
+    groupSimilarityThreshold?: number;
+    groupMatchThreshold?: number;
+  }
+): AllDetectedFaceGroup[] {
+  const groupSimThresh = options?.groupSimilarityThreshold ?? 0.44;
+  const groupMatchThresh = options?.groupMatchThreshold ?? 0.36;
+
+  // Flatten every detected face with a non-empty embedding
+  const flat: Array<{
+    key: string;
+    sourceItem: FindSearchSourceItem;
+    face: FindDetectedFace;
+    faceCountInSource: number;
+    norm: number[];
+  }> = [];
+  for (const s of scanned) {
+    for (const f of s.faces) {
+      if (!f.embedding?.length) continue;
+      flat.push({
+        key: `${s.sourceItem.id}::${f.faceIndex}`,
+        sourceItem: s.sourceItem,
+        face: f,
+        faceCountInSource: s.faces.length,
+        norm: l2Normalize(f.embedding),
+      });
+    }
+  }
+  if (flat.length < 2 || people.length === 0) return [];
+
+  // Map existing match status by (personId::sourceId::faceIndex)
+  const existingStatusById = new Map<string, FindMatchStatus>();
+  for (const m of existingMatches) {
+    existingStatusById.set(m.id, m.status);
+  }
+
+  // Deterministic average-link style grouping over ALL detected faces (never put two faces from the same source in one group)
+  const visited = new Array<boolean>(flat.length).fill(false);
+  const rawGroups: number[][] = [];
+  for (let i = 0; i < flat.length; i++) {
+    if (visited[i]) continue;
+    const cluster = [i];
+    const usedSrc = new Set<string>([flat[i].sourceItem.id]);
+    visited[i] = true;
+    for (let j = i + 1; j < flat.length; j++) {
+      if (visited[j]) continue;
+      if (usedSrc.has(flat[j].sourceItem.id)) continue;
+      const anchorSim = cosineSimilarity(flat[i].norm, flat[j].norm);
+      if (anchorSim < groupSimThresh) continue;
+      let sum = 0;
+      for (const k of cluster) sum += cosineSimilarity(flat[k].norm, flat[j].norm);
+      if (sum / cluster.length >= groupSimThresh) {
+        visited[j] = true;
+        usedSrc.add(flat[j].sourceItem.id);
+        cluster.push(j);
+      }
+    }
+    if (cluster.length >= 2) rawGroups.push(cluster);
+  }
+
+  const out: AllDetectedFaceGroup[] = [];
+  for (let gi = 0; gi < rawGroups.length; gi++) {
+    const idxs = rawGroups[gi];
+    // Compute group centroid
+    const dim = flat[idxs[0]].norm.length;
+    const sumVec = new Array<number>(dim).fill(0);
+    for (const idx of idxs) {
+      const v = flat[idx].norm;
+      for (let d = 0; d < dim; d++) sumVec[d] += v[d];
+    }
+    const centroid = l2Normalize(sumVec);
+
+    // Find best matching person for this whole face group
+    let bestPerson: FindPerson | null = null;
+    let bestGroupScore = 0;
+    for (const p of people) {
+      if (p.references.length === 0 && p.confirmedEmbeddings.length === 0) continue;
+      const cScore = scoreFaceAgainstPerson(centroid, p).score;
+      let mBest = cScore;
+      for (const idx of idxs) {
+        const s = scoreFaceAgainstPerson(flat[idx].face.embedding, p).score;
+        if (s > mBest) mBest = s;
+      }
+      const combined = Math.max(cScore, mBest * 0.96);
+      if (combined > bestGroupScore) {
+        bestGroupScore = combined;
+        bestPerson = p;
+      }
+    }
+    if (!bestPerson || bestGroupScore < groupMatchThresh) continue;
+
+    const allFaces: AllDetectedFaceRef[] = idxs.map((idx) => {
+      const item = flat[idx];
+      const matchId = buildFindMatchId(bestPerson!.id, item.sourceItem, item.face.faceIndex);
+      const existing = existingStatusById.get(matchId) ?? null;
+      const scoreToPerson = scoreFaceAgainstPerson(item.face.embedding, bestPerson!).score;
+      return {
+        key: item.key,
+        sourceItem: item.sourceItem,
+        faceIndex: item.face.faceIndex,
+        faceCountInSource: item.faceCountInSource,
+        bboxNorm: item.face.bboxNorm,
+        detScore: item.face.detScore,
+        blurScore: item.face.blurScore,
+        faceSizePx: item.face.faceSizePx,
+        embedding: item.face.embedding,
+        scoreToPerson,
+        alreadyMatchedStatus: existing,
+      };
+    });
+
+    const newSuggestedFaces = allFaces.filter((f) => f.alreadyMatchedStatus === null);
+    if (newSuggestedFaces.length === 0) continue;
+
+    const scores = allFaces.map((f) => f.scoreToPerson);
+    const avgScore = scores.reduce((a, b) => a + b, 0) / scores.length;
+    out.push({
+      id: `allgrp_${bestPerson.id}_${gi}_${flat[idxs[0]].key}`,
+      personId: bestPerson.id,
+      personName: bestPerson.name,
+      allFaces,
+      newSuggestedFaces,
+      totalFaceCount: allFaces.length,
+      newSuggestedCount: newSuggestedFaces.length,
+      bestScore: Math.max(...scores),
+      avgScore,
+    });
+  }
+
+  return out.sort((a, b) =>
+    b.newSuggestedCount !== a.newSuggestedCount
+      ? b.newSuggestedCount - a.newSuggestedCount
+      : b.bestScore - a.bestScore
+  );
+}
+

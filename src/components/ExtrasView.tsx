@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
+  Calendar,
+  ClipboardPaste,
   Clock,
   Copy,
   Download,
@@ -11,8 +13,16 @@ import {
   RotateCcw,
   Search,
   Sparkles,
+  Trash2,
   Users,
+  X,
 } from 'lucide-react';
+import {
+  buildUnsupportedPasteNote,
+  extractDroppedFiles,
+  extractFilesFromClipboardEvent,
+  readFilesFromClipboardButton,
+} from '../utils/clipboardUpload';
 import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
 import {
   faceConstraintKey,
@@ -35,6 +45,7 @@ import {
   type StoredBrowserRunSummary,
 } from '../utils/facenestDb';
 import {
+  createZipBlob,
   findBrowserDuplicates,
   formatBytes,
   generateBrowserContactSheetPdf,
@@ -48,7 +59,8 @@ import {
 import { renderBrowserSlideshowMp4Ffmpeg } from '../utils/ffmpegWasmExtractor';
 import { renderBrowserSlideshowMp4WebCodecs } from '../utils/webCodecsSlideshowEncoder';
 import {
-  computeBestShots,
+  computeAllRankedShots,
+  computePhotoTimelineByDate,
   computeTogetherAlbums,
   computeVideoTimelines,
   hydrateClusterPhotoPaths,
@@ -56,6 +68,8 @@ import {
   type BrowserBestShot,
   type BrowserPersonTimeline,
   type BrowserTogetherAlbum,
+  type DateTimelineBucket,
+  type PersonRankedShots,
   type SelfieSearchMatch,
 } from '../utils/scrfdMath';
 import { loadRoyaltyFreeTrackAsFile, ROYALTY_FREE_TRACKS } from '../data/royaltyFreeTracks';
@@ -90,6 +104,7 @@ export function ExtrasView({
   onOpenVideoTab,
 }: ExtrasViewProps) {
   const [selfieFile, setSelfieFile] = useState<File | null>(null);
+  const [selfiePreviewUrl, setSelfiePreviewUrl] = useState<string | null>(null);
   const [selfieThreshold, setSelfieThreshold] = useState(0.34);
   const [searchingSelfie, setSearchingSelfie] = useState(false);
   const [selfieMatches, setSelfieMatches] = useState<SelfieSearchMatch[]>([]);
@@ -100,7 +115,9 @@ export function ExtrasView({
   const draftLoadedRef = useRef(false);
 
   const [bestShots, setBestShots] = useState<BrowserBestShot[]>([]);
+  const [allRankedShots, setAllRankedShots] = useState<PersonRankedShots[]>([]);
   const [browserDupGroups, setBrowserDupGroups] = useState<BrowserDuplicateGroup[]>([]);
+  const [selectedDupRemoveIds, setSelectedDupRemoveIds] = useState<Set<string>>(new Set());
   const [dupCountScanned, setDupCountScanned] = useState(0);
   const [dupRunId, setDupRunId] = useState('');
   const [dupScanNote, setDupScanNote] = useState<string | null>(null);
@@ -263,6 +280,7 @@ export function ExtrasView({
       setSelfieMatchedPeople([]);
       setSelfieNaturalDims({});
       setBestShots([]);
+      setAllRankedShots([]);
       setHiddenBlurrySnapshot(null);
       setTogetherAlbums([]);
       setTimelines([]);
@@ -330,6 +348,24 @@ export function ExtrasView({
     };
   }, []);
 
+  useEffect(() => {
+    if (!selfieFile) {
+      setSelfiePreviewUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(selfieFile);
+    setSelfiePreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [selfieFile]);
+
+  const dateTimelineBuckets: DateTimelineBucket[] = useMemo(() => {
+    if (!activeBrowserRun || !activeResult) return [];
+    return computePhotoTimelineByDate(
+      activeBrowserRun.items.map((it) => ({ id: it.id, name: it.name })),
+      activeResult
+    );
+  }, [activeBrowserRun, activeResult]);
+
   const clearDupPreviews = () => {
     for (const u of dupPreviewUrlsRef.current) URL.revokeObjectURL(u);
     dupPreviewUrlsRef.current = [];
@@ -362,10 +398,7 @@ export function ExtrasView({
     });
   };
 
-  const handleSelfiePicked = (e: ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0] ?? null;
-    e.currentTarget.value = '';
-    if (!f) return;
+  const applySelfieFile = (f: File) => {
     setError(null);
     setSelfieFile(f);
     setSelfieMatches([]);
@@ -375,6 +408,35 @@ export function ExtrasView({
         ? `Selected selfie "${f.name}". Tap Search to find matching people & photos (${clusters.length} people indexed).`
         : `Selected selfie "${f.name}". Sort photos first or reopen a run from History to search.`
     );
+  };
+
+  const handleSelfiePicked = (e: ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0] ?? null;
+    e.currentTarget.value = '';
+    if (!f) return;
+    applySelfieFile(f);
+  };
+
+  const handleSelfiePaste = (e: ClipboardEvent<HTMLElement>) => {
+    const pasted = extractFilesFromClipboardEvent(e, 'pasted_selfie');
+    const img = pasted.find(isImageFile);
+    if (img) {
+      e.preventDefault();
+      applySelfieFile(img);
+    }
+  };
+
+  const handleSelfiePasteBtn = async () => {
+    const res = await readFilesFromClipboardButton(['images'], 'pasted_selfie');
+    const img = res.files.find(isImageFile);
+    if (img) applySelfieFile(img);
+    else if (res.notice) setNotice(res.notice);
+  };
+
+  const handleSelfieDrop = (e: DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    const img = extractDroppedFiles(e).find(isImageFile);
+    if (img) applySelfieFile(img);
   };
 
   const handleSelfieSearch = async () => {
@@ -647,6 +709,47 @@ export function ExtrasView({
     setNotice('Downloaded duplicate report JSON.');
   };
 
+  const handleSelectDuplicatesKeepFirst = () => {
+    const next = new Set<string>();
+    for (const g of browserDupGroups) {
+      g.files.slice(1).forEach((f, i) => next.add(`${g.sha256}::${i + 1}::${f.name}`));
+    }
+    setSelectedDupRemoveIds(next);
+    setNotice(`Selected ${next.size} duplicate copy/copies to remove (keeping the first in each group).`);
+  };
+
+  const handleExportRemovalList = () => {
+    const names = Array.from(selectedDupRemoveIds).map((k) => k.split('::').slice(2).join('::'));
+    triggerBlobDownload(
+      new Blob([names.join('\n')], { type: 'text/plain' }),
+      'facenest_duplicates_to_remove.txt'
+    );
+    setNotice(`Downloaded removal list (${names.length} file name(s)).`);
+  };
+
+  const handleExportCleanedZip = async () => {
+    if (!activeBrowserRun) {
+      handleExportRemovalList();
+      return;
+    }
+    const removeNames = new Set(
+      Array.from(selectedDupRemoveIds).map((k) => k.split('::').slice(2).join('::'))
+    );
+    const seen = new Set<string>();
+    const entries: Array<{ name: string; data: Uint8Array }> = [];
+    for (const it of activeBrowserRun.items) {
+      if (!it.blob || it.blob.size === 0) continue;
+      if (removeNames.has(it.name) && seen.has(it.sha256 || it.name)) continue;
+      seen.add(it.sha256 || it.name);
+      entries.push({ name: it.name, data: new Uint8Array(await it.blob.arrayBuffer()) });
+    }
+    triggerBlobDownload(
+      createZipBlob(entries),
+      `${sanitizeFilename(activeBrowserRun.name)}_cleaned.zip`
+    );
+    setNotice(`Exported cleaned ZIP with ${entries.length} unique file(s).`);
+  };
+
   const handleExcludeSelectedBlurry = (photoPaths: string[]) => {
     if (!activeBrowserRun || photoPaths.length === 0) return;
     setHiddenBlurrySnapshot(activeBrowserRun.result);
@@ -673,9 +776,7 @@ export function ExtrasView({
     setNotice('Restored excluded blurry photos back into the run.');
   };
 
-  const handlePdfFilesPicked = async (e: ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files ? Array.from(e.target.files) : [];
-    e.currentTarget.value = '';
+  const ingestPdfFiles = async (files: File[]) => {
     if (files.length === 0) return;
     let working = files;
     let zipSummary: string | null = null;
@@ -698,8 +799,14 @@ export function ExtrasView({
       return;
     }
     setError(null);
-    setPdfFiles(imgs);
-    setNotice(`Selected ${imgs.length} photo(s) for Contact Sheet PDF.${zipSummary ? ` ${zipSummary}` : ''}`);
+    setPdfFiles((prev) => [...prev, ...imgs]);
+    setNotice(`Added ${imgs.length} photo(s) for Contact Sheet PDF.${zipSummary ? ` ${zipSummary}` : ''}`);
+  };
+
+  const handlePdfFilesPicked = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.currentTarget.value = '';
+    await ingestPdfFiles(files);
   };
 
   const handleContactSheetPdf = async () => {
@@ -1030,7 +1137,13 @@ export function ExtrasView({
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Selfie Search */}
-        <section className="fn-card p-6 space-y-4">
+        <section
+          tabIndex={0}
+          onPaste={handleSelfiePaste}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={handleSelfieDrop}
+          className="fn-card p-6 space-y-4 focus:outline-none focus:ring-1 focus:ring-[var(--fn-accent)]"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Search className="w-4 h-4 text-[var(--fn-accent)]" />
@@ -1048,8 +1161,39 @@ export function ExtrasView({
             >
               <Images className="w-3.5 h-3.5" /> Choose selfie
             </button>
+            <button
+              type="button"
+              onClick={() => void handleSelfiePasteBtn()}
+              className="px-3 py-2 min-h-[42px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" /> Paste
+            </button>
             {selfieFile && <span className="text-xs text-[var(--fn-muted)] truncate max-w-[200px]">{selfieFile.name}</span>}
           </div>
+          {selfiePreviewUrl && (
+            <div className="flex items-center gap-3 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5">
+              <img
+                src={selfiePreviewUrl}
+                alt={selfieFile?.name ?? 'Selected selfie preview'}
+                className="w-20 h-20 object-cover border border-[var(--fn-border)] bg-[var(--fn-card)] shrink-0"
+              />
+              <div className="min-w-0 flex-1 space-y-1 text-xs">
+                <p className="font-medium truncate">{selfieFile?.name}</p>
+                <p className="text-[11px] text-[var(--fn-muted)]">Selfie preview ready — press Search to match.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelfieFile(null);
+                    setSelfieMatches([]);
+                    setSelfieMatchedPeople([]);
+                  }}
+                  className="text-[11px] text-[var(--fn-accent)] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <X className="w-3 h-3" /> Remove selfie
+                </button>
+              </div>
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-2 text-xs">
               <span className="text-[var(--fn-muted)]">Match</span>
@@ -1170,7 +1314,23 @@ export function ExtrasView({
         </section>
 
         {/* Duplicate Finder */}
-        <section className="fn-card p-6 space-y-4">
+        <section
+          tabIndex={0}
+          onPaste={(e) => {
+            const pasted = extractFilesFromClipboardEvent(e, 'pasted_dup');
+            if (pasted.length > 0) {
+              e.preventDefault();
+              void runBrowserDuplicates(pasted);
+            }
+          }}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            const dropped = extractDroppedFiles(e);
+            if (dropped.length > 0) void runBrowserDuplicates(dropped);
+          }}
+          className="fn-card p-6 space-y-4 focus:outline-none focus:ring-1 focus:ring-[var(--fn-accent)]"
+        >
           <div className="flex items-center gap-2">
             <Copy className="w-4 h-4 text-[var(--fn-accent)]" />
             <h2 className="fn-serif text-2xl font-medium">Duplicate finder</h2>
@@ -1212,7 +1372,21 @@ export function ExtrasView({
             >
               <Images className="w-3.5 h-3.5" /> Choose photos
             </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_dup');
+                if (res.files.length > 0) void runBrowserDuplicates(res.files);
+                else if (res.notice) setNotice(res.notice);
+              }}
+              className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" /> Paste
+            </button>
           </div>
+          <p className="text-[11px] text-[var(--fn-muted)]">
+            {buildUnsupportedPasteNote(['images', 'zips'])}
+          </p>
           {savedRuns.length === 0 && !activeBrowserRun && (
             <p className="text-[11px] text-[var(--fn-muted)]">
               Scan saved run disabled: {noRunReason}
@@ -1234,13 +1408,40 @@ export function ExtrasView({
                     : `${browserDupGroups.length} duplicate group(s) in ${dupCountScanned} scanned photo(s)`}
                 </span>
                 {browserDupGroups.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadDuplicateReport}
-                    className="text-[var(--fn-accent)] inline-flex items-center gap-1 font-medium cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" /> Download report
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSelectDuplicatesKeepFirst}
+                      className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-[11px] cursor-pointer"
+                    >
+                      Select duplicates (keep first)
+                    </button>
+                    {selectedDupRemoveIds.size > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleExportCleanedZip()}
+                          className="px-2.5 py-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" /> Export cleaned ZIP ({selectedDupRemoveIds.size} removed)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleExportRemovalList}
+                          className="text-[var(--fn-muted)] hover:text-[var(--fn-ink)] text-[11px] cursor-pointer"
+                        >
+                          Removal list
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleDownloadDuplicateReport}
+                      className="text-[var(--fn-accent)] inline-flex items-center gap-1 font-medium cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Report
+                    </button>
+                  </div>
                 )}
               </div>
               {browserDupGroups.length > 0 ? (
@@ -1251,9 +1452,33 @@ export function ExtrasView({
                       <div key={g.sha256} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5 space-y-2">
                         <p className="text-[11px] text-[var(--fn-ink)] break-words">
                           <strong className="font-medium tabular-nums">{g.count}×</strong>{' '}
-                          {g.files.map((f) => f.name).join(' · ')}{' '}
                           <span className="text-[var(--fn-muted)] tabular-nums">({formatBytes(g.wastedBytes)} extra)</span>
                         </p>
+                        <div className="space-y-1">
+                          {g.files.map((f, idx) => {
+                            const key = `${g.sha256}::${idx}::${f.name}`;
+                            const checked = selectedDupRemoveIds.has(key);
+                            return (
+                              <label key={key} className="flex items-center gap-2 text-[11px] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) => {
+                                    setSelectedDupRemoveIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (e.target.checked) next.add(key);
+                                      else next.delete(key);
+                                      return next;
+                                    });
+                                  }}
+                                  className="accent-[var(--fn-accent)]"
+                                />
+                                <span className={`truncate ${checked ? 'line-through text-[var(--fn-muted)]' : ''}`}>{f.name}</span>
+                                {idx === 0 && <span className="text-[10px] text-[var(--fn-muted)]">(original)</span>}
+                              </label>
+                            );
+                          })}
+                        </div>
                         {previews.length > 0 && (
                           <div className="flex flex-wrap gap-2">
                             {previews.map((p, idx) => (
@@ -1297,7 +1522,23 @@ export function ExtrasView({
         />
 
         {/* Best Shots & Contact Sheet PDF */}
-        <section className="fn-card p-6 space-y-4">
+        <section
+          tabIndex={0}
+          onPaste={(e) => {
+            const pasted = extractFilesFromClipboardEvent(e, 'pasted_pdf');
+            if (pasted.length > 0) {
+              e.preventDefault();
+              void ingestPdfFiles(pasted);
+            }
+          }}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            const dropped = extractDroppedFiles(e);
+            if (dropped.length > 0) void ingestPdfFiles(dropped);
+          }}
+          className="fn-card p-6 space-y-4 focus:outline-none focus:ring-1 focus:ring-[var(--fn-accent)]"
+        >
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4 text-[var(--fn-accent)]" />
             <h2 className="fn-serif text-2xl font-medium">Best shots &amp; contact sheet PDF</h2>
@@ -1312,18 +1553,33 @@ export function ExtrasView({
             </button>
             <button
               type="button"
+              onClick={async () => {
+                const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_pdf');
+                if (res.files.length > 0) await ingestPdfFiles(res.files);
+                else if (res.notice) setNotice(res.notice);
+              }}
+              className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" /> Paste
+            </button>
+            <button
+              type="button"
               disabled={!hasActiveFaces}
               onClick={() => {
                 if (!activeResult) return;
-                const ranked = computeBestShots(activeResult);
-                setBestShots(ranked);
-                setNotice(`Ranked best shot for ${ranked.length} person(s).`);
+                const rankedAll = computeAllRankedShots(activeResult);
+                setAllRankedShots(rankedAll);
+                setBestShots(rankedAll.map((r) => r.shots[0]).filter(Boolean));
+                setNotice(`Ranked ALL photos for ${rankedAll.length} person(s) by sharpness, eyes, smile, pose, light, and framing.`);
               }}
               className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] disabled:opacity-40 text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
             >
               Rank best shots
             </button>
           </div>
+          <p className="text-[11px] text-[var(--fn-muted)]">
+            {buildUnsupportedPasteNote(['images', 'zips'])}
+          </p>
           {!hasActiveFaces && (
             <p className="text-[11px] text-[var(--fn-muted)]">
               Rank best shots needs an active sorted run. Contact Sheet PDF works anytime with picked photos.
@@ -1358,7 +1614,54 @@ export function ExtrasView({
                 : 'Disabled: choose photos for the PDF or sort/reopen a run first.'}
             </p>
           )}
-          {bestShots.length > 0 && (
+          {allRankedShots.length > 0 ? (
+            <div className="space-y-4 pt-2 max-h-96 overflow-y-auto pr-1">
+              {allRankedShots.map((person) => (
+                <div key={person.cluster_id} className="space-y-2 border-t border-[var(--fn-border)] pt-2">
+                  <p className="text-xs font-medium">
+                    {person.name} <span className="text-[var(--fn-muted)] font-normal">({person.shots.length} photo(s), best → worst)</span>
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {person.shots.map((b, rank) => {
+                      const url = resolveThumbUrl(b.photo_path);
+                      const bd = b.breakdown;
+                      return (
+                        <div key={`${person.cluster_id}-${b.face_id ?? b.photo_path}-${rank}`} className="border border-[var(--fn-border)] p-1.5 space-y-1">
+                          {!url || brokenThumbs.has(url) ? (
+                            <div className="aspect-[4/5] w-full bg-[var(--fn-surface)] flex items-center justify-center text-xs text-[var(--fn-muted)] font-medium">
+                              #{rank + 1}
+                            </div>
+                          ) : (
+                            <img
+                              decoding="async"
+                              src={url}
+                              alt={`${b.name} #${rank + 1}`}
+                              onError={() =>
+                                setBrokenThumbs((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(url);
+                                  return next;
+                                })
+                              }
+                              className="aspect-[4/5] object-cover w-full"
+                            />
+                          )}
+                          <p className="text-[10px] font-medium tabular-nums">
+                            #{rank + 1} · Total {(b.quality_score * 100).toFixed(0)}%
+                          </p>
+                          {bd && (
+                            <p className="text-[9px] leading-tight text-[var(--fn-muted)] tabular-nums">
+                              Sharp {Math.round(bd.sharpness * 100)} · Eyes {Math.round(bd.openEyes * 100)} · Smile {Math.round(bd.smile * 100)} · Pose {Math.round(bd.pose * 100)} · Light {Math.round(bd.light * 100)} · Frame {Math.round(bd.framing * 100)}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : bestShots.length > 0 && (
             <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 pt-2">
               {bestShots.map((b) => {
                 const url = resolveThumbUrl(b.photo_path);
@@ -1369,24 +1672,10 @@ export function ExtrasView({
                         {b.name.slice(0, 2).toUpperCase()}
                       </div>
                     ) : (
-                      <img
-                        decoding="async"
-                        src={url}
-                        alt={b.name}
-                        onError={() =>
-                          setBrokenThumbs((prev) => {
-                            const next = new Set(prev);
-                            next.add(url);
-                            return next;
-                          })
-                        }
-                        className="aspect-[4/5] object-cover w-full"
-                      />
+                      <img decoding="async" src={url} alt={b.name} className="aspect-[4/5] object-cover w-full" />
                     )}
                     <p className="text-[11px] font-medium truncate mt-1">{b.name}</p>
-                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">
-                      Score {b.quality_score.toFixed(2)}
-                    </p>
+                    <p className="text-[10px] text-[var(--fn-muted)] tabular-nums">Score {b.quality_score.toFixed(2)}</p>
                   </div>
                 );
               })}
@@ -1526,6 +1815,50 @@ export function ExtrasView({
                   <p className="text-[11px] text-[var(--fn-muted)] tabular-nums">
                     {t.segments.map((s) => `${s.start_seconds}s–${s.end_seconds}s`).join(' · ')}
                   </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Upgrade 3: Timeline by date */}
+        <section className="fn-card p-6 space-y-4 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-[var(--fn-accent)]" />
+              <h2 className="fn-serif text-2xl font-medium">Timeline by date</h2>
+            </div>
+            <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+              {dateTimelineBuckets.length} date bucket(s)
+            </span>
+          </div>
+          {dateTimelineBuckets.length === 0 ? (
+            <p className="text-xs text-[var(--fn-muted)]">{noRunReason}</p>
+          ) : (
+            <div className="space-y-4 max-h-96 overflow-y-auto pr-1">
+              {dateTimelineBuckets.map((bucket) => (
+                <div key={bucket.dateKey} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-medium">{bucket.label}</span>
+                    <span className="text-[11px] text-[var(--fn-muted)] tabular-nums">
+                      {bucket.photoCount} photo(s){bucket.peopleNames.length > 0 ? ` · ${bucket.peopleNames.join(', ')}` : ''}
+                    </span>
+                  </div>
+                  <div className="flex gap-2 overflow-x-auto pb-1">
+                    {bucket.photoIds.slice(0, 12).map((pid) => {
+                      const url = resolveThumbUrl(pid);
+                      return url ? (
+                        <img
+                          key={pid}
+                          src={url}
+                          alt={pid}
+                          loading="lazy"
+                          decoding="async"
+                          className="w-16 h-16 object-cover border border-[var(--fn-border)] shrink-0 bg-[var(--fn-card)]"
+                        />
+                      ) : null;
+                    })}
+                  </div>
                 </div>
               ))}
             </div>

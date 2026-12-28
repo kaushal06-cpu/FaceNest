@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  ClipboardPaste,
   Download,
   Film,
   FolderOpen,
@@ -18,6 +19,11 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import {
+  buildUnsupportedPasteNote,
+  extractFilesFromClipboardEvent,
+  readFilesFromClipboardButton,
+} from '../utils/clipboardUpload';
 import { backendApi, mediaDownloadUrl } from '../api/backendClient';
 import {
   ROYALTY_FREE_TRACKS,
@@ -596,6 +602,29 @@ export function StudioView({
     if (files.length) void ingestImages(files);
   };
 
+  const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    const pasted = extractFilesFromClipboardEvent(e, 'pasted_studio');
+    if (pasted.length === 0) return;
+    e.preventDefault();
+    const images = pasted.filter(isImageFile);
+    if (images.length > 0) {
+      void ingestImages(images);
+      setNotice(`Pasted ${images.length} photo(s) into Studio.`);
+    } else {
+      setNotice(buildUnsupportedPasteNote(['images', 'zips']));
+    }
+  };
+
+  const handlePasteButton = async () => {
+    const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_studio');
+    if (res.files.length > 0) {
+      void ingestImages(res.files);
+      setNotice(res.notice ?? `Pasted ${res.files.length} photo(s) into Studio.`);
+    } else if (res.notice) {
+      setNotice(res.notice);
+    }
+  };
+
   const handleMusicPicked = async (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0] ?? null;
     e.currentTarget.value = '';
@@ -1091,13 +1120,15 @@ export function StudioView({
         <div className="lg:col-span-7 space-y-5">
           {/* Source picker / Drop zone */}
           <div
+            tabIndex={0}
+            onPaste={handlePaste}
             onDragOver={(e) => {
               e.preventDefault();
               setIsDraggingOver(true);
             }}
             onDragLeave={() => setIsDraggingOver(false)}
             onDrop={handleDrop}
-            className={`fn-card p-6 space-y-4 fn-transition ${
+            className={`fn-card p-6 space-y-4 fn-transition focus:outline-none focus:ring-1 focus:ring-[var(--fn-accent)] ${
               isDraggingOver ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]' : ''
             }`}
           >
@@ -1106,7 +1137,7 @@ export function StudioView({
                 Source photos
               </p>
               <span className="text-[11px] text-[var(--fn-muted)] hidden sm:inline-flex items-center gap-1">
-                <Upload className="w-3 h-3" /> Drag &amp; drop enabled
+                <Upload className="w-3 h-3" /> Drag &amp; drop / Ctrl+V
               </span>
             </div>
             <div className="flex flex-wrap gap-2.5">
@@ -1124,6 +1155,13 @@ export function StudioView({
               >
                 <Images className="w-4 h-4" /> Choose photos
               </button>
+              <button
+                type="button"
+                onClick={() => void handlePasteButton()}
+                className="px-3.5 py-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+              >
+                <ClipboardPaste className="w-4 h-4" /> Paste
+              </button>
               {activeBrowserRun && (
                 <button
                   type="button"
@@ -1134,6 +1172,9 @@ export function StudioView({
                 </button>
               )}
             </div>
+            <p className="text-[11px] text-[var(--fn-muted)]">
+              {buildUnsupportedPasteNote(['images', 'zips'])}
+            </p>
 
             {available.length > 0 && (
               <div className="flex items-center justify-between pt-2 border-t border-[var(--fn-border)] text-xs">

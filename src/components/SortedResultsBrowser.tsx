@@ -9,6 +9,7 @@ import {
   Pencil,
   Scissors,
   Search,
+  Share2,
   UserX,
   Users,
   X,
@@ -43,6 +44,7 @@ interface SortedResultsBrowserProps {
   onRenameSelected: () => void;
   onMergeIntoSelected: (sourceId: string) => void;
   onDownloadPersonZip: (clusterId: string) => void;
+  onSharePerson?: (clusterId: string) => void;
   onSplitPhoto: (clusterId: string, photoPath: string) => void;
   onAssignReviewFace: (faceId: string, targetClusterId: string | '__new__') => void;
   onBulkAssignReviewFaces?: (faceIds: string[], targetClusterId: string | '__new__') => void;
@@ -104,6 +106,7 @@ export function SortedResultsBrowser({
   onRenameSelected,
   onMergeIntoSelected,
   onDownloadPersonZip,
+  onSharePerson,
   onSplitPhoto,
   onAssignReviewFace,
   onBulkAssignReviewFaces,
@@ -719,13 +722,24 @@ export function SortedResultsBrowser({
                 </div>
 
                 {activeBrowserRun && (
-                  <button
-                    type="button"
-                    onClick={() => onDownloadPersonZip(activeCluster.cluster_id)}
-                    className="px-3.5 py-2 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
-                  >
-                    <Download className="w-3.5 h-3.5" /> ZIP for {activeCluster.name}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2 self-start">
+                    <button
+                      type="button"
+                      onClick={() => onDownloadPersonZip(activeCluster.cluster_id)}
+                      className="px-3.5 py-2 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" /> ZIP for {activeCluster.name}
+                    </button>
+                    {onSharePerson && (
+                      <button
+                        type="button"
+                        onClick={() => onSharePerson(activeCluster.cluster_id)}
+                        className="px-3.5 py-2 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Share2 className="w-3.5 h-3.5" /> Share
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
 

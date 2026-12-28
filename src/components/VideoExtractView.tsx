@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   Download,
   Film,
   Maximize2,
@@ -11,6 +12,11 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import {
+  buildUnsupportedPasteNote,
+  extractFilesFromClipboardEvent,
+  readFilesFromClipboardButton,
+} from '../utils/clipboardUpload';
 import type { BackendHealth } from '../types/facenest';
 import { ProgressPanel } from './ProgressPanel';
 import {
@@ -617,6 +623,28 @@ export function VideoExtractView({
     void handleVideoFileOrZip(file);
   };
 
+  const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    const pasted = extractFilesFromClipboardEvent(e, 'pasted_video');
+    const video = pasted.find(isVideoFile) ?? pasted.find((f) => f.name.toLowerCase().endsWith('.zip'));
+    if (video) {
+      e.preventDefault();
+      void handleVideoFileOrZip(video);
+      return;
+    }
+    if (pasted.length > 0) {
+      setNotice(buildUnsupportedPasteNote(['videos', 'zips']));
+    }
+  };
+
+  const handlePasteButton = async () => {
+    const res = await readFilesFromClipboardButton(['videos', 'zips'], 'pasted_video');
+    if (res.files.length > 0) {
+      const video = res.files.find(isVideoFile) ?? res.files[0];
+      void handleVideoFileOrZip(video);
+    }
+    setNotice(res.notice ?? buildUnsupportedPasteNote(['videos', 'zips']));
+  };
+
   const activeDecoder: 'webcodecs' | 'ffmpeg-wasm' | 'browser-video' =
     browserMeta?.preferredDecoder ??
     (browserMeta?.accurateMethod && isWebCodecsSupported() ? 'webcodecs' : 'browser-video');
@@ -1164,32 +1192,46 @@ export function VideoExtractView({
       )}
 
       <section
+        tabIndex={0}
+        onPaste={handlePaste}
         onDragOver={(e) => {
           e.preventDefault();
           setIsDragging(true);
         }}
         onDragLeave={() => setIsDragging(false)}
         onDrop={handleDrop}
-        className={`fn-card p-6 space-y-5 fn-transition ${
+        className={`fn-card p-6 space-y-5 fn-transition focus:outline-none focus:ring-1 focus:ring-[var(--fn-accent)] ${
           isDragging ? 'border-[var(--fn-accent)] bg-[var(--fn-surface)]' : ''
         }`}
       >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              onClick={() => videoInputRef.current?.click()}
-              className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
-            >
-              <Film className="w-4 h-4" /> Choose video
-            </button>
-            {videoMetaLabel && (
-              <span className="text-xs text-[var(--fn-muted)] break-all">{videoMetaLabel}</span>
-            )}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => videoInputRef.current?.click()}
+                className="px-4 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+              >
+                <Film className="w-4 h-4" /> Choose video
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePasteButton()}
+                className="px-3.5 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-sm font-medium inline-flex items-center gap-2 cursor-pointer"
+              >
+                <ClipboardPaste className="w-4 h-4" /> Paste
+              </button>
+              {videoMetaLabel && (
+                <span className="text-xs text-[var(--fn-muted)] break-all">{videoMetaLabel}</span>
+              )}
+            </div>
+            <span className="text-[11px] text-[var(--fn-muted)] hidden sm:inline-flex items-center gap-1">
+              <Upload className="w-3 h-3" /> Drag &amp; drop enabled
+            </span>
           </div>
-          <span className="text-[11px] text-[var(--fn-muted)] hidden sm:inline-flex items-center gap-1">
-            <Upload className="w-3 h-3" /> Drag &amp; drop enabled
-          </span>
+          <p className="text-[11px] text-[var(--fn-muted)]">
+            {buildUnsupportedPasteNote(['videos', 'zips'])}
+          </p>
         </div>
 
         <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-2 text-xs">

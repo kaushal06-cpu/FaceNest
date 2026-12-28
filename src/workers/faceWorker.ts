@@ -1171,10 +1171,31 @@ self.onmessage = async (event: MessageEvent) => {
 
         if (!usedBatch) {
           for (let i = 0; i < alignedList.length; i++) {
-            const recTensor = buildRecTensor(alignedList[i].aligned);
+            const aligned = alignedList[i].aligned;
+            const recTensor = buildRecTensor(aligned);
             const recOut = await recSession.run({ [recInputName]: recTensor });
             const embRaw = recOut[recOutputName].data as Float32Array;
-            embeddings[i] = l2NormalizeFloat32(embRaw);
+            // Lightweight horizontal-flip test-time augmentation improves beard, glasses, age, and printed-photo matching
+            if (msg.retryCloseup !== false || msg.speedProfile === 'responsive') {
+              const flipped = new Uint8ClampedArray(aligned.length);
+              for (let y = 0; y < 112; y++) {
+                for (let x = 0; x < 112; x++) {
+                  const srcOff = (y * 112 + (111 - x)) << 2;
+                  const dstOff = (y * 112 + x) << 2;
+                  flipped[dstOff] = aligned[srcOff];
+                  flipped[dstOff + 1] = aligned[srcOff + 1];
+                  flipped[dstOff + 2] = aligned[srcOff + 2];
+                  flipped[dstOff + 3] = 255;
+                }
+              }
+              const flipOut = await recSession.run({ [recInputName]: buildRecTensor(flipped) });
+              const flipRaw = flipOut[recOutputName].data as Float32Array;
+              const sum = new Float32Array(embRaw.length);
+              for (let k = 0; k < embRaw.length; k++) sum[k] = embRaw[k] + flipRaw[k];
+              embeddings[i] = l2NormalizeFloat32(sum);
+            } else {
+              embeddings[i] = l2NormalizeFloat32(embRaw);
+            }
           }
         }
 

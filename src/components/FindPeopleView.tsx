@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
   AlertTriangle,
   Check,
+  ClipboardPaste,
   Download,
   Eye,
   EyeOff,
@@ -44,6 +45,7 @@ import {
   applyDecisionToMatches,
   applyPersonFeedback,
   assessFaceQuality,
+  buildAllDetectedFaceGroups,
   buildFaceGroupSuggestions,
   buildFindMatchId,
   buildFindPeopleCsv,
@@ -56,6 +58,7 @@ import {
   DEFAULT_FIND_POSSIBLE_THRESHOLD,
   formatTimecode,
   rematchAllSources,
+  type AllDetectedFaceGroup,
   type FaceGroupSuggestion,
   type FindDetectedFace,
   type FindMatchEntry,
@@ -64,6 +67,13 @@ import {
   type FindRecheckPlan,
   type FindSearchSourceItem,
 } from '../utils/findPeopleEngine';
+import { loadKnownPeople } from '../utils/knownPeople';
+import {
+  buildUnsupportedPasteNote,
+  extractDroppedFiles,
+  extractFilesFromClipboardEvent,
+  readFilesFromClipboardButton,
+} from '../utils/clipboardUpload';
 import {
   clearSavedFindPeople,
   loadSavedFindPeople,
@@ -327,6 +337,21 @@ export function FindPeopleView({
   const [pickingGroupId, setPickingGroupId] = useState<string | null>(null);
   const [pickedGroupMatchIds, setPickedGroupMatchIds] = useState<Set<string>>(() => new Set());
   const [dismissedGroupIds, setDismissedGroupIds] = useState<Set<string>>(() => new Set());
+  const [pickingAllGroupId, setPickingAllGroupId] = useState<string | null>(null);
+  const [pickedAllGroupKeys, setPickedAllGroupKeys] = useState<Set<string>>(() => new Set());
+  const [dismissedAllGroupIds, setDismissedAllGroupIds] = useState<Set<string>>(() => new Set());
+  const [lastEngineSummary, setLastEngineSummary] = useState<{
+    speedProfile: SpeedProfile;
+    crowdMode: boolean;
+    retryCloseup: boolean;
+    provider: 'WebGPU' | 'WASM';
+    fallbackReason: string | null;
+    workers: number;
+    threads: number;
+    elapsedSeconds: number;
+    failedFiles: number;
+  } | null>(null);
+  const knownPeopleList = useMemo(() => loadKnownPeople(), [people.length]);
   const [videoScanSummaries, setVideoScanSummaries] = useState<
     Array<{
       fileName: string;
@@ -901,6 +926,14 @@ export function FindPeopleView({
       ),
     [matches, people, dismissedGroupIds]
   );
+  const allDetectedGroups = useMemo<AllDetectedFaceGroup[]>(
+    () =>
+      buildAllDetectedFaceGroups(scannedSources, matches, people, {
+        groupSimilarityThreshold: 0.44,
+        groupMatchThreshold: 0.36,
+      }).filter((g) => !dismissedAllGroupIds.has(g.id)),
+    [scannedSources, matches, people, dismissedAllGroupIds]
+  );
   const strictnessChangedSinceFreeze =
     frozenMatches.length > 0 && Math.abs(confidentThreshold - strictnessAtFreeze) >= 0.005;
 
@@ -1155,7 +1188,7 @@ export function FindPeopleView({
     setPendingRefQueue((prev) => prev.slice(1));
   };
 
-  const appendSearchFiles = async (fileList: FileList | null) => {
+  const appendSearchFiles = async (fileList: FileList | File[] | null) => {
     if (!fileList || fileList.length === 0) return;
     const rawFiles = Array.from(fileList);
     let workingFiles = rawFiles;
@@ -1255,6 +1288,10 @@ export function FindPeopleView({
     setPickingGroupId(null);
     setPickedGroupMatchIds(new Set());
     setDismissedGroupIds(new Set());
+    setPickingAllGroupId(null);
+    setPickedAllGroupKeys(new Set());
+    setDismissedAllGroupIds(new Set());
+    setLastEngineSummary(null);
     setVideoScanSummaries([]);
     setLightboxMatch(null);
   };
@@ -1878,6 +1915,17 @@ export function FindPeopleView({
         workerCount: slots.length,
         totalThreads: pool.totalThreads,
         crossOriginIsolated: pool.crossOriginIsolated,
+      });
+      setLastEngineSummary({
+        speedProfile,
+        crowdMode: crowdTilesEnabled,
+        retryCloseup: true,
+        provider: pool.provider,
+        fallbackReason: pool.fallbackReason,
+        workers: slots.length,
+        threads: pool.totalThreads,
+        elapsedSeconds: elapsedSec,
+        failedFiles: failedFiles.length,
       });
       if (failedFiles.length > 0) {
         const preview = failedFiles
@@ -2652,6 +2700,76 @@ export function FindPeopleView({
             {addingRefFor !== null ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UserPlus className="w-3.5 h-3.5" />}
             Add with photo(s)
           </button>
+          <button
+            type="button"
+            disabled={!newPersonName.trim() || addingRefFor !== null}
+            onClick={async () => {
+              const { files, notice: n } = await readFilesFromClipboardButton(['images'], 'ref');
+              if (n) setNotice(n);
+              if (files.length > 0) void handleAddPerson(files);
+            }}
+            className="px-3.5 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" /> Paste photo
+          </button>
+        </div>
+
+        <div
+          tabIndex={0}
+          onPaste={(e) => {
+            if (!newPersonName.trim()) return;
+            const pasted = extractFilesFromClipboardEvent(e, 'ref');
+            if (pasted.length > 0) {
+              e.preventDefault();
+              void handleAddPerson(pasted);
+            }
+          }}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            const dropped = extractDroppedFiles(e);
+            if (dropped.length === 0) return;
+            if (!newPersonName.trim()) {
+              setError('Enter the person\'s name above before dropping a reference photo.');
+              return;
+            }
+            void handleAddPerson(dropped);
+          }}
+          className="border border-dashed border-[var(--fn-border)] px-3 py-2 text-[11px] text-[var(--fn-muted)] flex flex-wrap items-center justify-between gap-2"
+        >
+          <span>Drag &amp; drop or press Ctrl+V to add reference photos.</span>
+          {knownPeopleList.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span>Remembered:</span>
+              {knownPeopleList.slice(0, 6).map((kp) => {
+                const alreadyAdded = people.some((p) => p.name.toLowerCase() === kp.name.toLowerCase());
+                return (
+                  <button
+                    key={kp.id}
+                    type="button"
+                    disabled={alreadyAdded}
+                    onClick={() => {
+                      setPeople((prev) => [
+                        ...prev,
+                        {
+                          id: `kp_fp_${kp.id}_${Date.now()}`,
+                          name: kp.name,
+                          references: [],
+                          confirmedEmbeddings: [kp.embedding],
+                          rejectedEmbeddings: [],
+                          createdAt: Date.now(),
+                        },
+                      ]);
+                      setNotice(`Added remembered person "${kp.name}".`);
+                    }}
+                    className="px-2 py-0.5 border border-[var(--fn-border)] bg-[var(--fn-card)] hover:border-[var(--fn-accent)] text-[var(--fn-ink)] disabled:opacity-40 cursor-pointer"
+                  >
+                    + {kp.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {people.length > 0 && (
@@ -2892,6 +3010,39 @@ export function FindPeopleView({
             </button>
           </div>
 
+          <div
+            tabIndex={0}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              const files = extractDroppedFiles(e);
+              if (files.length > 0) void appendSearchFiles(files);
+            }}
+            onPaste={(e) => {
+              const files = extractFilesFromClipboardEvent(e, 'search');
+              if (files.length > 0) {
+                e.preventDefault();
+                void appendSearchFiles(files);
+              }
+            }}
+            className="border border-dashed border-[var(--fn-border)] bg-[var(--fn-bg)] px-3 py-2.5 text-[11px] text-[var(--fn-muted)] flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>
+              Drag &amp; drop files here or paste images (Ctrl+V). {buildUnsupportedPasteNote(['images', 'videos', 'pdfs', 'zips'])}
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                const { files, notice: n } = await readFilesFromClipboardButton(['images', 'videos', 'pdfs', 'zips'], 'search');
+                if (n) setNotice(n);
+                if (files.length > 0) void appendSearchFiles(files);
+              }}
+              className="px-2.5 py-1 border border-[var(--fn-border)] bg-[var(--fn-surface)] hover:border-[var(--fn-accent)] text-[var(--fn-ink)] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <ClipboardPaste className="w-3 h-3" /> Paste
+            </button>
+          </div>
+
           {queueStats.total > 0 && (
             <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
               <div className="flex flex-wrap gap-x-3 gap-y-1">
@@ -2973,6 +3124,19 @@ export function FindPeopleView({
                 Running with {scanProgress.workerCount} parallel helper{scanProgress.workerCount === 1 ? '' : 's'}{' '}
                 {scanProgress.crossOriginIsolated ? '(fast multi-core mode)' : '(standard mode)'}
               </p>
+            </div>
+          )}
+
+          {lastEngineSummary && (
+            <div className="border border-[var(--fn-border)] bg-[var(--fn-surface)] px-3 py-2 text-[11px] text-[var(--fn-muted)] flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+              <span><strong className="text-[var(--fn-ink)]">Speed:</strong> {lastEngineSummary.speedProfile === 'fast' ? 'Fast' : 'Balanced'}</span>
+              <span><strong className="text-[var(--fn-ink)]">Retry close-up:</strong> {lastEngineSummary.retryCloseup ? 'On' : 'Off'}</span>
+              <span><strong className="text-[var(--fn-ink)]">Crowd tiles:</strong> {lastEngineSummary.crowdMode ? 'On' : 'Off'}</span>
+              <span><strong className="text-[var(--fn-ink)]">Graphics:</strong> {lastEngineSummary.provider}{lastEngineSummary.fallbackReason ? ` (fallback: ${lastEngineSummary.fallbackReason})` : ''}</span>
+              <span>{lastEngineSummary.workers} worker(s) · {lastEngineSummary.threads} thread(s) · {lastEngineSummary.elapsedSeconds.toFixed(1)}s</span>
+              {lastEngineSummary.failedFiles > 0 && (
+                <span className="text-amber-700 dark:text-amber-400">{lastEngineSummary.failedFiles} unreadable skipped</span>
+              )}
             </div>
           )}
 
@@ -3380,23 +3544,6 @@ export function FindPeopleView({
                   Undo: {lastBulkFeedbackUndo.label}
                 </button>
               )}
-              {pendingRejectReason && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] border border-[var(--fn-border)] bg-[var(--fn-surface)] px-2.5 py-1">
-                  <span className="text-[var(--fn-muted)]">Why? (optional):</span>
-                  <button type="button" onClick={() => handleRejectReason('wrong_person')} className="px-2 py-0.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] cursor-pointer">
-                    Wrong person
-                  </button>
-                  <button type="button" onClick={() => handleRejectReason('too_blurry')} className="px-2 py-0.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] cursor-pointer">
-                    Too blurry
-                  </button>
-                  <button type="button" onClick={() => handleRejectReason('not_a_face')} className="px-2 py-0.5 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] cursor-pointer">
-                    Not a face
-                  </button>
-                  <button type="button" onClick={() => setPendingRejectReason(null)} className="px-1 text-[var(--fn-muted)] cursor-pointer" aria-label="Dismiss reason">
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              )}
               {matchCounts.pending > 0 && (
                 <>
                   <button
@@ -3538,6 +3685,150 @@ export function FindPeopleView({
                   </div>
                 );
               })()}
+            </div>
+          )}
+
+          {allDetectedGroups.length > 0 && (
+            <div className="fn-card p-4 space-y-3 border border-[var(--fn-accent)]/40 bg-[var(--fn-surface)]">
+              <div>
+                <p className="text-xs font-medium uppercase tracking-[0.12em] text-[var(--fn-accent)]">
+                  Extra photos found by grouping all detected faces ({allDetectedGroups.length})
+                </p>
+                <p className="text-[11px] text-[var(--fn-muted)]">
+                  Includes faces that scored below your match threshold. Nothing is added until you approve with Add all, Pick, or Reject.
+                </p>
+              </div>
+              <div className="space-y-3">
+                {allDetectedGroups.map((grp) => {
+                  const isPicking = pickingAllGroupId === grp.id;
+                  const addSuggestedToFrozen = (selectedRefs: typeof grp.newSuggestedFaces, decision: 'confirmed' | 'rejected') => {
+                    if (selectedRefs.length === 0) return;
+                    const newEntries: FindMatchEntry[] = selectedRefs.map((ref) => ({
+                      id: buildFindMatchId(grp.personId, ref.sourceItem, ref.faceIndex),
+                      personId: grp.personId,
+                      sourceItem: ref.sourceItem,
+                      faceIndex: ref.faceIndex,
+                      faceCountInSource: ref.faceCountInSource,
+                      bboxNorm: ref.bboxNorm,
+                      score: ref.scoreToPerson,
+                      rawScore: ref.scoreToPerson,
+                      status: decision,
+                      autoStatus: 'possible',
+                      reasonTags: [],
+                      blurScore: ref.blurScore,
+                      faceSizePx: ref.faceSizePx,
+                      embedding: ref.embedding,
+                    }));
+                    setFrozenMatches((prev) => {
+                      const have = new Set(prev.map((m) => m.id));
+                      return [...prev, ...newEntries.filter((e) => !have.has(e.id))];
+                    });
+                    setMatchOverrides((prev) => {
+                      const next = new Map(prev);
+                      for (const e of newEntries) next.set(e.id, decision);
+                      return next;
+                    });
+                    setPeople((prev) =>
+                      prev.map((p) => {
+                        if (p.id !== grp.personId) return p;
+                        let cur = p;
+                        for (const e of newEntries) cur = applyPersonFeedback(cur, e.embedding, decision);
+                        return cur;
+                      })
+                    );
+                    setNotice(`${decision === 'confirmed' ? 'Approved' : 'Rejected'} ${newEntries.length} grouped suggestion(s) for ${grp.personName}.`);
+                    setDismissedAllGroupIds((prev) => new Set(prev).add(grp.id));
+                    if (isPicking) setPickingAllGroupId(null);
+                  };
+                  const pickedRefs = grp.newSuggestedFaces.filter((r) => pickedAllGroupKeys.has(r.key));
+                  return (
+                    <div key={grp.id} className="border border-[var(--fn-border)] bg-[var(--fn-card)] p-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs">
+                          <span className="font-medium text-sm">{grp.personName}</span>
+                          <span className="text-[var(--fn-muted)] ml-2 tabular-nums">
+                            {grp.newSuggestedCount} new below-threshold face(s) in group of {grp.totalFaceCount} · best {(grp.bestScore * 100).toFixed(0)}%
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => addSuggestedToFrozen(grp.newSuggestedFaces, 'confirmed')}
+                            className="px-2.5 py-1.5 bg-[#2E7D4F] text-white font-medium cursor-pointer"
+                          >
+                            Add all ({grp.newSuggestedCount})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isPicking) setPickingAllGroupId(null);
+                              else {
+                                setPickingAllGroupId(grp.id);
+                                setPickedAllGroupKeys(new Set(grp.newSuggestedFaces.map((f) => f.key)));
+                              }
+                            }}
+                            className="px-2.5 py-1.5 border border-[var(--fn-border)] bg-[var(--fn-surface)] font-medium cursor-pointer"
+                          >
+                            {isPicking ? 'Close pick' : 'Pick'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => addSuggestedToFrozen(grp.newSuggestedFaces, 'rejected')}
+                            className="px-2.5 py-1.5 border border-rose-500/50 text-rose-600 font-medium cursor-pointer"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {(isPicking ? grp.newSuggestedFaces : grp.newSuggestedFaces.slice(0, 6)).map((f) => {
+                          const url = resolveResultPreviewUrl(f.sourceItem.id);
+                          const checked = pickedAllGroupKeys.has(f.key);
+                          return (
+                            <label
+                              key={f.key}
+                              className={`relative block w-16 h-16 overflow-hidden border bg-[var(--fn-surface)] ${isPicking ? 'cursor-pointer' : ''} ${isPicking && checked ? 'border-[var(--fn-accent)] ring-2 ring-[var(--fn-accent)]/40' : 'border-[var(--fn-border)]'}`}
+                              title={`${f.sourceItem.fileName} (${(f.scoreToPerson * 100).toFixed(0)}%)`}
+                            >
+                              {url ? (
+                                <img src={url} alt={f.sourceItem.fileName} className="w-full h-full object-cover" />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center text-[9px] text-[var(--fn-muted)] p-1 text-center truncate">{f.sourceItem.fileName}</div>
+                              )}
+                              <span className="absolute bottom-0 right-0 bg-black/70 text-white text-[9px] px-1 tabular-nums">{(f.scoreToPerson * 100).toFixed(0)}%</span>
+                              {isPicking && (
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setPickedAllGroupKeys((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(f.key)) next.delete(f.key);
+                                      else next.add(f.key);
+                                      return next;
+                                    })
+                                  }
+                                  className="absolute top-1 left-1 w-3.5 h-3.5 accent-[var(--fn-accent)]"
+                                />
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+                      {isPicking && (
+                        <button
+                          type="button"
+                          disabled={pickedRefs.length === 0}
+                          onClick={() => addSuggestedToFrozen(pickedRefs, 'confirmed')}
+                          className="px-3 py-1.5 bg-[#2E7D4F] text-white text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                        >
+                          Confirm selected ({pickedRefs.length})
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -3881,9 +4172,6 @@ export function FindPeopleView({
                             {m.status === 'confirmed' && <span className="text-[#2E7D4F] font-medium">· Confirmed</span>}
                             {m.status === 'rejected' && <span className="text-rose-600 font-medium">· Rejected</span>}
                             {(m.status === 'confident' || m.status === 'possible') && <span>· Pending</span>}
-                            {m.reasonTags.map((tag) => (
-                              <span key={tag}>· {tag}</span>
-                            ))}
                           </div>
                         </div>
                         <div className="flex gap-1.5 pt-1">
