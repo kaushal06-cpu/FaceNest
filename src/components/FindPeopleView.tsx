@@ -1970,7 +1970,7 @@ export function FindPeopleView({
 
       const nextPeople = people.map((p) =>
         p.id === match.personId
-          ? applyPersonFeedback(p, match.embedding, decision)
+          ? applyPersonFeedback(p, match.embedding, decision, match.blurScore)
           : p
       );
 
@@ -2092,7 +2092,7 @@ export function FindPeopleView({
         if (!list) return p;
         let updated = p;
         for (const m of list) {
-          updated = applyPersonFeedback(updated, m.embedding, decision);
+          updated = applyPersonFeedback(updated, m.embedding, decision, m.blurScore);
         }
         return updated;
       });

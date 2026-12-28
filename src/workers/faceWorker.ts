@@ -1069,12 +1069,20 @@ self.onmessage = async (event: MessageEvent) => {
           dets = await detectCrowdTiled(rgba, msg.width, msg.height, inputSize, scoreThresh, dets);
         }
 
+        const minHumanScore = msg.crowdMode
+          ? Math.max(0.32, Math.min(scoreThresh, 0.5))
+          : Math.max(0.45, Math.min(scoreThresh, 0.5));
+
         let padOffX = 0;
         let padOffY = 0;
         let appliedRotation: QuarterTurnDegrees | 0 = 0;
         if (dets.length === 0 && msg.retryCloseup) {
           const p = padRgbaImage(rgba, msg.width, msg.height, 0.5);
-          const retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
+          let retryDets = await detectOnRgba(p.padded, p.width, p.height, inputSize, scoreThresh);
+          if (retryDets.length === 0 && inputSize < 640) {
+            // Retry tightly cropped close-ups at a higher scale when running in fast/low-res mode.
+            retryDets = await detectOnRgba(p.padded, p.width, p.height, 640, scoreThresh);
+          }
           if (retryDets.length > 0) {
             workRgba = p.padded;
             workW = p.width;
@@ -1088,14 +1096,14 @@ self.onmessage = async (event: MessageEvent) => {
             // remap final boxes/landmarks back to original image coordinates.
             const rot270 = rotateRgbaQuarterTurn(rgba, msg.width, msg.height, 270);
             const dets270 = (await detectOnRgba(rot270.rgba, rot270.width, rot270.height, inputSize, scoreThresh)).filter(
-              (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
+              (d) => isPlausibleHumanFaceDetection(d, minHumanScore)
             );
             // Skip the second 90° pass when 270° already found clear human faces.
             const rot270Clear = dets270.length > 0 && dets270.every((d) => d.score >= 0.72);
             const rot90 = rot270Clear ? null : rotateRgbaQuarterTurn(rgba, msg.width, msg.height, 90);
             const dets90 = rot90
               ? (await detectOnRgba(rot90.rgba, rot90.width, rot90.height, inputSize, scoreThresh)).filter(
-                  (d) => isPlausibleHumanFaceDetection(d, Math.max(0.45, Math.min(scoreThresh, 0.5)))
+                  (d) => isPlausibleHumanFaceDetection(d, minHumanScore)
                 )
               : [];
             if (dets270.length >= dets90.length && dets270.length > 0) {
@@ -1114,7 +1122,6 @@ self.onmessage = async (event: MessageEvent) => {
           }
         }
 
-        const minHumanScore = Math.max(0.45, Math.min(scoreThresh, 0.5));
         dets = dets.filter((d) => isPlausibleHumanFaceDetection(d, minHumanScore));
 
         if (!recSession) throw new Error('Recognition session not initialized.');

@@ -355,10 +355,9 @@ export function matchFacesInSourceToPeople(
     const isHard =
       c.quality.isBlurry || c.quality.isSmall || c.quality.isSide || c.quality.isLowDet;
 
-    // Hard faces (blurry/small/side/low-det) stay in Possible for safety unless score is very strong or user confirmed.
-    const confidentCut = isHard ? Math.max(confidentThresh + 0.06, 0.56) : confidentThresh;
+    // Blurry, small, side, or low-detection faces always stay in Possible until the user confirms them.
     const autoStatus: 'confident' | 'possible' =
-      c.score >= confidentCut ? 'confident' : 'possible';
+      !isHard && c.score >= confidentThresh ? 'confident' : 'possible';
 
     // Always preserve explicit rejected decision so it never returns for that person.
     // Do NOT let a rejected face take a slot away from another valid face in the same photo.
@@ -568,18 +567,24 @@ export function computeRecheckPlan(
 
 /**
  * Applies a user's Confirm or Reject feedback to a target person's learned embeddings.
+ * Blurry confirmed faces (when blurScore is supplied and below DEFAULT_FIND_BLUR_THRESHOLD)
+ * are never added to confirmedEmbeddings so they cannot degrade the query template.
  */
 export function applyPersonFeedback(
   person: FindPerson,
   embedding: number[],
-  decision: 'confirmed' | 'rejected'
+  decision: 'confirmed' | 'rejected',
+  blurScore?: number
 ): FindPerson {
   if (!embedding.length) return person;
   const target = l2Normalize(embedding);
   const notSameVec = (v: number[]) => cosineSimilarity(l2Normalize(v), target) < 0.995;
 
   if (decision === 'confirmed') {
-    const nextConfirmed = [...person.confirmedEmbeddings.filter(notSameVec), target].slice(-25);
+    const isBlurry = typeof blurScore === 'number' && blurScore > 0 && blurScore < DEFAULT_FIND_BLUR_THRESHOLD;
+    const nextConfirmed = isBlurry
+      ? person.confirmedEmbeddings
+      : [...person.confirmedEmbeddings.filter(notSameVec), target].slice(-25);
     const nextRejected = person.rejectedEmbeddings.filter(notSameVec);
     return { ...person, confirmedEmbeddings: nextConfirmed, rejectedEmbeddings: nextRejected };
   }

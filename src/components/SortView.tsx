@@ -2086,7 +2086,7 @@ export function SortView({
                     className="mt-0.5 accent-[var(--fn-accent)]"
                   />
                   <span className="text-[var(--fn-muted)]">
-                    <span className="text-[var(--fn-ink)] font-medium">Try graphics acceleration</span> — falls back automatically to CPU if it errors or finds no faces.
+                    <span className="text-[var(--fn-ink)] font-medium">Try graphics acceleration</span> — falls back automatically to CPU if it errors, mismatches CPU output, or misses faces that CPU finds.
                   </span>
                 </label>
                 <div className="pt-2 border-t border-[var(--fn-border)] space-y-2">

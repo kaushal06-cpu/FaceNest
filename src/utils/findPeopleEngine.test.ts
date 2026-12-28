@@ -364,3 +364,32 @@ test('3 people x 330 matches: Confirm/Reject only touch targeted IDs, counts alw
   assert.equal(cStrict.pending + cStrict.confirmed + cStrict.rejected, cStrict.total);
 });
 
+test('high-score blurry faces never auto-enter Confident and blurry confirmations are not added to template', () => {
+  const alice = makePerson('alice', 'Alice', [[1, 0, 0, 0]]);
+  const src: FindSearchSourceItem = {
+    id: 'img_high_blur',
+    sourceKind: 'image',
+    fileName: 'blur_high.jpg',
+    relPath: 'blur_high.jpg',
+  };
+  const blurryFace: FindDetectedFace = {
+    faceIndex: 0,
+    bboxNorm: [0.2, 0.2, 0.5, 0.6],
+    detScore: 0.9,
+    blurScore: 20,
+    faceSizePx: 110,
+    embedding: unitVec([0.99, 0.14, 0, 0]),
+  };
+
+  const matches = matchFacesInSourceToPeople(src, [blurryFace], [alice], { confidentThreshold: 0.48 });
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].status, 'possible');
+  assert.equal(matches[0].autoStatus, 'possible');
+
+  const newAngle = unitVec([0.4, 0.92, 0, 0]);
+  const afterBlurryConfirm = applyPersonFeedback(alice, newAngle, 'confirmed', 20);
+  assert.equal(afterBlurryConfirm.confirmedEmbeddings.length, 0);
+
+  const afterSharpConfirm = applyPersonFeedback(alice, newAngle, 'confirmed', 180);
+  assert.equal(afterSharpConfirm.confirmedEmbeddings.length, 1);
+});
