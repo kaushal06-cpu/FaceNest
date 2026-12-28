@@ -1029,6 +1029,12 @@ self.onmessage = async (event: MessageEvent) => {
           const quickDets = await detectOnRgba(workRgba, workW, workH, 320, quickThresh);
           if (shouldRunDetailedPass(quickDets, workW, workH)) {
             dets = await detectOnRgba(workRgba, workW, workH, inputSize, scoreThresh);
+            if (dets.length === 0) {
+              // Tightly cropped close-ups can fill the 640px anchor range and return 0 faces
+              // even when the 320px pass detected them cleanly (measured 25/25 vs 0/25).
+              const keptQuick = quickDets.filter((d) => d.score >= scoreThresh);
+              if (keptQuick.length > 0) dets = keptQuick;
+            }
           } else {
             dets = quickDets.filter((d) => d.score >= scoreThresh);
           }

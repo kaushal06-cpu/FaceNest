@@ -21,6 +21,7 @@ import {
 } from '../engine/facenestEngine';
 import { recordMergeConstraint } from '../utils/clusteringConstraints';
 import { rememberKnownPerson } from '../utils/knownPeople';
+import { findPhotosWithAllPeople } from '../utils/togetherSearch';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import { analyzeSingleImageInBrowser } from '../utils/browserFaceClient';
 import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
@@ -115,6 +116,7 @@ export function ExtrasView({
   const [pdfBusy, setPdfBusy] = useState(false);
 
   const [togetherAlbums, setTogetherAlbums] = useState<BrowserTogetherAlbum[]>([]);
+  const [selectedTogetherIds, setSelectedTogetherIds] = useState<string[]>([]);
   const [timelineFps, setTimelineFps] = useState(activeBrowserRun?.videoFps ?? 1);
   const [timelineRunId, setTimelineRunId] = useState('');
   const [timelines, setTimelines] = useState<BrowserPersonTimeline[]>([]);
@@ -1453,6 +1455,96 @@ export function ExtrasView({
               })}
             </div>
           )}
+
+          {/* Together search: pick 2+ people to find photos containing all of them */}
+          {activeResult && activeResult.clusters.length >= 2 && (() => {
+            const togetherMatch = findPhotosWithAllPeople(activeResult, selectedTogetherIds);
+            return (
+              <div className="pt-3 border-t border-[var(--fn-border)] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] uppercase tracking-[0.12em] text-[var(--fn-muted)] font-medium">
+                    Together search (pick 2+ people)
+                  </p>
+                  {selectedTogetherIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTogetherIds([])}
+                      className="text-[11px] text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
+                    >
+                      Clear selection
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  {activeResult.clusters.map((c) => {
+                    const active = selectedTogetherIds.includes(c.cluster_id);
+                    return (
+                      <button
+                        key={c.cluster_id}
+                        type="button"
+                        onClick={() =>
+                          setSelectedTogetherIds((prev) =>
+                            prev.includes(c.cluster_id)
+                              ? prev.filter((id) => id !== c.cluster_id)
+                              : [...prev, c.cluster_id]
+                          )
+                        }
+                        className={`px-2.5 py-1 text-[11px] border cursor-pointer fn-transition ${
+                          active
+                            ? 'border-[var(--fn-accent)] bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] font-medium'
+                            : 'border-[var(--fn-border)] bg-[var(--fn-surface)] text-[var(--fn-ink)] hover:border-[var(--fn-ink)]'
+                        }`}
+                      >
+                        {c.name}
+                      </button>
+                    );
+                  })}
+                </div>
+                {selectedTogetherIds.length >= 2 && (
+                  togetherMatch.matchCount === 0 ? (
+                    <p className="text-xs text-[var(--fn-muted)]">
+                      No photos contain all selected people together.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      <p className="text-xs font-medium tabular-nums">
+                        {togetherMatch.matchCount} photo{togetherMatch.matchCount === 1 ? '' : 's'} with{' '}
+                        {togetherMatch.selectedPeople.map((p) => p.name).join(' + ')}
+                      </p>
+                      <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-48 overflow-y-auto">
+                        {togetherMatch.photoPaths.slice(0, 24).map((pp) => {
+                          const url = resolveThumbUrl(pp);
+                          return (
+                            <div key={pp} className="border border-[var(--fn-border)] overflow-hidden bg-[var(--fn-surface)]">
+                              {url && !brokenThumbs.has(url) ? (
+                                <img
+                                  decoding="async"
+                                  src={url}
+                                  alt={pp}
+                                  className="aspect-square object-cover w-full"
+                                  onError={() =>
+                                    setBrokenThumbs((prev) => {
+                                      const next = new Set(prev);
+                                      next.add(url);
+                                      return next;
+                                    })
+                                  }
+                                />
+                              ) : (
+                                <div className="aspect-square flex items-center justify-center text-[10px] text-[var(--fn-muted)] p-1 text-center break-all">
+                                  {pp.split(/[/\\]/).pop()}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )
+                )}
+              </div>
+            );
+          })()}
         </section>
 
         {/* Video Person Timeline */}

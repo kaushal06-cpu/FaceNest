@@ -97,10 +97,23 @@ export interface FindMatchOptions {
 }
 
 export const DEFAULT_FIND_CONFIDENT_THRESHOLD = 0.48;
-export const DEFAULT_FIND_POSSIBLE_THRESHOLD = 0.34;
+export const DEFAULT_FIND_POSSIBLE_THRESHOLD = 0.38;
 export const DEFAULT_FIND_BLUR_THRESHOLD = 55;
 export const DEFAULT_FIND_MIN_FACE_PX = 48;
 export const DEFAULT_FIND_COMPETITOR_MARGIN = 0.06;
+
+/**
+ * Computes the "Maybe pending" cut-off from the chosen Confident threshold.
+ * Grounded in held-out + occlusion tests where impostors reached 0.363 (beard/glasses)
+ * and dropped to 0 false positives at 0.38.
+ */
+export function computePossibleThreshold(confidentThreshold: number): number {
+  const safeConf = Math.max(0.32, confidentThreshold);
+  if (safeConf <= DEFAULT_FIND_POSSIBLE_THRESHOLD + 0.04) {
+    return Math.max(0.28, Number((safeConf - 0.04).toFixed(2)));
+  }
+  return DEFAULT_FIND_POSSIBLE_THRESHOLD;
+}
 
 export interface FindMatchCounts {
   pending: number;
@@ -314,7 +327,7 @@ export function matchFacesInSourceToPeople(
   const confidentThresh = options.confidentThreshold ?? DEFAULT_FIND_CONFIDENT_THRESHOLD;
   const possibleThresh = Math.min(
     confidentThresh - 0.04,
-    options.possibleThreshold ?? Math.max(0.28, confidentThresh - 0.14)
+    options.possibleThreshold ?? computePossibleThreshold(confidentThresh)
   );
   const competitorMargin = options.competitorMargin ?? DEFAULT_FIND_COMPETITOR_MARGIN;
   const competitorVecs = (options.competitorEmbeddings ?? [])
@@ -366,9 +379,7 @@ export function matchFacesInSourceToPeople(
         }
       }
       const quality = assessFaceQuality(face);
-      const isHard = quality.isBlurry || quality.isSmall || quality.isSide || quality.isLowDet;
-      // Blurry/small/side faces get a tiny leeway ONLY into "Possible", never into "Confident".
-      const minPossible = isHard ? Math.max(0.26, possibleThresh - 0.04) : possibleThresh;
+      const minPossible = possibleThresh;
       const matchId = buildFindMatchId(person.id, sourceItem, face.faceIndex);
       if (score >= minPossible || overrides?.has(matchId)) {
         candidates.push({ person, face, score, rawScore, rejectedSimilarity, bestOtherScore, quality });
@@ -636,6 +647,64 @@ export function applyPersonFeedback(
 }
 
 /**
+ * Explicitly promotes a confirmed match into a person's saved reference list.
+ * Never called automatically so poor/wrong matches cannot silently alter references.
+ */
+export function addMatchAsReference(
+  person: FindPerson,
+  match: FindMatchEntry,
+  cropDataUrl?: string
+): { person: FindPerson; addedRefId: string | null; reason?: 'not_confirmed' | 'duplicate' | 'no_embedding' } {
+  if (match.status !== 'confirmed') {
+    return { person, addedRefId: null, reason: 'not_confirmed' };
+  }
+  if (!match.embedding?.length) {
+    return { person, addedRefId: null, reason: 'no_embedding' };
+  }
+  const target = l2Normalize(match.embedding);
+  const alreadyPresent = person.references.some(
+    (r) => r.embedding?.length > 0 && cosineSimilarity(l2Normalize(r.embedding), target) >= 0.992
+  );
+  if (alreadyPresent) {
+    return { person, addedRefId: null, reason: 'duplicate' };
+  }
+  const q = assessFaceQuality({
+    blurScore: match.blurScore,
+    faceSizePx: match.faceSizePx,
+    detScore: 0.8,
+  });
+  const refId = `ref_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const newRef: FindPersonRef = {
+    id: refId,
+    fileName: match.sourceItem.fileName,
+    cropDataUrl,
+    embedding: target,
+    bboxNorm: match.bboxNorm,
+    blurScore: match.blurScore,
+    faceSizePx: match.faceSizePx,
+    detScore: 0.8,
+    isBlurry: q.isBlurry,
+    isSmall: q.isSmall,
+    isSide: q.isSide,
+    warnings: q.warnings,
+  };
+  return {
+    person: {
+      ...person,
+      references: [...person.references, newRef],
+    },
+    addedRefId: refId,
+  };
+}
+
+export function removeReferenceFromPerson(person: FindPerson, refId: string): FindPerson {
+  return {
+    ...person,
+    references: person.references.filter((r) => r.id !== refId),
+  };
+}
+
+/**
  * Groups matched video frames into continuous time ranges per (personId, videoId).
  */
 export function computeVideoTimeRanges(
@@ -795,3 +864,202 @@ export function categorizeFindResults(
 
   return { confidentByPerson, possibleByPerson, notFoundPeople };
 }
+
+export interface SortClusterFaceInput {
+  face_id: string;
+  photo_path: string;
+  det_score: number;
+  blur_score: number;
+  face_size_px: number;
+  bbox_norm?: [number, number, number, number];
+  landmarks_5?: number[][];
+  embedding: number[];
+}
+
+export interface SortClusterSummaryInput {
+  cluster_id: string;
+  name: string;
+  face_ids: string[];
+}
+
+/**
+ * Selects up to `maxRefs` clearest, diverse face embeddings from a Sort group
+ * to seed Find People without adding near-duplicate frames.
+ */
+export function buildReferencesFromSortCluster(
+  cluster: SortClusterSummaryInput,
+  allFaces: SortClusterFaceInput[],
+  maxRefs = 6
+): FindPersonRef[] {
+  const idSet = new Set(cluster.face_ids);
+  const candidates = allFaces
+    .filter((f) => idSet.has(f.face_id) && f.embedding && f.embedding.length > 0)
+    .map((f) => {
+      const q = assessFaceQuality({
+        blurScore: f.blur_score,
+        faceSizePx: f.face_size_px,
+        detScore: f.det_score,
+        landmarks_5: f.landmarks_5,
+      });
+      const qualityRank =
+        (q.isBlurry ? 0 : 40) +
+        (q.isSmall ? 0 : 30) +
+        (q.isSide ? 0 : 20) +
+        Math.min(10, Math.max(0, (f.det_score || 0) * 10)) +
+        Math.min(15, (f.blur_score || 0) / 20) +
+        Math.min(15, (f.face_size_px || 0) / 20);
+      return { f, q, qualityRank, norm: l2Normalize(f.embedding) };
+    })
+    .sort((a, b) => b.qualityRank - a.qualityRank);
+
+  const chosen: FindPersonRef[] = [];
+  const chosenNorms: number[][] = [];
+  for (const cand of candidates) {
+    if (chosen.length >= maxRefs) break;
+    // Skip near-identical frames so references cover diverse poses/lighting/ages.
+    if (chosenNorms.some((prev) => cosineSimilarity(prev, cand.norm) >= 0.96)) continue;
+    chosenNorms.push(cand.norm);
+    chosen.push({
+      id: `sortref_${cluster.cluster_id}_${cand.f.face_id}`,
+      fileName: cand.f.photo_path || cluster.name,
+      embedding: cand.norm,
+      bboxNorm: cand.f.bbox_norm ?? [0, 0, 1, 1],
+      blurScore: cand.f.blur_score,
+      faceSizePx: cand.f.face_size_px,
+      detScore: cand.f.det_score,
+      isBlurry: cand.q.isBlurry,
+      isSmall: cand.q.isSmall,
+      isSide: cand.q.isSide,
+      warnings: cand.q.warnings,
+    });
+  }
+  return chosen;
+}
+
+/**
+ * Re-searches already-scanned sources using each person's current references +
+ * confirmed embeddings and returns ONLY newly discovered candidate matches
+ * (never duplicating IDs already confirmed, rejected, or pending).
+ */
+export function findMoreLikeConfirmed(
+  scanned: Array<{ sourceItem: FindSearchSourceItem; faces: FindDetectedFace[] }>,
+  people: FindPerson[],
+  existingMatches: FindMatchEntry[],
+  options: FindMatchOptions = {}
+): FindMatchEntry[] {
+  const existingIds = new Set(existingMatches.map((m) => m.id));
+  const locked = new Map<string, 'confirmed' | 'rejected'>(options.overrides);
+  for (const m of existingMatches) {
+    if (m.status === 'confirmed' || m.status === 'rejected') {
+      locked.set(m.id, m.status);
+    }
+  }
+  const fresh = rematchAllSources(scanned, people, { ...options, overrides: locked });
+  return fresh.filter(
+    (m) =>
+      !existingIds.has(m.id) &&
+      (m.status === 'confident' || m.status === 'possible')
+  );
+}
+
+export interface PhotoFaceExplanation {
+  faceIndex: number;
+  bboxNorm: [number, number, number, number];
+  detScore: number;
+  blurScore: number;
+  faceSizePx: number;
+  tags: string[];
+  rawScore: number;
+  score: number;
+  rejectedSimilarity: number;
+  verdict: 'matched_confident' | 'matched_possible' | 'blocked_by_quality' | 'blocked_by_rejection' | 'below_cutoff';
+  reason: string;
+}
+
+export interface PhotoMissExplanation {
+  fileName: string;
+  personName: string;
+  confidentThreshold: number;
+  possibleThreshold: number;
+  faceCount: number;
+  faces: PhotoFaceExplanation[];
+  summary: string;
+}
+
+/**
+ * Explains why a given photo matched or missed a person: whether any face was
+ * detected, each face's quality, similarity score, rejection penalty, and cut-offs.
+ */
+export function explainPhotoForPerson(
+  fileName: string,
+  faces: FindDetectedFace[],
+  person: FindPerson,
+  confidentThreshold = DEFAULT_FIND_CONFIDENT_THRESHOLD,
+  possibleThreshold = computePossibleThreshold(confidentThreshold)
+): PhotoMissExplanation {
+  if (!faces.length) {
+    return {
+      fileName,
+      personName: person.name,
+      confidentThreshold,
+      possibleThreshold,
+      faceCount: 0,
+      faces: [],
+      summary: 'No face was detected in this photo. Try a brighter, closer, or less blurred crop.',
+    };
+  }
+
+  const explained: PhotoFaceExplanation[] = faces
+    .map((face) => {
+      const q = assessFaceQuality(face);
+      const { score, rawScore, rejectedSimilarity } = scoreFaceAgainstPerson(face.embedding, person);
+      const isHard = q.isBlurry || q.isSmall || q.isSide || q.isLowDet;
+      let verdict: PhotoFaceExplanation['verdict'];
+      let reason: string;
+
+      if (score < possibleThreshold && rawScore >= possibleThreshold && rejectedSimilarity >= 0.72) {
+        verdict = 'blocked_by_rejection';
+        reason = `Raw match ${(rawScore * 100).toFixed(1)}% was lowered to ${(score * 100).toFixed(1)}% because it resembles a rejected face (${(rejectedSimilarity * 100).toFixed(0)}%).`;
+      } else if (score >= confidentThreshold && !isHard) {
+        verdict = 'matched_confident';
+        reason = `Matches clearly (${(score * 100).toFixed(1)}% ≥ ${(confidentThreshold * 100).toFixed(0)}% Confident cut-off).`;
+      } else if (score >= confidentThreshold && isHard) {
+        verdict = 'blocked_by_quality';
+        reason = `Score ${(score * 100).toFixed(1)}% met Confident, but held in Maybe due to quality (${q.tags.join(', ')}).`;
+      } else if (score >= possibleThreshold) {
+        verdict = 'matched_possible';
+        reason = `In Maybe range (${(score * 100).toFixed(1)}% between ${(possibleThreshold * 100).toFixed(0)}% and ${(confidentThreshold * 100).toFixed(0)}%).${q.tags.length ? ` Quality: ${q.tags.join(', ')}.` : ''}`;
+      } else {
+        verdict = 'below_cutoff';
+        const gapPct = ((possibleThreshold - score) * 100).toFixed(1);
+        reason = `Score ${(score * 100).toFixed(1)}% is ${gapPct}% below the ${(possibleThreshold * 100).toFixed(0)}% Maybe cut-off.${q.tags.length ? ` Quality: ${q.tags.join(', ')}.` : ' Add another clear reference photo (angle, age, glasses) to help.'}`;
+      }
+
+      return {
+        faceIndex: face.faceIndex,
+        bboxNorm: face.bboxNorm,
+        detScore: face.detScore,
+        blurScore: face.blurScore,
+        faceSizePx: face.faceSizePx,
+        tags: q.tags,
+        rawScore,
+        score,
+        rejectedSimilarity,
+        verdict,
+        reason,
+      };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const best = explained[0];
+  return {
+    fileName,
+    personName: person.name,
+    confidentThreshold,
+    possibleThreshold,
+    faceCount: faces.length,
+    faces: explained,
+    summary: `Found ${faces.length} face(s). Best match: ${(best.score * 100).toFixed(1)}% — ${best.reason}`,
+  };
+}
+

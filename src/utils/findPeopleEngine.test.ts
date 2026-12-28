@@ -433,3 +433,77 @@ test('competitor margin keeps lookalike faces in Possible with Close match tag',
   assert.equal(resClear[0].status, 'confident');
 });
 
+test('Maybe cutoff 0.38 rejects 0.35-0.36 false matches even when blurry or small', async () => {
+  const {
+    computePossibleThreshold,
+    DEFAULT_FIND_POSSIBLE_THRESHOLD,
+  } = await import('./findPeopleEngine');
+  assert.equal(DEFAULT_FIND_POSSIBLE_THRESHOLD, 0.38);
+  assert.equal(computePossibleThreshold(0.48), 0.38);
+  assert.equal(computePossibleThreshold(0.40), 0.36);
+
+  const p = makePerson('p1', 'Reference', [[1, 0, 0, 0]]);
+  const src: FindSearchSourceItem = {
+    id: 'img_holi_36',
+    sourceKind: 'image',
+    fileName: 'glasses_paint.jpg',
+    relPath: 'glasses_paint.jpg',
+  };
+  // Similarity 0.36 (exact reported Maybe Pending false match) — both sharp and blurry must be excluded!
+  const sharp36: FindDetectedFace = {
+    faceIndex: 0,
+    bboxNorm: [0.2, 0.2, 0.5, 0.6],
+    detScore: 0.85,
+    blurScore: 150,
+    faceSizePx: 110,
+    embedding: unitVec([0.36, 0.933, 0, 0]),
+  };
+  const blurry36: FindDetectedFace = { ...sharp36, blurScore: 25, faceSizePx: 40 };
+
+  assert.equal(matchFacesInSourceToPeople(src, [sharp36], [p], { confidentThreshold: 0.48 }).length, 0);
+  assert.equal(matchFacesInSourceToPeople(src, [blurry36], [p], { confidentThreshold: 0.48 }).length, 0);
+});
+
+test('addMatchAsReference adds only confirmed non-duplicate matches and supports undo removal', async () => {
+  const { addMatchAsReference, removeReferenceFromPerson } = await import('./findPeopleEngine');
+  const alice = makePerson('alice', 'Alice', [[1, 0, 0, 0]]);
+  const baseMatch = {
+    id: 'm1',
+    personId: 'alice',
+    sourceItem: { id: 's1', sourceKind: 'image' as const, fileName: 'glasses.jpg', relPath: 'glasses.jpg' },
+    faceIndex: 0,
+    faceCountInSource: 1,
+    bboxNorm: [0.1, 0.1, 0.5, 0.5] as [number, number, number, number],
+    score: 0.72,
+    rawScore: 0.72,
+    status: 'confident' as const,
+    autoStatus: 'confident' as const,
+    reasonTags: [],
+    blurScore: 140,
+    faceSizePx: 100,
+    embedding: unitVec([0.6, 0.8, 0, 0]),
+  };
+
+  // Must refuse pending/unconfirmed match
+  const refused = addMatchAsReference(alice, baseMatch);
+  assert.equal(refused.addedRefId, null);
+  assert.equal(refused.reason, 'not_confirmed');
+  assert.equal(refused.person.references.length, 1);
+
+  // Accepts confirmed match
+  const added = addMatchAsReference(alice, { ...baseMatch, status: 'confirmed' });
+  assert.ok(added.addedRefId);
+  assert.equal(added.person.references.length, 2);
+
+  // Blocks duplicate
+  const dup = addMatchAsReference(added.person, { ...baseMatch, status: 'confirmed' });
+  assert.equal(dup.addedRefId, null);
+  assert.equal(dup.reason, 'duplicate');
+
+  // Undo cleanly removes only the added reference
+  const undone = removeReferenceFromPerson(added.person, added.addedRefId!);
+  assert.equal(undone.references.length, 1);
+  assert.equal(undone.references[0].id, alice.references[0].id);
+});
+
+

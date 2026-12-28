@@ -134,6 +134,17 @@ export function getGroupPhotoIds(result: EngineImportResult): Set<string> {
   return groups;
 }
 
+function recomputeClusterCentroid(
+  faceIds: string[],
+  faceById: Map<string, EngineFaceObservation>,
+  fallback: number[]
+): number[] {
+  const vecs = faceIds
+    .map((id) => faceById.get(id)?.embedding)
+    .filter((e): e is number[] => Boolean(e && e.length > 0));
+  return vecs.length > 0 ? meanNormalized(vecs) : fallback;
+}
+
 /**
  * Moves a face from its current cluster into an existing target cluster.
  */
@@ -144,13 +155,25 @@ export function moveFaceToCluster(
   faceId: string
 ): EngineImportResult {
   if (sourceClusterId === targetClusterId) return result;
+  const faceById = new Map<string, EngineFaceObservation>();
+  for (const f of result.all_faces ?? []) faceById.set(f.face_id, f);
   const clusters = result.clusters
     .map((c) => {
       if (c.cluster_id === sourceClusterId) {
-        return { ...c, face_ids: c.face_ids.filter((id) => id !== faceId) };
+        const nextIds = c.face_ids.filter((id) => id !== faceId);
+        return {
+          ...c,
+          face_ids: nextIds,
+          centroid: recomputeClusterCentroid(nextIds, faceById, c.centroid),
+        };
       }
       if (c.cluster_id === targetClusterId) {
-        return { ...c, face_ids: Array.from(new Set([...c.face_ids, faceId])) };
+        const nextIds = Array.from(new Set([...c.face_ids, faceId]));
+        return {
+          ...c,
+          face_ids: nextIds,
+          centroid: recomputeClusterCentroid(nextIds, faceById, c.centroid),
+        };
       }
       return c;
     })
@@ -162,6 +185,7 @@ export interface MoveAllFlaggedResult {
   result: EngineImportResult;
   movedCount: number;
   skippedSamePhotoCount: number;
+  skippedMissingCount: number;
   movedFlags: SuspiciousMatchFlag[];
 }
 
@@ -178,7 +202,7 @@ export function moveAllFlaggedFaces(
     (f) => f.closestOtherClusterId && f.closestOtherClusterId !== f.clusterId
   );
   if (candidates.length === 0) {
-    return { result, movedCount: 0, skippedSamePhotoCount: 0, movedFlags: [] };
+    return { result, movedCount: 0, skippedSamePhotoCount: 0, skippedMissingCount: 0, movedFlags: [] };
   }
 
   const faceById = new Map<string, EngineFaceObservation>();
@@ -198,7 +222,9 @@ export function moveAllFlaggedFaces(
 
   let movedCount = 0;
   let skippedSamePhotoCount = 0;
+  let skippedMissingCount = 0;
   const movedFlags: SuspiciousMatchFlag[] = [];
+  const touchedClusterIds = new Set<string>();
 
   for (const flag of candidates) {
     const targetId = flag.closestOtherClusterId!;
@@ -206,7 +232,10 @@ export function moveAllFlaggedFaces(
     const dstSet = clusterMembers.get(targetId);
     const srcPhotos = clusterPhotos.get(flag.clusterId);
     const dstPhotos = clusterPhotos.get(targetId);
-    if (!srcSet || !dstSet || !srcSet.has(flag.faceId)) continue;
+    if (!srcSet || !dstSet || !srcSet.has(flag.faceId)) {
+      skippedMissingCount += 1;
+      continue;
+    }
 
     const photoPath = faceById.get(flag.faceId)?.photo_path ?? flag.photoPath;
     if (photoPath && dstPhotos?.has(photoPath)) {
@@ -224,19 +253,28 @@ export function moveAllFlaggedFaces(
     }
     dstSet.add(flag.faceId);
     if (photoPath && dstPhotos) dstPhotos.add(photoPath);
+    touchedClusterIds.add(flag.clusterId);
+    touchedClusterIds.add(targetId);
 
     movedCount += 1;
     movedFlags.push(flag);
   }
 
   if (movedCount === 0) {
-    return { result, movedCount: 0, skippedSamePhotoCount, movedFlags: [] };
+    return { result, movedCount: 0, skippedSamePhotoCount, skippedMissingCount, movedFlags: [] };
   }
 
   const nextClusters = result.clusters
     .map((c) => {
       const ids = Array.from(clusterMembers.get(c.cluster_id) ?? []);
-      return { ...c, face_ids: ids };
+      if (!touchedClusterIds.has(c.cluster_id)) {
+        return { ...c, face_ids: ids };
+      }
+      return {
+        ...c,
+        face_ids: ids,
+        centroid: recomputeClusterCentroid(ids, faceById, c.centroid),
+      };
     })
     .filter((c) => c.face_ids.length > 0);
 
@@ -244,6 +282,7 @@ export function moveAllFlaggedFaces(
     result: { ...result, clusters: nextClusters },
     movedCount,
     skippedSamePhotoCount,
+    skippedMissingCount,
     movedFlags,
   };
 }

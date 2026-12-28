@@ -48,6 +48,7 @@ interface SortedResultsBrowserProps {
   onBulkAssignReviewFaces?: (faceIds: string[], targetClusterId: string | '__new__') => void;
   onCompareClusters?: (targetId: string, sourceId: string) => void;
   onMarkNotSamePerson?: (clusterIdA: string, clusterIdB: string) => void;
+  onSearchClusterInFindPeople?: (clusterId: string) => void;
   constraints?: ClusteringConstraints;
   /** Controlled toggle from the Review header button in SortView. */
   forceReviewOpen?: boolean;
@@ -109,6 +110,7 @@ export function SortedResultsBrowser({
   onBulkAssignReviewFaces,
   onCompareClusters,
   onMarkNotSamePerson,
+  onSearchClusterInFindPeople,
   constraints,
   forceReviewOpen = false,
   onReviewClose,
@@ -718,15 +720,26 @@ export function SortedResultsBrowser({
                   )}
                 </div>
 
-                {activeBrowserRun && (
-                  <button
-                    type="button"
-                    onClick={() => onDownloadPersonZip(activeCluster.cluster_id)}
-                    className="px-3.5 py-2 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer self-start"
-                  >
-                    <Download className="w-3.5 h-3.5" /> ZIP for {activeCluster.name}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2 self-start">
+                  {activeBrowserRun && (
+                    <button
+                      type="button"
+                      onClick={() => onDownloadPersonZip(activeCluster.cluster_id)}
+                      className="px-3.5 py-2 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" /> ZIP for {activeCluster.name}
+                    </button>
+                  )}
+                  {onSearchClusterInFindPeople && (activeResult.all_faces?.length ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onSearchClusterInFindPeople(activeCluster.cluster_id)}
+                      className="px-3.5 py-2 min-h-[44px] border border-[var(--fn-accent)] text-[var(--fn-accent)] hover:bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Search className="w-3.5 h-3.5" /> Search in Find People
+                    </button>
+                  )}
+                </div>
               </div>
 
               {showMergePicker && activeResult.clusters.length > 1 && (

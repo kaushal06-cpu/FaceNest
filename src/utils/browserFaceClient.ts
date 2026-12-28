@@ -280,7 +280,7 @@ export function resolveScanSettings(options: {
         ? 768
         : 960;
 
-  const detScoreThreshold = crowdMode ? 0.38 : 0.5;
+  const detScoreThreshold = crowdMode ? 0.38 : 0.44;
 
   return {
     speedProfile,

@@ -18,6 +18,11 @@ import { sanitizeFolderName } from '../engine/facenestEngine';
 import { clearClusteringConstraints } from '../utils/clusteringConstraints';
 import { clearKnownPeople } from '../utils/knownPeople';
 import { purgeLearningForRun, resetAllLearning } from '../utils/localLearner';
+import {
+  buildLocalBackupJson,
+  parseLocalBackupJson,
+  restoreLocalBackupPayload,
+} from '../utils/localBackup';
 import { clearAllOpfsVideos, deleteOpfsFile, getOpfsVideosTotalBytes } from '../utils/opfsStorage';
 import {
   clearAllBrowserData,
@@ -529,6 +534,67 @@ export function HistoryView({
             )}
           </div>
         )}
+      </section>
+
+      {/* Local File Backup & Restore (stays 100% on device) */}
+      <section className="fn-card p-5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1 max-w-2xl">
+            <h2 className="fn-serif text-2xl font-medium">Local backup &amp; restore</h2>
+            <p className="text-xs text-[var(--fn-muted)]">
+              Save your People library, merge/split corrections, feedback memory, and history list to a local JSON file, or restore one later. No photos or data are uploaded.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={async () => {
+                setError(null);
+                try {
+                  const { json, summary } = await buildLocalBackupJson();
+                  const stamp = new Date().toISOString().slice(0, 10);
+                  triggerBlobDownload(
+                    new Blob([json], { type: 'application/json' }),
+                    `facenest-backup-${stamp}.json`
+                  );
+                  setNotice(
+                    `Exported local backup: ${summary.knownPeopleCount} people, ${summary.mustLinkCount + summary.cannotLinkCount} corrections, ${summary.feedbackCount} feedback entries, ${summary.historyCount} history items.`
+                  );
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Could not export local backup.');
+                }
+              }}
+              className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" /> Export backup (.json)
+            </button>
+            <label className="px-3.5 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer">
+              <UploadCloud className="w-3.5 h-3.5" /> Restore backup (.json)
+              <input
+                type="file"
+                accept="application/json,.json"
+                className="sr-only"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.currentTarget.value = '';
+                  if (!file) return;
+                  setError(null);
+                  try {
+                    const text = await file.text();
+                    const payload = parseLocalBackupJson(text);
+                    const restored = await restoreLocalBackupPayload(payload);
+                    setNotice(
+                      `Restored backup: ${restored.knownPeopleCount} people, ${restored.mustLinkCount + restored.cannotLinkCount} corrections, ${restored.feedbackCount} feedback entries, ${restored.historyCount} history items.`
+                    );
+                    await loadAll();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Could not restore backup file.');
+                  }
+                }}
+              />
+            </label>
+          </div>
+        </div>
       </section>
 
       {/* Opt-in Cloud Backup Section */}
