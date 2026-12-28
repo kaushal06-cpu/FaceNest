@@ -393,3 +393,43 @@ test('high-score blurry faces never auto-enter Confident and blurry confirmation
   const afterSharpConfirm = applyPersonFeedback(alice, newAngle, 'confirmed', 180);
   assert.equal(afterSharpConfirm.confirmedEmbeddings.length, 1);
 });
+
+test('competitor margin keeps lookalike faces in Possible with Close match tag', () => {
+  const p1 = makePerson('p1', 'Person A', [[1, 0, 0, 0]]);
+  const p2 = makePerson('p2', 'Person B', [[0, 1, 0, 0]]);
+  const src: FindSearchSourceItem = {
+    id: 'img_lookalike',
+    sourceKind: 'image',
+    fileName: 'lookalike.jpg',
+    relPath: 'lookalike.jpg',
+  };
+  // Score vs p1 ~= 0.72, score vs p2 ~= 0.69 (margin 0.03 < 0.06) -> must stay in Possible!
+  const ambiguousFace: FindDetectedFace = {
+    faceIndex: 0,
+    bboxNorm: [0.2, 0.2, 0.5, 0.6],
+    detScore: 0.95,
+    blurScore: 180,
+    faceSizePx: 120,
+    embedding: unitVec([0.72, 0.69, 0, 0]),
+  };
+  const res = matchFacesInSourceToPeople(src, [ambiguousFace], [p1, p2], {
+    confidentThreshold: 0.48,
+    competitorMargin: 0.06,
+  });
+  assert.equal(res.length, 1);
+  assert.equal(res[0].status, 'possible');
+  assert.ok(res[0].reasonTags.includes('Close match'));
+
+  // With a clear lead (score vs p1 ~= 0.95, vs p2 ~= 0.31), enters Confident cleanly.
+  const clearFace: FindDetectedFace = {
+    ...ambiguousFace,
+    embedding: unitVec([0.95, 0.31, 0, 0]),
+  };
+  const resClear = matchFacesInSourceToPeople(src, [clearFace], [p1, p2], {
+    confidentThreshold: 0.48,
+    competitorMargin: 0.06,
+  });
+  assert.equal(resClear.length, 1);
+  assert.equal(resClear[0].status, 'confident');
+});
+

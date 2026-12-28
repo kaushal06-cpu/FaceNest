@@ -88,6 +88,10 @@ export interface FindMatchOptions {
   possibleThreshold?: number;
   blurThreshold?: number;
   minFaceSizePx?: number;
+  /** Minimum lead over the closest competing person before entering Confident (default 0.06). */
+  competitorMargin?: number;
+  /** Optional extra non-target face embeddings (e.g. from Sort clusters) to guard against lookalikes. */
+  competitorEmbeddings?: number[][];
   /** Optional map of matchId -> user override ('confirmed' | 'rejected'). */
   overrides?: Map<string, 'confirmed' | 'rejected'>;
 }
@@ -96,6 +100,7 @@ export const DEFAULT_FIND_CONFIDENT_THRESHOLD = 0.48;
 export const DEFAULT_FIND_POSSIBLE_THRESHOLD = 0.34;
 export const DEFAULT_FIND_BLUR_THRESHOLD = 55;
 export const DEFAULT_FIND_MIN_FACE_PX = 48;
+export const DEFAULT_FIND_COMPETITOR_MARGIN = 0.06;
 
 export interface FindMatchCounts {
   pending: number;
@@ -311,7 +316,22 @@ export function matchFacesInSourceToPeople(
     confidentThresh - 0.04,
     options.possibleThreshold ?? Math.max(0.28, confidentThresh - 0.14)
   );
+  const competitorMargin = options.competitorMargin ?? DEFAULT_FIND_COMPETITOR_MARGIN;
+  const competitorVecs = (options.competitorEmbeddings ?? [])
+    .filter((e) => e && e.length > 0)
+    .map((e) => l2Normalize(e));
   const overrides = options.overrides;
+
+  // Precompute each person's raw score against every face so we can apply a competitor-margin check.
+  const personFaceScore = new Map<string, number>();
+  for (const person of people) {
+    if (person.references.length === 0 && person.confirmedEmbeddings.length === 0) continue;
+    for (const face of faces) {
+      if (!face.embedding?.length) continue;
+      const { score } = scoreFaceAgainstPerson(face.embedding, person);
+      personFaceScore.set(`${person.id}::${face.faceIndex}`, score);
+    }
+  }
 
   interface Candidate {
     person: FindPerson;
@@ -319,6 +339,7 @@ export function matchFacesInSourceToPeople(
     score: number;
     rawScore: number;
     rejectedSimilarity: number;
+    bestOtherScore: number;
     quality: ReturnType<typeof assessFaceQuality>;
   }
 
@@ -331,13 +352,26 @@ export function matchFacesInSourceToPeople(
         face.embedding,
         person
       );
+      let bestOtherScore = 0;
+      for (const other of people) {
+        if (other.id === person.id) continue;
+        const otherScore = personFaceScore.get(`${other.id}::${face.faceIndex}`) ?? 0;
+        if (otherScore > bestOtherScore) bestOtherScore = otherScore;
+      }
+      if (competitorVecs.length > 0) {
+        const fNorm = l2Normalize(face.embedding);
+        for (const cv of competitorVecs) {
+          const cs = cosineSimilarity(fNorm, cv);
+          if (cs > bestOtherScore) bestOtherScore = cs;
+        }
+      }
       const quality = assessFaceQuality(face);
       const isHard = quality.isBlurry || quality.isSmall || quality.isSide || quality.isLowDet;
       // Blurry/small/side faces get a tiny leeway ONLY into "Possible", never into "Confident".
       const minPossible = isHard ? Math.max(0.26, possibleThresh - 0.04) : possibleThresh;
       const matchId = buildFindMatchId(person.id, sourceItem, face.faceIndex);
       if (score >= minPossible || overrides?.has(matchId)) {
-        candidates.push({ person, face, score, rawScore, rejectedSimilarity, quality });
+        candidates.push({ person, face, score, rawScore, rejectedSimilarity, bestOtherScore, quality });
       }
     }
   }
@@ -354,10 +388,17 @@ export function matchFacesInSourceToPeople(
     const override = overrides?.get(matchId);
     const isHard =
       c.quality.isBlurry || c.quality.isSmall || c.quality.isSide || c.quality.isLowDet;
+    const isAmbiguous =
+      competitorMargin > 0 &&
+      c.bestOtherScore > 0 &&
+      c.score - c.bestOtherScore < competitorMargin;
+    const reasonTags = isAmbiguous && !c.quality.tags.includes('Close match')
+      ? [...c.quality.tags, 'Close match']
+      : c.quality.tags;
 
-    // Blurry, small, side, or low-detection faces always stay in Possible until the user confirms them.
+    // Blurry, small, side, low-detection, or ambiguous lookalike faces always stay in Possible until confirmed.
     const autoStatus: 'confident' | 'possible' =
-      !isHard && c.score >= confidentThresh ? 'confident' : 'possible';
+      !isHard && !isAmbiguous && c.score >= confidentThresh ? 'confident' : 'possible';
 
     // Always preserve explicit rejected decision so it never returns for that person.
     // Do NOT let a rejected face take a slot away from another valid face in the same photo.
@@ -373,7 +414,7 @@ export function matchFacesInSourceToPeople(
         rawScore: c.rawScore,
         status: 'rejected',
         autoStatus,
-        reasonTags: c.quality.tags,
+        reasonTags,
         blurScore: c.face.blurScore,
         faceSizePx: c.face.faceSizePx,
         embedding: c.face.embedding,
@@ -398,7 +439,7 @@ export function matchFacesInSourceToPeople(
       rawScore: c.rawScore,
       status: override ?? autoStatus,
       autoStatus,
-      reasonTags: c.quality.tags,
+      reasonTags,
       blurScore: c.face.blurScore,
       faceSizePx: c.face.faceSizePx,
       embedding: c.face.embedding,
