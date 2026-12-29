@@ -251,7 +251,91 @@ export function resolveActivePasteHandler(tab: AppTab): GlobalPasteHandler | nul
   return fallback?.handler ?? null;
 }
 
+export type TabPasteNoticeHandler = (message: string) => void;
+const tabNoticeHandlers = new Map<AppTab, TabPasteNoticeHandler>();
+
+export function registerTabPasteNotice(tab: AppTab, handler: TabPasteNoticeHandler): () => void {
+  tabNoticeHandlers.set(tab, handler);
+  return () => {
+    if (tabNoticeHandlers.get(tab) === handler) {
+      tabNoticeHandlers.delete(tab);
+    }
+  };
+}
+
+function isAudioPasteFile(file: File): boolean {
+  const lower = (file.name || '').toLowerCase();
+  return (
+    file.type.startsWith('audio/') ||
+    /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(lower)
+  );
+}
+
+function isZipPasteFile(file: File): boolean {
+  const lower = (file.name || '').toLowerCase();
+  return (
+    file.type === 'application/zip' ||
+    file.type === 'application/x-zip-compressed' ||
+    lower.endsWith('.zip')
+  );
+}
+
+export interface PasteDispatchResult {
+  handler: GlobalPasteHandler | null;
+  notice?: string;
+  zoneId?: string;
+}
+
+/**
+ * Resolves where a global Ctrl+V / Cmd+V paste should go on the active tab:
+ * 1) Respects the last hovered/clicked upload zone on that tab.
+ * 2) When no zone is active yet, routes audio files straight to an audio zone
+ *    (e.g. extras:audio or studio:music), and for ZIP files on Extras returns a
+ *    clear notice naming Duplicate finder, Blur finder, and Contact sheet PDF
+ *    instead of silently dropping them into Selfie search.
+ * 3) Otherwise falls back to the tab's primary upload zone.
+ */
+export function resolvePasteDispatch(tab: AppTab, files: File[]): PasteDispatchResult {
+  const lastKey = lastActiveZoneByTab.get(tab);
+  if (lastKey) {
+    const last = registeredZones.get(lastKey);
+    if (last) return { handler: last.handler, zoneId: last.zoneId };
+  }
+
+  if (files.length > 0 && files.some(isAudioPasteFile)) {
+    const audioZone =
+      registeredZones.get(`${tab}:audio`) ??
+      registeredZones.get(`${tab}:music`) ??
+      null;
+    if (audioZone) {
+      return { handler: audioZone.handler, zoneId: audioZone.zoneId };
+    }
+  }
+
+  if (tab === 'extras' && files.length > 0 && files.every(isZipPasteFile)) {
+    return {
+      handler: null,
+      notice:
+        'ZIP pasted on Extras: hover or click Duplicate finder, Blur finder, or Contact sheet PDF, then press Ctrl+V (Cmd+V on Mac).',
+    };
+  }
+
+  let fallback: RegisteredPasteZone | null = null;
+  for (const zone of registeredZones.values()) {
+    if (zone.tab !== tab) continue;
+    if (zone.primary) return { handler: zone.handler, zoneId: zone.zoneId };
+    if (!fallback) fallback = zone;
+  }
+  return fallback ? { handler: fallback.handler, zoneId: fallback.zoneId } : { handler: null };
+}
+
+export function notifyTabPasteNotice(tab: AppTab, message: string): void {
+  tabNoticeHandlers.get(tab)?.(message);
+}
+
 export function clearRegisteredPasteZonesForTest(): void {
   registeredZones.clear();
   lastActiveZoneByTab.clear();
+  tabNoticeHandlers.clear();
 }
+

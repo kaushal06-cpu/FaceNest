@@ -1,14 +1,22 @@
-import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   Check,
+  ClipboardPaste,
   Music,
   Play,
   Square,
   Trash2,
   Upload,
 } from 'lucide-react';
+import {
+  buildUnsupportedPasteNote,
+  extractFilesFromClipboardEvent,
+  markPasteZoneActive,
+  readFilesFromClipboardButton,
+  registerPasteZone,
+} from '../utils/clipboardUpload';
 import { formatBytes } from '../utils/browserMedia';
 import {
   CUSTOM_AUDIO_CHANGED_EVENT,
@@ -97,7 +105,17 @@ function probeAudioDuration(file: Blob, timeoutMs = 4500): Promise<{ ok: boolean
   });
 }
 
-export function CustomAudioLibraryPanel() {
+export interface CustomAudioLibraryPanelProps {
+  onTracksAdded?: (added: CustomAudioTrackRecord[]) => void;
+  externalPasteRef?: React.MutableRefObject<((files: File[]) => Promise<void>) | null>;
+  externalPickRef?: React.MutableRefObject<(() => void) | null>;
+}
+
+export function CustomAudioLibraryPanel({
+  onTracksAdded,
+  externalPasteRef,
+  externalPickRef,
+}: CustomAudioLibraryPanelProps = {}) {
   const [tracks, setTracks] = useState<CustomAudioTrackRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
@@ -161,9 +179,7 @@ export function CustomAudioLibraryPanel() {
     };
   }, []);
 
-  const handleFilesSelected = async (e: ChangeEvent<HTMLInputElement>) => {
-    const picked = Array.from(e.target.files ?? []);
-    e.target.value = '';
+  const ingestAudioFiles = async (picked: File[]) => {
     if (picked.length === 0) return;
 
     setError(null);
@@ -187,7 +203,7 @@ export function CustomAudioLibraryPanel() {
 
     setImporting(true);
     let currentTracks = [...tracks];
-    let addedCount = 0;
+    const addedRecords: CustomAudioTrackRecord[] = [];
     let storageFull = false;
 
     try {
@@ -235,12 +251,12 @@ export function CustomAudioLibraryPanel() {
         try {
           await saveCustomAudioTrack(record);
           currentTracks = [...currentTracks, record];
-          addedCount += 1;
+          addedRecords.push(record);
         } catch (err) {
           if (isQuotaExceededError(err)) {
             storageFull = true;
             setError(
-              `Device storage is full. Saved ${addedCount} new file(s) and kept all ${tracks.length} previously saved track(s). Remove unused items or older runs to free space.`
+              `Device storage is full. Saved ${addedRecords.length} new file(s) and kept all ${tracks.length} previously saved track(s). Remove unused items or older runs to free space.`
             );
             nextIssues.push(`${file.name}: Device storage is full (QuotaExceededError).`);
             break;
@@ -253,10 +269,11 @@ export function CustomAudioLibraryPanel() {
 
       setTracks(currentTracks);
       setIssues(nextIssues);
-      if (addedCount > 0) {
+      if (addedRecords.length > 0) {
         notifyCustomAudioChanged();
+        onTracksAdded?.(addedRecords);
         setNotice(
-          `Saved ${addedCount} audio file${addedCount === 1 ? '' : 's'} on this device (${formatAudioCountLabel(currentTracks.length)}).`
+          `Saved ${addedRecords.length} audio file${addedRecords.length === 1 ? '' : 's'} on this device (${formatAudioCountLabel(currentTracks.length)}).`
         );
       } else if (!storageFull && nextIssues.length > 0) {
         setError(nextIssues[0]);
@@ -264,6 +281,55 @@ export function CustomAudioLibraryPanel() {
     } finally {
       setImporting(false);
     }
+  };
+
+  const handleFilesSelected = async (e: ChangeEvent<HTMLInputElement>) => {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    await ingestAudioFiles(picked);
+  };
+
+  const pasteRef = useRef(ingestAudioFiles);
+  pasteRef.current = ingestAudioFiles;
+
+  useEffect(() => {
+    if (externalPasteRef) {
+      externalPasteRef.current = (files: File[]) => pasteRef.current(files);
+    }
+    if (externalPickRef) {
+      externalPickRef.current = () => inputRef.current?.click();
+    }
+    const off = registerPasteZone('extras', 'audio', (files) => void pasteRef.current(files), false);
+    return () => {
+      off();
+      if (externalPasteRef) externalPasteRef.current = null;
+      if (externalPickRef) externalPickRef.current = null;
+    };
+  }, [externalPasteRef, externalPickRef]);
+
+  const handlePasteButton = async () => {
+    markPasteZoneActive('extras', 'audio');
+    if (atLimit) {
+      setError(
+        `Limit reached (${formatAudioCountLabel(tracks.length)}). Remove a track before adding more audio files.`
+      );
+      return;
+    }
+    const res = await readFilesFromClipboardButton(['audio'], 'pasted_audio', {
+      onFallbackPick: () => inputRef.current?.click(),
+    });
+    if (res.files.length > 0) {
+      await ingestAudioFiles(res.files);
+    } else if (res.notice) {
+      setNotice(res.notice);
+    }
+  };
+
+  const handleZonePaste = (e: ClipboardEvent<HTMLElement>) => {
+    const files = extractFilesFromClipboardEvent(e, 'pasted_audio');
+    if (files.length === 0) return;
+    e.preventDefault();
+    void ingestAudioFiles(files);
   };
 
   const togglePlay = (track: CustomAudioTrackRecord) => {
@@ -343,7 +409,14 @@ export function CustomAudioLibraryPanel() {
   const atLimit = tracks.length >= MAX_CUSTOM_AUDIO_TRACKS;
 
   return (
-    <section className="fn-card p-6 space-y-4 lg:col-span-2">
+    <section
+      tabIndex={0}
+      onPaste={handleZonePaste}
+      onMouseEnter={() => markPasteZoneActive('extras', 'audio')}
+      onFocus={() => markPasteZoneActive('extras', 'audio')}
+      onClick={() => markPasteZoneActive('extras', 'audio')}
+      className="fn-card p-6 space-y-4 lg:col-span-2"
+    >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
@@ -353,9 +426,12 @@ export function CustomAudioLibraryPanel() {
           <p className="text-xs text-[var(--fn-muted)]">
             Add up to {MAX_CUSTOM_AUDIO_TRACKS} MP3, M4A, WAV, or OGG files. Saved privately on this device across reloads — play, reorder, remove, or pick one for your Studio video.
           </p>
+          <p className="text-[11px] text-[var(--fn-muted)]">
+            {buildUnsupportedPasteNote(['audio'])}
+          </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           <div
             aria-label={`Saved audio count ${formatAudioCountLabel(tracks.length)}`}
             className={`px-3 py-1.5 border text-xs font-medium tabular-nums ${
@@ -375,6 +451,15 @@ export function CustomAudioLibraryPanel() {
             className="hidden"
             onChange={(ev) => void handleFilesSelected(ev)}
           />
+          <button
+            type="button"
+            disabled={importing}
+            onClick={() => void handlePasteButton()}
+            className="px-3.5 py-2 min-h-[42px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" />
+            Paste audio
+          </button>
           <button
             type="button"
             disabled={importing}

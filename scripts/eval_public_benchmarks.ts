@@ -31,10 +31,11 @@ import {
 } from '../src/engine/facenestEngine';
 import type { EngineFaceObservation } from '../src/types/facenest';
 import {
+  computeVectorL2Norm,
   decodeScrfdStrides,
   generateCrowdTiles,
-  hasSyntheticNonHumanFaceTint,
   isPlausibleHumanFaceDetection,
+  isPlausibleHumanFaceEmbedding,
   isValidFaceCacheEntry,
   l2NormalizeFloat32,
   mergeTiledDetections,
@@ -432,11 +433,10 @@ async function analyzeImageMirrored(
   const alignedAll = plausibleDets.map((det) => {
     const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
     const blurScore = computeLaplacianVariance(aligned, 112, 112);
-    const tintBad = hasSyntheticNonHumanFaceTint(aligned, 112, 112);
-    return { det, aligned, blurScore, tintBad };
+    return { det, aligned, blurScore };
   });
-  const kept = alignedAll.filter((e) => !e.tintBad);
-  const tintRejectedCount = alignedAll.length - kept.length;
+  const kept = alignedAll;
+  let tintRejectedCount = 0;
   const zeroFaceVerified =
     kept.length === 0 && ranPaddedRetry && ranRot270Retry && ranRot90Retry && (ranCrowdTilePass || Math.max(img.width, img.height) < 700);
 
@@ -448,6 +448,19 @@ async function analyzeImageMirrored(
     if (doEmbed) {
       const r1 = await recSession.run({ [recIn]: buildRecTensor(e.aligned) });
       const raw1 = r1[recOut].data as Float32Array;
+      const rawNorm = computeVectorL2Norm(raw1);
+      const minSidePx = Math.min(e.det.bbox[2] - e.det.bbox[0], e.det.bbox[3] - e.det.bbox[1]);
+      if (
+        !isPlausibleHumanFaceEmbedding({
+          detScore: e.det.score,
+          rawEmbNorm: rawNorm,
+          faceSizePx: minSidePx,
+          blurScore: e.blurScore,
+        })
+      ) {
+        tintRejectedCount += 1;
+        continue;
+      }
       if (APP_DEFAULTS.useFlipTTA) {
         const flipped = new Uint8ClampedArray(e.aligned.length);
         for (let y = 0; y < 112; y++) {

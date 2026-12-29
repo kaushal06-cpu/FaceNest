@@ -19,7 +19,8 @@ import {
 import { APP_VERSION } from './utils/appVersion';
 import {
   extractFilesFromClipboardEvent,
-  resolveActivePasteHandler,
+  notifyTabPasteNotice,
+  resolvePasteDispatch,
   shouldIgnoreGlobalPasteTarget,
 } from './utils/clipboardUpload';
 import type {
@@ -187,10 +188,16 @@ export default function App() {
       if (shouldIgnoreGlobalPasteTarget(e.target)) return;
       const files = extractFilesFromClipboardEvent(e, `pasted_${activeTab}`);
       if (files.length === 0) return;
-      const handler = resolveActivePasteHandler(activeTab);
-      if (!handler) return;
-      e.preventDefault();
-      handler(files);
+      const dispatch = resolvePasteDispatch(activeTab, files);
+      if (dispatch.handler) {
+        e.preventDefault();
+        dispatch.handler(files);
+        return;
+      }
+      if (dispatch.notice) {
+        e.preventDefault();
+        notifyTabPasteNotice(activeTab, dispatch.notice);
+      }
     };
     window.addEventListener('paste', onWindowPaste);
     return () => window.removeEventListener('paste', onWindowPaste);

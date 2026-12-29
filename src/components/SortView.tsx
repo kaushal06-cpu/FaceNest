@@ -88,6 +88,7 @@ import {
   createZipBlob,
   downloadZipInParts,
   formatBytes,
+  planZipParts,
   sanitizeFilename,
   triggerBlobDownload,
   triggerUrlDownload,
@@ -334,6 +335,16 @@ export function SortView({
   const [progress, setProgress] = useState<BrowserSortProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [pendingMultiPartZip, setPendingMultiPartZip] = useState<{
+    baseFilename: string;
+    parts: ZipSourceItem[][];
+    totalFiles: number;
+    totalBytes: number;
+    usedThumbOnly: boolean;
+    groupCount: number;
+    reviewInGroupCount: number;
+  } | null>(null);
+  const [busyZipPart, setBusyZipPart] = useState<number | 'all' | null>(null);
 
   const [selectedClusterId, setSelectedClusterId] = useState<string | null>(() => {
     try {
@@ -1721,18 +1732,33 @@ export function SortView({
         setError('No photos available to zip.');
         return;
       }
-      const { totalParts, totalFiles } = await downloadZipInParts(
-        zipSources,
-        `${sanitizeFilename(activeBrowserRun.name)}_sorted.zip`,
-        {
-          onPart: (idx, total, count) => {
-            if (total > 1) {
-              setNotice(`Downloading sorted ZIP part ${idx} of ${total} (${count} files)...`);
-            }
-          },
-        }
-      );
+      const baseFilename = `${sanitizeFilename(activeBrowserRun.name)}_sorted.zip`;
+      const parts = planZipParts(zipSources);
       const reviewInGroupCount = reviewAllPhotoIds.length - reviewZipPhotoIds.length;
+      if (parts.length > 1) {
+        const totalBytes = zipSources.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
+        setPendingMultiPartZip({
+          baseFilename,
+          parts,
+          totalFiles: zipSources.length,
+          totalBytes,
+          usedThumbOnly,
+          groupCount: groupPhotoIds.size,
+          reviewInGroupCount,
+        });
+        setNotice(
+          `Ready to export ${zipSources.length} files (${formatBytes(totalBytes)}) in ${parts.length} ZIP parts. Phone browsers may block later automatic downloads, so you can download all parts or tap each part individually below.`
+        );
+        return;
+      }
+      setPendingMultiPartZip(null);
+      const { totalParts, totalFiles } = await downloadZipInParts(zipSources, baseFilename, {
+        onPart: (idx, total, count) => {
+          if (total > 1) {
+            setNotice(`Downloading sorted ZIP part ${idx} of ${total} (${count} files)...`);
+          }
+        },
+      });
       setNotice(
         `Downloaded sorted ZIP${totalParts > 1 ? ` in ${totalParts} parts` : ''} (${totalFiles} ${usedThumbOnly ? 'thumbnail previews' : 'files'}` +
           (groupPhotoIds.size > 0
@@ -3146,6 +3172,89 @@ export function SortView({
                 </button>
               </div>
             </div>
+            {pendingMultiPartZip && (
+              <div className="mt-4 p-4 border border-[var(--fn-accent)]/50 bg-[var(--fn-bg)] space-y-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <p className="font-medium text-[var(--fn-ink)]">
+                      This export splits into {pendingMultiPartZip.parts.length} ZIP parts ({pendingMultiPartZip.totalFiles} {pendingMultiPartZip.usedThumbOnly ? 'thumbnail previews' : 'files'} · {formatBytes(pendingMultiPartZip.totalBytes)}).
+                    </p>
+                    <p className="text-[11px] text-[var(--fn-muted)]">
+                      Phone browsers often block automatic downloads after the first file. You can download all parts at once or tap each part individually below.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyZipPart !== null}
+                    onClick={() => setPendingMultiPartZip(null)}
+                    className="text-[11px] text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busyZipPart !== null}
+                    onClick={async () => {
+                      setBusyZipPart('all');
+                      try {
+                        const flat = pendingMultiPartZip.parts.flat();
+                        const { totalParts, totalFiles } = await downloadZipInParts(
+                          flat,
+                          pendingMultiPartZip.baseFilename,
+                          {
+                            onPart: (idx, total, count) => {
+                              setNotice(`Downloading sorted ZIP part ${idx} of ${total} (${count} files)...`);
+                            },
+                          }
+                        );
+                        setNotice(`Triggered download for ${totalParts} ZIP parts (${totalFiles} files). If any part was blocked, tap its button below.`);
+                      } finally {
+                        setBusyZipPart(null);
+                      }
+                    }}
+                    className="px-3.5 py-2 bg-[var(--fn-ink)] text-[var(--fn-bg)] disabled:opacity-40 font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {busyZipPart === 'all' ? 'Preparing all parts...' : `Download all ${pendingMultiPartZip.parts.length} parts`}
+                  </button>
+                  {pendingMultiPartZip.parts.map((part, idx) => {
+                    const partBytes = part.reduce((s, it) => s + (it.sizeBytes || 0), 0);
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        disabled={busyZipPart !== null}
+                        onClick={async () => {
+                          setBusyZipPart(idx);
+                          try {
+                            const entries = [];
+                            for (const item of part) {
+                              entries.push({ name: item.name, data: await item.readBytes() });
+                            }
+                            const cleanBase = pendingMultiPartZip.baseFilename.replace(/\.zip$/i, '');
+                            triggerBlobDownload(
+                              createZipBlob(entries),
+                              `${cleanBase}_part${idx + 1}of${pendingMultiPartZip.parts.length}.zip`
+                            );
+                            setNotice(`Downloaded part ${idx + 1} of ${pendingMultiPartZip.parts.length} (${entries.length} files · ${formatBytes(partBytes)}).`);
+                          } finally {
+                            setBusyZipPart(null);
+                          }
+                        }}
+                        className="px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        {busyZipPart === idx
+                          ? `Packing part ${idx + 1}...`
+                          : `Part ${idx + 1} of ${pendingMultiPartZip.parts.length} (${part.length} · ${formatBytes(partBytes)})`}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Upgrade 2: "Same or different?" pair-review queue */}

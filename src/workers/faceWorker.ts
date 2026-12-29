@@ -5,16 +5,18 @@ import type { EngineFaceObservation } from '../types/facenest';
 import {
   compareDetectorOutputTensors,
   compareProviderOutputs,
+  computeVectorL2Norm,
   decodeScrfdStrides,
   generateCrowdTiles,
-  hasSyntheticNonHumanFaceTint,
   isPlausibleHumanFaceDetection,
+  isPlausibleHumanFaceEmbedding,
   isValidFaceCacheEntry,
   l2NormalizeFloat32,
   mergeTiledDetections,
   remapDetectionToImage,
   remapRotatedDetectionToOriginal,
   rotateRgbaQuarterTurn,
+  shouldAutoCrowdTile,
   shouldRunDetailedPass,
   warpAlignedFace112,
   type QuarterTurnDegrees,
@@ -1064,9 +1066,7 @@ self.onmessage = async (event: MessageEvent) => {
           }
         }
 
-        const shouldTile =
-          Math.max(msg.width, msg.height) >= 700 &&
-          (msg.crowdMode || (Math.max(msg.width, msg.height) >= 900 && dets.length >= 4));
+        const shouldTile = shouldAutoCrowdTile(dets, msg.width, msg.height, Boolean(msg.crowdMode));
         if (shouldTile) {
           dets = await detectCrowdTiled(rgba, msg.width, msg.height, inputSize, scoreThresh, dets);
         }
@@ -1155,13 +1155,11 @@ self.onmessage = async (event: MessageEvent) => {
         const recOutputName = recSession.outputNames[0];
 
         const alignedList: Array<{ det: ScrfdDetection; aligned: Uint8ClampedArray; blurScore: number }> =
-          dets
-            .map((det) => {
-              const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
-              const blurScore = computeLaplacianVariance(aligned, 112, 112);
-              return { det, aligned, blurScore };
-            })
-            .filter((entry) => !hasSyntheticNonHumanFaceTint(entry.aligned, 112, 112));
+          dets.map((det) => {
+            const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
+            const blurScore = computeLaplacianVariance(aligned, 112, 112);
+            return { det, aligned, blurScore };
+          });
 
         const zeroFaceVerified =
           alignedList.length === 0 &&
@@ -1171,6 +1169,7 @@ self.onmessage = async (event: MessageEvent) => {
           (ranCrowdTilePass || Math.max(msg.width, msg.height) < 700);
 
         const embeddings: number[][] = new Array(alignedList.length);
+        const rawEmbNorms: number[] = new Array(alignedList.length).fill(0);
         const useFlipTTA = msg.retryCloseup !== false || msg.speedProfile === 'responsive';
         let usedBatch = false;
         if (recSupportsBatch && alignedList.length > 1) {
@@ -1202,6 +1201,10 @@ self.onmessage = async (event: MessageEvent) => {
                 // Keep a copy of unflipped embeddings before reusing the batch scratch buffer.
                 const origCopy = new Float32Array(data.length);
                 origCopy.set(data);
+                for (let b = 0; b < count; b++) {
+                  const base = b * embDim;
+                  rawEmbNorms[start + b] = computeVectorL2Norm(origCopy.subarray(base, base + embDim));
+                }
                 const flipBuf = getRecBatchScratch(count);
                 for (let b = 0; b < count; b++) {
                   const aligned = alignedList[start + b].aligned;
@@ -1228,7 +1231,9 @@ self.onmessage = async (event: MessageEvent) => {
                 }
               } else {
                 for (let b = 0; b < count; b++) {
-                  embeddings[start + b] = l2NormalizeFloat32(data.subarray(b * embDim, (b + 1) * embDim));
+                  const slice = data.subarray(b * embDim, (b + 1) * embDim);
+                  rawEmbNorms[start + b] = computeVectorL2Norm(slice);
+                  embeddings[start + b] = l2NormalizeFloat32(slice);
                 }
               }
             }
@@ -1245,6 +1250,7 @@ self.onmessage = async (event: MessageEvent) => {
             const recTensor = buildRecTensor(aligned);
             const recOut = await recSession.run({ [recInputName]: recTensor });
             const embRaw = recOut[recOutputName].data as Float32Array;
+            rawEmbNorms[i] = computeVectorL2Norm(embRaw);
             // Lightweight horizontal-flip test-time augmentation improves beard, glasses, age, and printed-photo matching
             if (useFlipTTA) {
               const flipped = new Uint8ClampedArray(aligned.length);
@@ -1271,35 +1277,48 @@ self.onmessage = async (event: MessageEvent) => {
 
         const origW = Math.max(1, msg.width);
         const origH = Math.max(1, msg.height);
-        const faces = alignedList.map(({ det, blurScore }, i) => {
-          const mappedDet = appliedRotation
-            ? remapRotatedDetectionToOriginal(det, origW, origH, appliedRotation)
-            : det;
-          const x1 = Math.max(0, Math.min(origW, mappedDet.bbox[0] - padOffX));
-          const y1 = Math.max(0, Math.min(origH, mappedDet.bbox[1] - padOffY));
-          const x2 = Math.max(0, Math.min(origW, mappedDet.bbox[2] - padOffX));
-          const y2 = Math.max(0, Math.min(origH, mappedDet.bbox[3] - padOffY));
-          const faceW = Math.max(0, x2 - x1);
-          const faceH = Math.max(0, y2 - y1);
-          const bboxNorm: [number, number, number, number] = [
-            Number((x1 / origW).toFixed(4)),
-            Number((y1 / origH).toFixed(4)),
-            Number((Math.max(x1 + 1e-3, x2) / origW).toFixed(4)),
-            Number((Math.max(y1 + 1e-3, y2) / origH).toFixed(4)),
-          ];
-          return {
-            bbox: [x1, y1, x2, y2].map((v) => Number(v.toFixed(1))),
-            bbox_norm: bboxNorm,
-            landmarks_5: mappedDet.landmarks5.map(([x, y]) => [
-              Number(Math.max(0, Math.min(origW, x - padOffX)).toFixed(1)),
-              Number(Math.max(0, Math.min(origH, y - padOffY)).toFixed(1)),
-            ]),
-            det_score: Number(det.score.toFixed(4)),
-            blur_score: Number(blurScore.toFixed(1)),
-            face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),
-            embedding: embeddings[i],
-          };
-        });
+        const faces = alignedList
+          .map(({ det, blurScore }, i) => {
+            const mappedDet = appliedRotation
+              ? remapRotatedDetectionToOriginal(det, origW, origH, appliedRotation)
+              : det;
+            const x1 = Math.max(0, Math.min(origW, mappedDet.bbox[0] - padOffX));
+            const y1 = Math.max(0, Math.min(origH, mappedDet.bbox[1] - padOffY));
+            const x2 = Math.max(0, Math.min(origW, mappedDet.bbox[2] - padOffX));
+            const y2 = Math.max(0, Math.min(origH, mappedDet.bbox[3] - padOffY));
+            const faceW = Math.max(0, x2 - x1);
+            const faceH = Math.max(0, y2 - y1);
+            const minSidePx = Math.min(faceW, faceH);
+            if (
+              !isPlausibleHumanFaceEmbedding({
+                detScore: det.score,
+                rawEmbNorm: rawEmbNorms[i],
+                faceSizePx: minSidePx,
+                blurScore,
+              })
+            ) {
+              return null;
+            }
+            const bboxNorm: [number, number, number, number] = [
+              Number((x1 / origW).toFixed(4)),
+              Number((y1 / origH).toFixed(4)),
+              Number((Math.max(x1 + 1e-3, x2) / origW).toFixed(4)),
+              Number((Math.max(y1 + 1e-3, y2) / origH).toFixed(4)),
+            ];
+            return {
+              bbox: [x1, y1, x2, y2].map((v) => Number(v.toFixed(1))),
+              bbox_norm: bboxNorm,
+              landmarks_5: mappedDet.landmarks5.map(([x, y]) => [
+                Number(Math.max(0, Math.min(origW, x - padOffX)).toFixed(1)),
+                Number(Math.max(0, Math.min(origH, y - padOffY)).toFixed(1)),
+              ]),
+              det_score: Number(det.score.toFixed(4)),
+              blur_score: Number(blurScore.toFixed(1)),
+              face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),
+              embedding: embeddings[i],
+            };
+          })
+          .filter((f): f is NonNullable<typeof f> => f !== null);
 
         if (!isValidFaceCacheEntry(faces)) {
           throw new Error('Face recognition produced invalid embedding values.');

@@ -10,6 +10,7 @@ import {
   computeBestShots,
   computeTogetherAlbums,
   computeVideoTimelines,
+  computeVectorL2Norm,
   decodeScrfdStrides,
   estimateSimilarityTransform,
   estimateVideoExtraction,
@@ -19,14 +20,15 @@ import {
   formatDuration,
   generateCrowdTiles,
   groupUnreadableFiles,
-  hasSyntheticNonHumanFaceTint,
   hydrateClusterPhotoPaths,
   invertAffine2x3,
   isPlausibleHumanFaceDetection,
+  isPlausibleHumanFaceEmbedding,
   isValidFaceCacheEntry,
   matchSelfieEmbedding,
   mergeTiledDetections,
   remapDetectionToImage,
+  shouldAutoCrowdTile,
   type ScrfdDetection,
 } from './scrfdMath';
 import { findSuspiciousMatches, moveAllFlaggedFaces } from './suspiciousMatches';
@@ -899,28 +901,61 @@ test('rotateRgbaQuarterTurn and remapRotatedDetectionToOriginal preserve exact p
     }
   }
 });
-test('hasSyntheticNonHumanFaceTint never rejects faces by skin color, colored event lighting, face paint, sepia, or grayscale', () => {
-  const mkSolid = (r: number, g: number, b: number) => {
-    const out = new Uint8ClampedArray(64 * 64 * 4);
-    for (let i = 0; i < 64 * 64; i++) {
-      out[i * 4] = r;
-      out[i * 4 + 1] = g;
-      out[i * 4 + 2] = b;
-      out[i * 4 + 3] = 255;
-    }
-    return out;
-  };
-  // Colored concert/wedding lighting & face paint must NEVER drop real human faces
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(25, 110, 235), 64, 64), false);
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(30, 195, 70), 64, 64), false);
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(225, 45, 195), 64, 64), false);
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(235, 150, 25), 64, 64), false);
-  // Real skin tones, grayscale, and sepia/faded prints remain accepted
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(140, 95, 68), 64, 64), false);
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(196, 146, 112), 64, 64), false);
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(224, 186, 156), 64, 64), false);
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(128, 128, 128), 64, 64), false);
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(172, 150, 120), 64, 64), false);
+test('isPlausibleHumanFaceEmbedding rejects weak large non-human embeddings without color rules and keeps humans/small/blurry faces', () => {
+  // Large sharp lion/idol signature: weak SCRFD score + weak pre-norm ArcFace magnitude
+  assert.equal(
+    isPlausibleHumanFaceEmbedding({ detScore: 0.52, rawEmbNorm: 14.1, faceSizePx: 245, blurScore: 180 }),
+    false
+  );
+  assert.equal(
+    isPlausibleHumanFaceEmbedding({ detScore: 0.52, rawEmbNorm: 12.5, faceSizePx: 187, blurScore: 140 }),
+    false
+  );
+  // Real human faces (even with moderate score under colored event lighting) stay accepted
+  assert.equal(
+    isPlausibleHumanFaceEmbedding({ detScore: 0.62, rawEmbNorm: 15.8, faceSizePx: 180, blurScore: 120 }),
+    true
+  );
+  assert.equal(
+    isPlausibleHumanFaceEmbedding({ detScore: 0.78, rawEmbNorm: 14.9, faceSizePx: 180, blurScore: 120 }),
+    true
+  );
+  // Small crowd faces and blurry faces are never rejected by embedding norm
+  assert.equal(
+    isPlausibleHumanFaceEmbedding({ detScore: 0.48, rawEmbNorm: 11.5, faceSizePx: 42, blurScore: 95 }),
+    true
+  );
+  assert.equal(
+    isPlausibleHumanFaceEmbedding({ detScore: 0.50, rawEmbNorm: 12.0, faceSizePx: 120, blurScore: 22 }),
+    true
+  );
+  assert.ok(Math.abs(computeVectorL2Norm([3, 4]) - 5) < 1e-6);
+});
+
+test('shouldAutoCrowdTile triggers automatically on small-face group/crowd scenes but skips solo closeups', () => {
+  const mkDet = (x: number, y: number, sz: number): ScrfdDetection => ({
+    bbox: [x, y, x + sz, y + sz],
+    score: 0.75,
+    landmarks5: [
+      [x + sz * 0.3, y + sz * 0.35],
+      [x + sz * 0.7, y + sz * 0.35],
+      [x + sz * 0.5, y + sz * 0.55],
+      [x + sz * 0.35, y + sz * 0.75],
+      [x + sz * 0.65, y + sz * 0.75],
+    ],
+  });
+  // Solo closeup: skip tiling for speed
+  assert.equal(shouldAutoCrowdTile([mkDet(200, 100, 320)], 960, 720, false), false);
+  // Close-up couple: skip tiling for speed
+  assert.equal(shouldAutoCrowdTile([mkDet(120, 120, 200), mkDet(520, 120, 210)], 960, 720, false), false);
+  // School/group photo with 3 small faces: auto-tile!
+  assert.equal(shouldAutoCrowdTile([mkDet(80, 200, 52), mkDet(280, 200, 55), mkDet(480, 200, 50)], 960, 640, false), true);
+  // Wide distant crowd where initial pass only saw 1 tiny face: auto-tile!
+  assert.equal(shouldAutoCrowdTile([mkDet(420, 300, 44)], 960, 640, false), true);
+  // Manual crowd mode always tiles when maxSide >= 700
+  assert.equal(shouldAutoCrowdTile([mkDet(200, 100, 320)], 960, 720, true), true);
+  // Tiny images never tile
+  assert.equal(shouldAutoCrowdTile([mkDet(10, 10, 30), mkDet(60, 10, 30)], 480, 360, false), false);
 });
 
 test('isPlausibleHumanFaceDetection accepts upright sideways child profile (0.47) and rejects wide lion snout', () => {

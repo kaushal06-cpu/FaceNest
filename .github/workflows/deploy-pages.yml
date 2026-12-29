@@ -29,9 +29,18 @@ jobs:
       - run: npm run check:private
       - run: npm run lint
       - run: npm test
+      - id: app_version
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
       - run: npm run build
         env:
           VITE_BASE_PATH: /FaceNest/
+          VITE_APP_VERSION: ${{ steps.app_version.outputs.value }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

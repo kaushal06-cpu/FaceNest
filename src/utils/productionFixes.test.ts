@@ -4,12 +4,14 @@ import test from 'node:test';
 import { APP_VERSION } from './appVersion';
 import { detectSilentTotalFailure } from './browserFaceClient';
 import { planZipParts } from './browserMedia';
+import { readFileSync } from 'node:fs';
 import {
   buildUnsupportedPasteNote,
   clearRegisteredPasteZonesForTest,
   markPasteZoneActive,
   registerPasteZone,
   resolveActivePasteHandler,
+  resolvePasteDispatch,
   shouldIgnoreGlobalPasteTarget,
 } from './clipboardUpload';
 
@@ -125,3 +127,47 @@ test('P5: planZipParts splits large exports by byte budget and file count withou
     [['a', 'b'], ['c', 'd'], ['e']]
   );
 });
+
+test('P4: resolvePasteDispatch routes audio on Extras straight to audio library and guides pasted ZIPs clearly', () => {
+  clearRegisteredPasteZonesForTest();
+  const calls: string[] = [];
+  registerPasteZone('extras', 'selfie', () => calls.push('selfie'), true);
+  registerPasteZone('extras', 'duplicates', () => calls.push('duplicates'), false);
+  registerPasteZone('extras', 'audio', () => calls.push('audio'), false);
+
+  const mp3 = new File([new Uint8Array(8)], 'song.mp3', { type: 'audio/mpeg' });
+  const zip = new File([new Uint8Array(8)], 'album.zip', { type: 'application/zip' });
+  const img = new File([new Uint8Array(8)], 'face.jpg', { type: 'image/jpeg' });
+
+  // No zone hovered: audio routes directly to extras:audio
+  const audioDispatch = resolvePasteDispatch('extras', [mp3]);
+  assert.equal(audioDispatch.zoneId, 'audio');
+  audioDispatch.handler?.([mp3]);
+  assert.deepEqual(calls, ['audio']);
+
+  // No zone hovered: ZIP returns a clear notice instead of silently hitting selfie
+  const zipDispatch = resolvePasteDispatch('extras', [zip]);
+  assert.equal(zipDispatch.handler, null);
+  assert.ok(zipDispatch.notice);
+  assert.match(zipDispatch.notice, /Duplicate finder/i);
+  assert.match(zipDispatch.notice, /Blur finder/i);
+  assert.match(zipDispatch.notice, /Contact sheet PDF/i);
+
+  // No zone hovered: images still fall back to primary selfie zone
+  const imgDispatch = resolvePasteDispatch('extras', [img]);
+  assert.equal(imgDispatch.zoneId, 'selfie');
+
+  // Once user explicitly hovers Duplicates, ZIP goes straight there
+  markPasteZoneActive('extras', 'duplicates');
+  const dupDispatch = resolvePasteDispatch('extras', [zip]);
+  assert.equal(dupDispatch.zoneId, 'duplicates');
+  dupDispatch.handler?.([zip]);
+  assert.deepEqual(calls, ['audio', 'duplicates']);
+});
+
+test('P5: deploy-pages.yml passes VITE_APP_VERSION during production build', () => {
+  const yml = readFileSync('.github/workflows/deploy-pages.yml', 'utf8');
+  assert.match(yml, /VITE_APP_VERSION:/);
+  assert.match(yml, /git rev-parse --short HEAD/);
+});
+

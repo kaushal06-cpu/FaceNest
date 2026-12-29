@@ -753,13 +753,13 @@ test('resolveScanSettings handles all 16 combinations of scan toggles consistent
   }
 });
 
-test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People on v6', async () => {
+test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People on v7', async () => {
   const { sharedFaceCacheKey, getCandidateCacheKeys } = await import('../utils/browserFaceClient');
   const hash = 'abc123def456';
   const sortKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
   const findKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
   assert.equal(sortKey, findKey);
-  assert.ok(sortKey.endsWith(':v6'));
+  assert.ok(sortKey.endsWith(':v7'));
 
   const cands = getCandidateCacheKeys(hash, 480, 'mbf', false);
   assert.equal(cands[0], sharedFaceCacheKey(hash, 480, 'mbf', false));
@@ -771,7 +771,7 @@ test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and 
   assert.ok(cands.includes(`${hash}:480:mbf:std:fp1`), 'Should still read legacy Find People cache');
 
   const crowdCands = getCandidateCacheKeys(hash, 640, 'mbf', true);
-  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v6`), 'Crowd mode must not silently reuse lower-recall standard scan');
+  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v7`), 'Crowd mode must not silently reuse lower-recall standard scan');
 });
 
 test('matchResumedItems skips finished items after reload by id, relPath, or name', async () => {

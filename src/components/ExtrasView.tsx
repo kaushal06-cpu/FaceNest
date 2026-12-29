@@ -24,6 +24,7 @@ import {
   markPasteZoneActive,
   readFilesFromClipboardButton,
   registerPasteZone,
+  registerTabPasteNotice,
 } from '../utils/clipboardUpload';
 import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
 import {
@@ -156,6 +157,8 @@ export function ExtrasView({
   const dupFolderRef = useRef<HTMLInputElement | null>(null);
   const dupPhotosRef = useRef<HTMLInputElement | null>(null);
   const pdfPhotosRef = useRef<HTMLInputElement | null>(null);
+  const audioPasteRef = useRef<((files: File[]) => Promise<void>) | null>(null);
+  const audioPickRef = useRef<(() => void) | null>(null);
   const lastRunIdRef = useRef<string | null>(null);
 
   const backendOnline = Boolean(health?.ok);
@@ -453,10 +456,15 @@ export function ExtrasView({
     const offSelfie = registerPasteZone('extras', 'selfie', (files) => pasteSelfieRef.current(files), true);
     const offDup = registerPasteZone('extras', 'duplicates', (files) => pasteDupRef.current(files), false);
     const offPdf = registerPasteZone('extras', 'pdf', (files) => pastePdfRef.current(files), false);
+    const offNotice = registerTabPasteNotice('extras', (msg) => {
+      setError(null);
+      setNotice(msg);
+    });
     return () => {
       offSelfie();
       offDup();
       offPdf();
+      offNotice();
     };
   }, []);
 
@@ -2141,8 +2149,40 @@ export function ExtrasView({
                 </p>
               )}
 
-              <label className="block space-y-1 text-[11px] text-[var(--fn-muted)]">
-                <span>Highlight reel music (optional)</span>
+              <div
+                tabIndex={0}
+                onMouseEnter={() => markPasteZoneActive('extras', 'audio')}
+                onFocus={() => markPasteZoneActive('extras', 'audio')}
+                onClick={() => markPasteZoneActive('extras', 'audio')}
+                onPaste={(e) => {
+                  const files = extractFilesFromClipboardEvent(e, 'pasted_reel_audio');
+                  if (files.length === 0) return;
+                  e.preventDefault();
+                  void audioPasteRef.current?.(files);
+                }}
+                className="space-y-1.5 text-[11px] text-[var(--fn-muted)]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>Highlight reel music (optional)</span>
+                  <button
+                    type="button"
+                    disabled={exportingReel}
+                    onClick={async () => {
+                      markPasteZoneActive('extras', 'audio');
+                      const res = await readFilesFromClipboardButton(['audio'], 'pasted_reel_audio', {
+                        onFallbackPick: () => audioPickRef.current?.(),
+                      });
+                      if (res.files.length > 0) {
+                        await audioPasteRef.current?.(res.files);
+                      } else if (res.notice) {
+                        setNotice(res.notice);
+                      }
+                    }}
+                    className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 text-[var(--fn-ink)] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <ClipboardPaste className="w-3 h-3" /> Paste audio
+                  </button>
+                </div>
                 <select
                   value={reelMusicId}
                   onChange={(e) => setReelMusicId(e.target.value)}
@@ -2168,7 +2208,10 @@ export function ExtrasView({
                     ))}
                   </optgroup>
                 </select>
-              </label>
+                <p className="text-[11px] text-[var(--fn-muted)]">
+                  {buildUnsupportedPasteNote(['audio'])}
+                </p>
+              </div>
 
               <button
                 type="button"
@@ -2189,7 +2232,15 @@ export function ExtrasView({
         </section>
 
         {/* Custom Audio Library (up to 100 tracks saved on device) */}
-        <CustomAudioLibraryPanel />
+        <CustomAudioLibraryPanel
+          externalPasteRef={audioPasteRef}
+          externalPickRef={audioPickRef}
+          onTracksAdded={(added) => {
+            if (added.length > 0 && !reelMusicId) {
+              setReelMusicId(`custom:${added[0].id}`);
+            }
+          }}
+        />
       </div>
     </div>
   );

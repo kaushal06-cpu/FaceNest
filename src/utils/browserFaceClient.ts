@@ -68,7 +68,7 @@ export function detectSilentTotalFailure(params: {
 /**
  * Shared cache key used by BOTH Sort and Find People so nothing is ever scanned twice.
  */
-export const FACE_CACHE_VERSION = 'v6';
+export const FACE_CACHE_VERSION = 'v7';
 
 export function sharedFaceCacheKey(
   sha256: string,
@@ -114,7 +114,7 @@ export function getCandidateCacheKeys(
 /**
  * Decides whether a cached face entry is safe to reuse.
  * - Non-empty valid entries can be reused from exact, higher-res, crowd, or legacy keys.
- * - Empty ([]) entries are ONLY trusted when they came from :v6 with zeroFaceVerified === true
+ * - Empty ([]) entries are ONLY trusted when they came from :v7 with zeroFaceVerified === true
  *   (padded close-up, 90°/270° retries, and crowd tile pass all ran without error and found 0 faces).
  */
 export function shouldTrustCachedFaceEntry(

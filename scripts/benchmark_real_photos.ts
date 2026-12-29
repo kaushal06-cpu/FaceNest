@@ -35,10 +35,11 @@ import {
   separateOthersFromClusters,
 } from '../src/engine/facenestEngine';
 import {
+  computeVectorL2Norm,
   decodeScrfdStrides,
   generateCrowdTiles,
-  hasSyntheticNonHumanFaceTint,
   isPlausibleHumanFaceDetection,
+  isPlausibleHumanFaceEmbedding,
   l2NormalizeFloat32,
   mergeTiledDetections,
   remapDetectionToImage,
@@ -482,10 +483,6 @@ async function main() {
       const det = dets[fIdx];
       const ta0 = performance.now();
       const aligned = warpAlignedFace112(workRgba, workW, workH, det.landmarks5);
-      if (hasSyntheticNonHumanFaceTint(aligned, 112, 112)) {
-        alignBlurMs += performance.now() - ta0;
-        continue;
-      }
       const blurScore = computeLaplacianVariance(aligned, 112, 112);
       alignBlurMs += performance.now() - ta0;
 
@@ -494,7 +491,20 @@ async function main() {
       const recOut = await recSession.run({
         [recSession.inputNames[0]]: new ort.Tensor('float32', recScratch, [1, 3, 112, 112]),
       });
-      const embOrig = l2NormalizeFloat32(recOut[recSession.outputNames[0]].data as Float32Array);
+      const embRawData = recOut[recSession.outputNames[0]].data as Float32Array;
+      const rawEmbNorm = computeVectorL2Norm(embRawData);
+      const faceSizePx = Math.min(det.bbox[2] - det.bbox[0], det.bbox[3] - det.bbox[1]);
+      if (
+        !isPlausibleHumanFaceEmbedding({
+          detScore: det.score,
+          rawEmbNorm,
+          faceSizePx,
+          blurScore,
+        })
+      ) {
+        continue;
+      }
+      const embOrig = l2NormalizeFloat32(embRawData);
       let emb = embOrig;
       if (opts.flipAverage) {
         buildRecTensorData(aligned, recScratch, true);

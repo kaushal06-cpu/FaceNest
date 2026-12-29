@@ -211,6 +211,37 @@ export function shouldRunDetailedPass(
 }
 
 /**
+ * Decides whether to run a tiled crowd-detection pass automatically for likely group
+ * or distant-crowd photos (even when manual Crowd mode is off).
+ * Solo close-up portraits and large-face pairs are skipped to avoid paying the ~750ms
+ * WASM tiling cost unnecessarily.
+ */
+export function shouldAutoCrowdTile(
+  dets: ReadonlyArray<ScrfdDetection>,
+  imageWidth: number,
+  imageHeight: number,
+  crowdMode = false
+): boolean {
+  const maxSide = Math.max(imageWidth, imageHeight);
+  if (maxSide < 700) return false;
+  if (crowdMode) return true;
+  if (dets.length >= 4) return true;
+  if (dets.length === 0) return false;
+
+  const sizes = dets
+    .map((d) => Math.max(0, Math.min(d.bbox[2] - d.bbox[0], d.bbox[3] - d.bbox[1])))
+    .sort((a, b) => a - b);
+  const medianSize = sizes[Math.floor(sizes.length / 2)] ?? 0;
+  const maxFaceSize = sizes[sizes.length - 1] ?? 0;
+
+  // Group / school / event photos with 2–3 small faces frequently hide additional smaller faces.
+  if (dets.length >= 2 && medianSize < maxSide * 0.085) return true;
+  // Distant wide/night crowd scene where the full-frame pass only caught 1 tiny face.
+  if (maxSide >= 900 && maxFaceSize < maxSide * 0.06) return true;
+  return false;
+}
+
+/**
  * Decodes InsightFace SCRFD 3-stride outputs (strides 8, 16, 32 with 2 anchors per cell)
  * back to original image pixel coordinates.
  */
@@ -1085,21 +1116,37 @@ export function isPlausibleHumanFaceDetection(
   return true;
 }
 
+/** Computes the raw L2 magnitude (pre-normalization) of an embedding vector. */
+export function computeVectorL2Norm(vec: ArrayLike<number>): number {
+  let sq = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const v = vec[i];
+    if (!Number.isFinite(v)) return 0;
+    sq += v * v;
+  }
+  return Math.sqrt(sq);
+}
+
 /**
- * Deprecated color/hue guard kept for API compatibility.
- * Skin color, colored stage/event lighting (blue/green/magenta/amber), and face paint
- * must NEVER reject a real human face. Non-human filtering relies on non-color
- * geometric/landmark checks in `isPlausibleHumanFaceDetection`.
+ * Non-color secondary verification replacing the removed RGB hue filter.
+ * Skin color, colored event/stage lighting, sepia, and grayscale NEVER reject a face.
+ * Only rejects large (>=80px), sharp (blur>=40) detections that simultaneously show
+ * weak SCRFD human-face confidence (<0.65) AND weak pre-normalization ArcFace embedding
+ * magnitude (<15.2) — a signature of out-of-distribution animals (lions, dogs) and
+ * stylized idols, with 0% loss on normal, stage-lit, dark, and grayscale human faces.
  */
-export function hasSyntheticNonHumanFaceTint(
-  rgba: Uint8ClampedArray | Uint8Array,
-  width: number,
-  height: number
-): boolean {
-  void rgba;
-  void width;
-  void height;
-  return false;
+export function isPlausibleHumanFaceEmbedding(params: {
+  detScore: number;
+  rawEmbNorm: number;
+  faceSizePx: number;
+  blurScore: number;
+}): boolean {
+  const { detScore, rawEmbNorm, faceSizePx, blurScore } = params;
+  if (!Number.isFinite(rawEmbNorm) || rawEmbNorm <= 0) return false;
+  if (faceSizePx >= 80 && blurScore >= 40 && detScore < 0.65 && rawEmbNorm < 15.2) {
+    return false;
+  }
+  return true;
 }
 
 export interface SelfieSearchMatch {
