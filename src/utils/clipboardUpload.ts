@@ -1,44 +1,66 @@
 /**
- * Shared clipboard paste helpers for Ctrl+V and Paste buttons across every upload area.
- * Browsers only expose image bitmaps (and sometimes text/files) via the Clipboard API;
- * video, PDF, and ZIP files cannot be reliably pasted from most browsers' clipboards,
- * so callers pass `accepts` and display a clear plain-language note when needed.
+ * Shared clipboard paste helpers for Ctrl+V / Cmd+V and Paste buttons across every upload area.
+ * - Ctrl+V / Cmd+V routes globally to the active tab's last hovered/clicked upload zone
+ *   (falling back to that tab's primary zone), never intercepting text inputs.
+ * - Paste buttons use the async Clipboard API, which varies by browser/OS (especially on phones):
+ *   when a file type cannot be read via the button, we show an honest message and can open the file picker.
  */
 
-export type UploadAcceptKind = 'images' | 'videos' | 'pdfs' | 'zips';
+import type { AppTab } from '../types/facenest';
+
+export type UploadAcceptKind = 'images' | 'videos' | 'pdfs' | 'zips' | 'audio';
 
 export function buildUnsupportedPasteNote(accepts: UploadAcceptKind[]): string {
-  const blocked: string[] = [];
-  if (accepts.includes('videos')) blocked.push('video');
-  if (accepts.includes('pdfs')) blocked.push('PDF');
-  if (accepts.includes('zips')) blocked.push('ZIP');
-  if (blocked.length === 0) {
-    return 'Paste photos with Ctrl+V or the Paste button, or drag and drop files here.';
+  const labels: string[] = [];
+  if (accepts.includes('images')) labels.push('photos');
+  if (accepts.includes('videos')) labels.push('video');
+  if (accepts.includes('pdfs')) labels.push('PDF');
+  if (accepts.includes('zips')) labels.push('ZIP');
+  if (accepts.includes('audio')) labels.push('audio');
+  if (labels.length === 0) {
+    return 'Press Ctrl+V (Cmd+V on Mac) to paste files, or use Drag & Drop / the file picker.';
   }
+  const hasNonImage = accepts.some((k) => k !== 'images');
   const list =
-    blocked.length === 1
-      ? blocked[0]
-      : blocked.length === 2
-        ? `${blocked[0]} or ${blocked[1]}`
-        : `${blocked.slice(0, -1).join(', ')}, or ${blocked[blocked.length - 1]}`;
-  return `Browsers cannot paste ${list} files from the clipboard — use Drag & Drop or the file picker for those.`;
+    labels.length === 1
+      ? labels[0]
+      : labels.length === 2
+        ? `${labels[0]} and ${labels[1]}`
+        : `${labels.slice(0, -1).join(', ')}, and ${labels[labels.length - 1]}`;
+  if (!hasNonImage) {
+    return 'Press Ctrl+V (Cmd+V on Mac), use the Paste button, or drag and drop photos here.';
+  }
+  return `Press Ctrl+V (Cmd+V on Mac) to paste ${list} (support varies by browser/OS). The Paste button can only read clipboard types your browser exposes — if unavailable, the file picker opens.`;
 }
 
 function makeNamedFile(blob: Blob, prefix: string, index: number): File {
   const type = blob.type || 'image/png';
-  const ext = type.includes('jpeg') || type.includes('jpg') || type.includes('pjpeg') || type.includes('jfif')
-    ? 'jpg'
-    : type.includes('webp')
-      ? 'webp'
-      : type.includes('gif')
-        ? 'gif'
-        : type.includes('pdf')
-          ? 'pdf'
-          : type.includes('zip')
-            ? 'zip'
-            : type.includes('mp4')
-              ? 'mp4'
-              : 'png';
+  const ext =
+    type.includes('jpeg') || type.includes('jpg') || type.includes('pjpeg') || type.includes('jfif')
+      ? 'jpg'
+      : type.includes('webp')
+        ? 'webp'
+        : type.includes('gif')
+          ? 'gif'
+          : type.includes('pdf')
+            ? 'pdf'
+            : type.includes('zip')
+              ? 'zip'
+              : type.includes('mp4')
+                ? 'mp4'
+                : type.includes('quicktime')
+                  ? 'mov'
+                  : type.includes('webm')
+                    ? 'webm'
+                    : type.includes('mpeg') || type.includes('mp3')
+                      ? 'mp3'
+                      : type.includes('wav')
+                        ? 'wav'
+                        : type.includes('ogg')
+                          ? 'ogg'
+                          : type.includes('audio/')
+                            ? 'm4a'
+                            : 'png';
   if (blob instanceof File && blob.name) return blob;
   return new File([blob], `${prefix}_${Date.now()}_${index + 1}.${ext}`, {
     type: ext === 'jpg' && !type.includes('jpeg') ? 'image/jpeg' : type,
@@ -72,56 +94,84 @@ export function extractFilesFromClipboardEvent(
   return files;
 }
 
+function matchesAcceptKind(mime: string, accepts: UploadAcceptKind[]): boolean {
+  const lower = mime.toLowerCase();
+  if (lower.startsWith('image/') && accepts.includes('images')) return true;
+  if (lower.startsWith('video/') && accepts.includes('videos')) return true;
+  if (lower.startsWith('audio/') && accepts.includes('audio')) return true;
+  if (lower === 'application/pdf' && accepts.includes('pdfs')) return true;
+  if ((lower === 'application/zip' || lower === 'application/x-zip-compressed' || lower.includes('zip')) && accepts.includes('zips')) {
+    return true;
+  }
+  return false;
+}
+
 export async function readFilesFromClipboardButton(
   accepts: UploadAcceptKind[],
-  prefix = 'pasted'
-): Promise<{ files: File[]; notice: string | null }> {
+  prefix = 'pasted',
+  options?: { onFallbackPick?: () => void }
+): Promise<{ files: File[]; notice: string | null; openedPicker?: boolean }> {
   const clip = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+  const fallbackWithPicker = (message: string) => {
+    if (options?.onFallbackPick) {
+      options.onFallbackPick();
+      return { files: [] as File[], notice: message, openedPicker: true };
+    }
+    return { files: [] as File[], notice: message, openedPicker: false };
+  };
+
   if (!clip || typeof clip.read !== 'function') {
-    return {
-      files: [],
-      notice:
-        'This browser does not allow a Paste button for files. Press Ctrl+V (Cmd+V on Mac) or use Drag & Drop. ' +
-        buildUnsupportedPasteNote(accepts),
-    };
+    return fallbackWithPicker(
+      options?.onFallbackPick
+        ? 'This browser cannot read files from the Paste button — opening the file picker. You can also try Ctrl+V (Cmd+V on Mac) or Drag & Drop.'
+        : 'This browser does not allow a Paste button for files. Try Ctrl+V (Cmd+V on Mac) or Drag & Drop.'
+    );
   }
   try {
     const items = await clip.read();
     const files: File[] = [];
     let sawUnsupported = false;
     for (const item of items) {
-      const imgType = item.types.find((t) => t.startsWith('image/'));
-      if (imgType && accepts.includes('images')) {
-        const blob = await item.getType(imgType);
+      const matchedType = item.types.find((t) => matchesAcceptKind(t, accepts));
+      if (matchedType) {
+        const blob = await item.getType(matchedType);
         files.push(makeNamedFile(blob, prefix, files.length));
         continue;
       }
-      if (item.types.some((t) => t.startsWith('video/') || t === 'application/pdf' || t.includes('zip'))) {
+      if (item.types.some((t) => t.startsWith('video/') || t.startsWith('audio/') || t === 'application/pdf' || t.includes('zip') || t.startsWith('image/'))) {
         sawUnsupported = true;
       }
     }
     if (files.length === 0) {
-      return {
-        files: [],
-        notice: sawUnsupported
-          ? buildUnsupportedPasteNote(accepts)
-          : accepts.includes('images')
-            ? 'No image found on the clipboard. Copy a photo first, or drag & drop / pick a file.'
-            : buildUnsupportedPasteNote(accepts),
-      };
+      const msg = sawUnsupported
+        ? options?.onFallbackPick
+          ? 'Your browser did not expose a supported copied file type to the Paste button — opening the file picker. You can also try Ctrl+V (Cmd+V on Mac).'
+          : 'No matching file type found on the clipboard. Try Ctrl+V (Cmd+V on Mac) or Drag & Drop.'
+        : accepts.includes('images')
+          ? options?.onFallbackPick
+            ? 'No clipboard file readable by this browser — opening the file picker. You can also copy a file and press Ctrl+V (Cmd+V on Mac).'
+            : 'No image found on the clipboard. Copy a file first, or drag & drop / pick a file.'
+          : options?.onFallbackPick
+            ? 'This browser cannot read video, PDF, ZIP, or audio files via the Paste button — opening the file picker. You can also try Ctrl+V (Cmd+V on Mac).'
+            : buildUnsupportedPasteNote(accepts);
+      return fallbackWithPicker(msg);
     }
     return {
       files,
-      notice: sawUnsupported ? buildUnsupportedPasteNote(accepts) : null,
+      notice: sawUnsupported ? 'Some copied clipboard items were skipped because this area does not accept that file type.' : null,
+      openedPicker: false,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : '';
-    return {
-      files: [],
-      notice: msg.toLowerCase().includes('denied') || msg.toLowerCase().includes('permission')
-        ? 'Clipboard permission was blocked. Press Ctrl+V (Cmd+V on Mac) or drag & drop instead.'
-        : 'Could not read clipboard image. Press Ctrl+V (Cmd+V on Mac) or drag & drop instead.',
-    };
+    const friendly =
+      msg.toLowerCase().includes('denied') || msg.toLowerCase().includes('permission')
+        ? options?.onFallbackPick
+          ? 'Clipboard permission was blocked — opening the file picker. You can also press Ctrl+V (Cmd+V on Mac).'
+          : 'Clipboard permission was blocked. Press Ctrl+V (Cmd+V on Mac) or drag & drop instead.'
+        : options?.onFallbackPick
+          ? 'This browser blocked reading files from the Paste button — opening the file picker. You can also press Ctrl+V (Cmd+V on Mac).'
+          : 'Could not read clipboard file. Press Ctrl+V (Cmd+V on Mac) or drag & drop instead.';
+    return fallbackWithPicker(friendly);
   }
 }
 
@@ -134,4 +184,74 @@ export function extractDroppedFiles(e: React.DragEvent): File[] {
     }
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Global active-tab Ctrl+V / Cmd+V paste routing
+// ---------------------------------------------------------------------------
+
+export function shouldIgnoreGlobalPasteTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean; getAttribute?: (k: string) => string | null };
+  const tag = (el.tagName ?? '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  const ce = typeof el.getAttribute === 'function' ? el.getAttribute('contenteditable') : null;
+  if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+  return false;
+}
+
+export type GlobalPasteHandler = (files: File[]) => void;
+
+interface RegisteredPasteZone {
+  zoneId: string;
+  tab: AppTab;
+  primary: boolean;
+  handler: GlobalPasteHandler;
+}
+
+const registeredZones = new Map<string, RegisteredPasteZone>();
+const lastActiveZoneByTab = new Map<AppTab, string>();
+
+export function registerPasteZone(
+  tab: AppTab,
+  zoneId: string,
+  handler: GlobalPasteHandler,
+  primary = false
+): () => void {
+  const key = `${tab}:${zoneId}`;
+  registeredZones.set(key, { zoneId, tab, primary, handler });
+  return () => {
+    registeredZones.delete(key);
+    if (lastActiveZoneByTab.get(tab) === key) {
+      lastActiveZoneByTab.delete(tab);
+    }
+  };
+}
+
+export function markPasteZoneActive(tab: AppTab, zoneId: string): void {
+  const key = `${tab}:${zoneId}`;
+  if (registeredZones.has(key)) {
+    lastActiveZoneByTab.set(tab, key);
+  }
+}
+
+export function resolveActivePasteHandler(tab: AppTab): GlobalPasteHandler | null {
+  const lastKey = lastActiveZoneByTab.get(tab);
+  if (lastKey) {
+    const last = registeredZones.get(lastKey);
+    if (last) return last.handler;
+  }
+  let fallback: RegisteredPasteZone | null = null;
+  for (const zone of registeredZones.values()) {
+    if (zone.tab !== tab) continue;
+    if (zone.primary) return zone.handler;
+    if (!fallback) fallback = zone;
+  }
+  return fallback?.handler ?? null;
+}
+
+export function clearRegisteredPasteZonesForTest(): void {
+  registeredZones.clear();
+  lastActiveZoneByTab.clear();
 }

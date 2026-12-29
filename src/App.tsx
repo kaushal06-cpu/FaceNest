@@ -16,6 +16,12 @@ import {
   type MediaHistoryRecord,
   type StoredBrowserRun,
 } from './utils/facenestDb';
+import { APP_VERSION } from './utils/appVersion';
+import {
+  extractFilesFromClipboardEvent,
+  resolveActivePasteHandler,
+  shouldIgnoreGlobalPasteTarget,
+} from './utils/clipboardUpload';
 import type {
   AppTab,
   BackendHealth,
@@ -173,6 +179,22 @@ export default function App() {
     window.addEventListener('facenest:history-changed', onHistoryChanged);
     return () => window.removeEventListener('facenest:history-changed', onHistoryChanged);
   }, []);
+
+  // Global Ctrl+V / Cmd+V paste router: works on freshly opened tabs without focusing a drop zone.
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (shouldIgnoreGlobalPasteTarget(e.target)) return;
+      const files = extractFilesFromClipboardEvent(e, `pasted_${activeTab}`);
+      if (files.length === 0) return;
+      const handler = resolveActivePasteHandler(activeTab);
+      if (!handler) return;
+      e.preventDefault();
+      handler(files);
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [activeTab]);
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
@@ -496,7 +518,9 @@ export default function App() {
 
       <footer className="border-t border-[var(--fn-border)] py-6 px-4 sm:px-8">
         <div className="max-w-[1280px] mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-[var(--fn-muted)]">
-          <span>FaceNest — Private, on-device photo sorting · Originals never modified</span>
+          <span>
+            FaceNest v{APP_VERSION} — Private, on-device photo sorting · Originals never modified
+          </span>
           <span>
             {health?.engine_ready
               ? `Optional local speed boost connected (${health.active_provider})`

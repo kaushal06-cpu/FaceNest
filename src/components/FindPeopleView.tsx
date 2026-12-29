@@ -71,7 +71,9 @@ import {
   buildUnsupportedPasteNote,
   extractDroppedFiles,
   extractFilesFromClipboardEvent,
+  markPasteZoneActive,
   readFilesFromClipboardButton,
+  registerPasteZone,
 } from '../utils/clipboardUpload';
 import {
   clearSavedFindPeople,
@@ -1054,8 +1056,17 @@ export function FindPeopleView({
     }
   };
 
-  const handleAddPerson = async (files?: File[]) => {
-    const trimmed = newPersonName.trim();
+  const getNextDefaultPersonName = (): string => {
+    const used = new Set(people.map((p) => p.name.trim().toLowerCase()));
+    let n = 1;
+    while (used.has(`person ${n}`)) n += 1;
+    return `Person ${n}`;
+  };
+
+  const handleAddPerson = async (files?: File[], allowAutoName = false) => {
+    const rawTrimmed = newPersonName.trim();
+    const autoNamed = !rawTrimmed && allowAutoName && Boolean(files && files.length > 0);
+    const trimmed = rawTrimmed || (autoNamed ? getNextDefaultPersonName() : '');
     if (!trimmed) {
       setError('Enter a name before adding a person.');
       return;
@@ -1072,14 +1083,30 @@ export function FindPeopleView({
     if (!existing) {
       setPeople((prev) => [...prev, targetPerson]);
     }
-    setNewPersonName('');
+    if (rawTrimmed) setNewPersonName('');
     setError(null);
     if (files && files.length > 0) {
       await attachReferenceFiles(targetPerson.id, targetPerson.name, files, !existing);
+      if (autoNamed) {
+        setNotice(`Added unnamed reference photo as "${targetPerson.name}" — rename anytime.`);
+      }
     } else {
       setNotice(`Added "${targetPerson.name}". Now add 1 or more reference photos.`);
     }
   };
+
+  const pasteRefsRef = useRef((files: File[]) => void handleAddPerson(files, true));
+  pasteRefsRef.current = (files: File[]) => void handleAddPerson(files, true);
+  const pasteSearchRef = useRef((files: File[]) => void appendSearchFiles(files));
+  pasteSearchRef.current = (files: File[]) => void appendSearchFiles(files);
+  useEffect(() => {
+    const offRefs = registerPasteZone('find', 'refs', (files) => pasteRefsRef.current(files), false);
+    const offSearch = registerPasteZone('find', 'search', (files) => pasteSearchRef.current(files), true);
+    return () => {
+      offRefs();
+      offSearch();
+    };
+  }, []);
 
   const updateCurrentPickerFace = (
     faceIndex: number,
@@ -2709,11 +2736,14 @@ export function FindPeopleView({
           </button>
           <button
             type="button"
-            disabled={!newPersonName.trim() || addingRefFor !== null}
+            disabled={addingRefFor !== null}
             onClick={async () => {
-              const { files, notice: n } = await readFilesFromClipboardButton(['images'], 'ref');
+              markPasteZoneActive('find', 'refs');
+              const { files, notice: n } = await readFilesFromClipboardButton(['images'], 'ref', {
+                onFallbackPick: () => newRefInputRef.current?.click(),
+              });
               if (n) setNotice(n);
-              if (files.length > 0) void handleAddPerson(files);
+              if (files.length > 0) void handleAddPerson(files, true);
             }}
             className="px-3.5 py-2.5 min-h-[44px] border border-[var(--fn-border)] hover:border-[var(--fn-accent)] disabled:opacity-40 bg-[var(--fn-surface)] text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
           >
@@ -2723,12 +2753,14 @@ export function FindPeopleView({
 
         <div
           tabIndex={0}
+          onMouseEnter={() => markPasteZoneActive('find', 'refs')}
+          onFocus={() => markPasteZoneActive('find', 'refs')}
+          onClick={() => markPasteZoneActive('find', 'refs')}
           onPaste={(e) => {
-            if (!newPersonName.trim()) return;
             const pasted = extractFilesFromClipboardEvent(e, 'ref');
             if (pasted.length > 0) {
               e.preventDefault();
-              void handleAddPerson(pasted);
+              void handleAddPerson(pasted, true);
             }
           }}
           onDragOver={(e) => e.preventDefault()}
@@ -2736,15 +2768,11 @@ export function FindPeopleView({
             e.preventDefault();
             const dropped = extractDroppedFiles(e);
             if (dropped.length === 0) return;
-            if (!newPersonName.trim()) {
-              setError('Enter the person\'s name above before dropping a reference photo.');
-              return;
-            }
-            void handleAddPerson(dropped);
+            void handleAddPerson(dropped, true);
           }}
           className="border border-dashed border-[var(--fn-border)] px-3 py-2 text-[11px] text-[var(--fn-muted)] flex flex-wrap items-center justify-between gap-2"
         >
-          <span>Drag &amp; drop or press Ctrl+V to add reference photos.</span>
+          <span>Drag &amp; drop or press Ctrl+V to add reference photos (unnamed photos are added as Person 1, 2, ...).</span>
           {knownPeopleList.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               <span>Remembered:</span>
@@ -3019,6 +3047,9 @@ export function FindPeopleView({
 
           <div
             tabIndex={0}
+            onMouseEnter={() => markPasteZoneActive('find', 'search')}
+            onFocus={() => markPasteZoneActive('find', 'search')}
+            onClick={() => markPasteZoneActive('find', 'search')}
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
@@ -3035,12 +3066,17 @@ export function FindPeopleView({
             className="border border-dashed border-[var(--fn-border)] bg-[var(--fn-bg)] px-3 py-2.5 text-[11px] text-[var(--fn-muted)] flex flex-wrap items-center justify-between gap-2"
           >
             <span>
-              Drag &amp; drop files here or paste images (Ctrl+V). {buildUnsupportedPasteNote(['images', 'videos', 'pdfs', 'zips'])}
+              Drag &amp; drop files here or paste with Ctrl+V. {buildUnsupportedPasteNote(['images', 'videos', 'pdfs', 'zips'])}
             </span>
             <button
               type="button"
               onClick={async () => {
-                const { files, notice: n } = await readFilesFromClipboardButton(['images', 'videos', 'pdfs', 'zips'], 'search');
+                markPasteZoneActive('find', 'search');
+                const { files, notice: n } = await readFilesFromClipboardButton(
+                  ['images', 'videos', 'pdfs', 'zips'],
+                  'search',
+                  { onFallbackPick: () => photosInputRef.current?.click() }
+                );
                 if (n) setNotice(n);
                 if (files.length > 0) void appendSearchFiles(files);
               }}

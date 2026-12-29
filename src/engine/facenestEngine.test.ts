@@ -753,24 +753,25 @@ test('resolveScanSettings handles all 16 combinations of scan toggles consistent
   }
 });
 
-test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People on v5', async () => {
+test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People on v6', async () => {
   const { sharedFaceCacheKey, getCandidateCacheKeys } = await import('../utils/browserFaceClient');
   const hash = 'abc123def456';
   const sortKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
   const findKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
   assert.equal(sortKey, findKey);
-  assert.ok(sortKey.endsWith(':v5'));
+  assert.ok(sortKey.endsWith(':v6'));
 
   const cands = getCandidateCacheKeys(hash, 480, 'mbf', false);
   assert.equal(cands[0], sharedFaceCacheKey(hash, 480, 'mbf', false));
   assert.ok(cands.includes(sharedFaceCacheKey(hash, 640, 'mbf', false)), 'Should reuse higher-res 640px Sort scan in 480px Find People');
   assert.ok(cands.includes(sharedFaceCacheKey(hash, 480, 'mbf', true)), 'Non-crowd scan should reuse higher-recall crowd scan');
+  assert.ok(cands.includes(`${hash}:480:mbf:std:v5`), 'Should still read non-empty v5 entries');
   assert.ok(cands.includes(`${hash}:480:mbf:std:v4`), 'Should still read non-empty v4 entries');
   assert.ok(cands.includes(`${hash}:480:mbf:std:cpu3`), 'Should still read legacy Sort cache');
   assert.ok(cands.includes(`${hash}:480:mbf:std:fp1`), 'Should still read legacy Find People cache');
 
   const crowdCands = getCandidateCacheKeys(hash, 640, 'mbf', true);
-  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v5`), 'Crowd mode must not silently reuse lower-recall standard scan');
+  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v6`), 'Crowd mode must not silently reuse lower-recall standard scan');
 });
 
 test('matchResumedItems skips finished items after reload by id, relPath, or name', async () => {
@@ -797,30 +798,32 @@ test('matchResumedItems skips finished items after reload by id, relPath, or nam
   assert.equal(res.matchedCompletedIds.size, 3);
 });
 
-test('shouldTrustCachedFaceEntry never trusts empty [] from v4, legacy, unverified v5, or lower-res keys', async () => {
+test('shouldTrustCachedFaceEntry never trusts empty [] from v5, v4, legacy, unverified v6, or lower-res keys', async () => {
   const { sharedFaceCacheKey, shouldTrustCachedFaceEntry } = await import('../utils/browserFaceClient');
   const hash = 'deadbeef01';
   const req640 = sharedFaceCacheKey(hash, 640, 'mbf', false);
   const req480 = sharedFaceCacheKey(hash, 480, 'mbf', false);
   const validFace = [{ det_score: 0.92, embedding: [0.6, 0.8] }];
 
-  // Empty [] from unverified v5 key must NEVER be trusted
+  // Empty [] from unverified v6 key must NEVER be trusted
   assert.equal(shouldTrustCachedFaceEntry(req640, req640, [], false), false);
-  // Empty [] from verified v5 exact key IS trusted
+  // Empty [] from verified v6 exact key IS trusted
   assert.equal(shouldTrustCachedFaceEntry(req640, req640, [], true), true);
-  // Empty [] from legacy or v4 keys must NEVER be trusted even if flag is true
+  // Empty [] from v5 (which used hue tint rejection), v4, or legacy keys must NEVER be trusted
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:v5`, [], true), false);
   assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:v4`, [], true), false);
   assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:cpu3`, [], true), false);
   assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:fp1`, [], true), false);
   // Empty [] from lower-resolution pass (320 or 480 for 640) must NEVER be trusted
   assert.equal(shouldTrustCachedFaceEntry(req640, sharedFaceCacheKey(hash, 320, 'mbf', false), [], true), false);
   assert.equal(shouldTrustCachedFaceEntry(req640, req480, [], true), false);
-  // Empty [] from verified higher-res or crowd v5 pass IS safe
+  // Empty [] from verified higher-res or crowd v6 pass IS safe
   assert.equal(shouldTrustCachedFaceEntry(req480, req640, [], true), true);
   assert.equal(shouldTrustCachedFaceEntry(req640, sharedFaceCacheKey(hash, 640, 'mbf', true), [], true), true);
   // Crowd mode must not accept empty result from standard mode
   assert.equal(shouldTrustCachedFaceEntry(sharedFaceCacheKey(hash, 640, 'mbf', true), req640, [], true), false);
-  // Valid non-empty face hit can still be reused from v4 or legacy keys
+  // Valid non-empty face hit can still be reused from v5, v4, or legacy keys
+  assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:v5`, validFace, false), true);
   assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:v4`, validFace, false), true);
   assert.equal(shouldTrustCachedFaceEntry(req640, `${hash}:640:mbf:std:cpu3`, validFace, false), true);
   // Invalid embeddings are always rejected

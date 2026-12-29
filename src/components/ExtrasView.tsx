@@ -21,7 +21,9 @@ import {
   buildUnsupportedPasteNote,
   extractDroppedFiles,
   extractFilesFromClipboardEvent,
+  markPasteZoneActive,
   readFilesFromClipboardButton,
+  registerPasteZone,
 } from '../utils/clipboardUpload';
 import { backendApi, mediaDownloadUrl, mediaUrl } from '../api/backendClient';
 import {
@@ -427,11 +429,36 @@ export function ExtrasView({
   };
 
   const handleSelfiePasteBtn = async () => {
-    const res = await readFilesFromClipboardButton(['images'], 'pasted_selfie');
+    const res = await readFilesFromClipboardButton(['images'], 'pasted_selfie', {
+      onFallbackPick: () => selfieInputRef.current?.click(),
+    });
     const img = res.files.find(isImageFile);
     if (img) applySelfieFile(img);
     else if (res.notice) setNotice(res.notice);
   };
+
+  const pasteSelfieRef = useRef((files: File[]) => {
+    const img = files.find(isImageFile);
+    if (img) applySelfieFile(img);
+  });
+  pasteSelfieRef.current = (files: File[]) => {
+    const img = files.find(isImageFile);
+    if (img) applySelfieFile(img);
+  };
+  const pasteDupRef = useRef((files: File[]) => void runBrowserDuplicates(files));
+  pasteDupRef.current = (files: File[]) => void runBrowserDuplicates(files);
+  const pastePdfRef = useRef((files: File[]) => void ingestPdfFiles(files));
+  pastePdfRef.current = (files: File[]) => void ingestPdfFiles(files);
+  useEffect(() => {
+    const offSelfie = registerPasteZone('extras', 'selfie', (files) => pasteSelfieRef.current(files), true);
+    const offDup = registerPasteZone('extras', 'duplicates', (files) => pasteDupRef.current(files), false);
+    const offPdf = registerPasteZone('extras', 'pdf', (files) => pastePdfRef.current(files), false);
+    return () => {
+      offSelfie();
+      offDup();
+      offPdf();
+    };
+  }, []);
 
   const handleSelfieDrop = (e: DragEvent<HTMLElement>) => {
     e.preventDefault();
@@ -1139,6 +1166,9 @@ export function ExtrasView({
         {/* Selfie Search */}
         <section
           tabIndex={0}
+          onMouseEnter={() => markPasteZoneActive('extras', 'selfie')}
+          onFocus={() => markPasteZoneActive('extras', 'selfie')}
+          onClick={() => markPasteZoneActive('extras', 'selfie')}
           onPaste={handleSelfiePaste}
           onDragOver={(e) => e.preventDefault()}
           onDrop={handleSelfieDrop}
@@ -1316,6 +1346,9 @@ export function ExtrasView({
         {/* Duplicate Finder */}
         <section
           tabIndex={0}
+          onMouseEnter={() => markPasteZoneActive('extras', 'duplicates')}
+          onFocus={() => markPasteZoneActive('extras', 'duplicates')}
+          onClick={() => markPasteZoneActive('extras', 'duplicates')}
           onPaste={(e) => {
             const pasted = extractFilesFromClipboardEvent(e, 'pasted_dup');
             if (pasted.length > 0) {
@@ -1375,7 +1408,10 @@ export function ExtrasView({
             <button
               type="button"
               onClick={async () => {
-                const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_dup');
+                markPasteZoneActive('extras', 'duplicates');
+                const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_dup', {
+                  onFallbackPick: () => dupPhotosRef.current?.click(),
+                });
                 if (res.files.length > 0) void runBrowserDuplicates(res.files);
                 else if (res.notice) setNotice(res.notice);
               }}
@@ -1524,6 +1560,9 @@ export function ExtrasView({
         {/* Best Shots & Contact Sheet PDF */}
         <section
           tabIndex={0}
+          onMouseEnter={() => markPasteZoneActive('extras', 'pdf')}
+          onFocus={() => markPasteZoneActive('extras', 'pdf')}
+          onClick={() => markPasteZoneActive('extras', 'pdf')}
           onPaste={(e) => {
             const pasted = extractFilesFromClipboardEvent(e, 'pasted_pdf');
             if (pasted.length > 0) {
@@ -1554,7 +1593,10 @@ export function ExtrasView({
             <button
               type="button"
               onClick={async () => {
-                const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_pdf');
+                markPasteZoneActive('extras', 'pdf');
+                const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_pdf', {
+                  onFallbackPick: () => pdfPhotosRef.current?.click(),
+                });
                 if (res.files.length > 0) await ingestPdfFiles(res.files);
                 else if (res.notice) setNotice(res.notice);
               }}

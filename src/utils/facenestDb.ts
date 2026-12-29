@@ -66,6 +66,8 @@ export interface StoredBrowserRun {
   personThumbs?: Record<string, string>;
   /** Status of the sort run; absent on legacy records (treated as 'completed'). */
   runStatus?: 'completed' | 'cancelled' | 'interrupted';
+  /** App version/build identifier that created this run. */
+  appVersion?: string;
 }
 
 export interface StoredBrowserRunSummary {
@@ -87,6 +89,7 @@ export interface StoredBrowserRunSummary {
   storageBytes: number;
   thumbnails: string[];
   runStatus?: 'completed' | 'cancelled' | 'interrupted';
+  appVersion?: string;
 }
 
 export interface CachedFaceRecord {
@@ -484,6 +487,7 @@ export async function listBrowserRunSummaries(): Promise<StoredBrowserRunSummary
       storageBytes: r.items.reduce((acc, it) => acc + (it.blob?.size ?? it.sizeBytes ?? 0), 0),
       thumbnails: r.thumbnails ?? [],
       runStatus: r.runStatus ?? 'completed',
+      appVersion: r.appVersion,
     }))
     .sort((a, b) => b.createdAt - a.createdAt);
 }

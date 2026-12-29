@@ -313,10 +313,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   _loadCachedCount(),
                 ]);
               } else if (value == 'clear_cache') {
+                final messenger = ScaffoldMessenger.of(context);
                 await widget.controller.clearCache();
                 await _loadCachedCount();
                 if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
+                messenger.showSnackBar(
                   const SnackBar(content: Text('Scan cache cleared.')),
                 );
               } else if (value == 'settings') {

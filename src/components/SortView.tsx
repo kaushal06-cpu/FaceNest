@@ -25,7 +25,9 @@ import {
 import {
   buildUnsupportedPasteNote,
   extractFilesFromClipboardEvent,
+  markPasteZoneActive,
   readFilesFromClipboardButton,
+  registerPasteZone,
 } from '../utils/clipboardUpload';
 import { backendApi, runZipUrl } from '../api/backendClient';
 import {
@@ -84,10 +86,12 @@ import {
 } from '../utils/facenestDb';
 import {
   createZipBlob,
+  downloadZipInParts,
   formatBytes,
   sanitizeFilename,
   triggerBlobDownload,
   triggerUrlDownload,
+  type ZipSourceItem,
 } from '../utils/browserMedia';
 import { renderPdfToPages } from '../utils/pdfRender';
 import { generateThumbnailInWorker } from '../utils/thumbWorkerClient';
@@ -536,6 +540,30 @@ export function SortView({
   const groupPhotoIds = useMemo(
     () => (activeResult ? getGroupPhotoIds(activeResult) : new Set<string>()),
     [activeResult]
+  );
+
+  // Reconciled counts matching ZIP export rules (Group photos are placed in "Group photos/", not duplicated in Review/Others)
+  const reviewAllPhotoIds = useMemo(
+    () =>
+      activeResult
+        ? activeResult.review_paths ?? Array.from(new Set(activeResult.review_faces.map((f) => f.photo_path)))
+        : [],
+    [activeResult]
+  );
+  const reviewZipPhotoIds = useMemo(
+    () => reviewAllPhotoIds.filter((p) => !groupPhotoIds.has(p)),
+    [reviewAllPhotoIds, groupPhotoIds]
+  );
+  const othersAllPhotoIds = useMemo(
+    () =>
+      activeResult
+        ? activeResult.others_paths ?? Array.from(new Set((activeResult.others_faces ?? []).map((f) => f.photo_path)))
+        : [],
+    [activeResult]
+  );
+  const othersZipPhotoIds = useMemo(
+    () => othersAllPhotoIds.filter((p) => !groupPhotoIds.has(p)),
+    [othersAllPhotoIds, groupPhotoIds]
   );
 
   const suggestedMerges = useMemo(
@@ -1333,16 +1361,27 @@ export function SortView({
     }
   };
 
-  const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
-    const pasted = extractFilesFromClipboardEvent(e, 'pasted_sort');
+  const handlePasteFiles = (pasted: File[]) => {
     if (pasted.length === 0) return;
-    e.preventDefault();
     void ingestFiles(pasted, false);
     setNotice(`Pasted ${pasted.length} file(s).`);
   };
 
+  const pasteSortRef = useRef(handlePasteFiles);
+  pasteSortRef.current = handlePasteFiles;
+  useEffect(() => registerPasteZone('sort', 'main', (files) => pasteSortRef.current(files), true), []);
+
+  const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    const pasted = extractFilesFromClipboardEvent(e, 'pasted_sort');
+    if (pasted.length === 0) return;
+    e.preventDefault();
+    handlePasteFiles(pasted);
+  };
+
   const handlePasteButton = async () => {
-    const res = await readFilesFromClipboardButton(['images', 'videos', 'pdfs', 'zips'], 'pasted_sort');
+    const res = await readFilesFromClipboardButton(['images', 'videos', 'pdfs', 'zips'], 'pasted_sort', {
+      onFallbackPick: () => photosInputRef.current?.click(),
+    });
     if (res.files.length > 0) {
       void ingestFiles(res.files, false);
       setNotice(res.notice ?? `Pasted ${res.files.length} photo(s).`);
@@ -1621,7 +1660,7 @@ export function SortView({
 
   const handleDownloadAllSortedZip = async (only?: unknown) => {
     if (activeBrowserRun && activeResult) {
-      const entries: Array<{ name: string; data: Uint8Array }> = [];
+      const zipSources: ZipSourceItem[] = [];
       let usedThumbOnly = false;
       const usedFolders = new Set<string>();
       const claimFolder = (folder: string): string => {
@@ -1635,7 +1674,7 @@ export function SortView({
         usedFolders.add(candidate.toLowerCase());
         return candidate;
       };
-      const addFromList = async (folder: string, ids: string[]) => {
+      const addFromList = (folder: string, ids: string[]) => {
         const clean = claimFolder(folder);
         const used = new Set<string>();
         for (const pid of ids) {
@@ -1651,7 +1690,12 @@ export function SortView({
             n++;
           }
           used.add(nm.toLowerCase());
-          entries.push({ name: `${clean}/${nm}`, data: new Uint8Array(await rec.blob.arrayBuffer()) });
+          const blob = rec.blob;
+          zipSources.push({
+            name: `${clean}/${nm}`,
+            sizeBytes: blob.size || 0,
+            readBytes: async () => new Uint8Array(await blob.arrayBuffer()),
+          });
         }
       };
 
@@ -1661,33 +1705,43 @@ export function SortView({
           ? cPaths
           : cPaths.filter((p) => !groupPhotoIds.has(p));
         if (chosen.length > 0) {
-          await addFromList(c.name, chosen);
+          addFromList(c.name, chosen);
         }
       }
       if (groupPhotoIds.size > 0) {
-        await addFromList('Group photos', Array.from(groupPhotoIds));
+        addFromList('Group photos', Array.from(groupPhotoIds));
       }
-      const othersIds = (activeResult.others_paths ?? Array.from(new Set((activeResult.others_faces ?? []).map((f) => f.photo_path))))
-        .filter((p) => !groupPhotoIds.has(p));
-      if (othersIds.length > 0) {
-        await addFromList('Others', othersIds);
+      if (othersZipPhotoIds.length > 0) {
+        addFromList('Others', othersZipPhotoIds);
       }
-      const reviewIds = (activeResult.review_paths ?? Array.from(new Set(activeResult.review_faces.map((f) => f.photo_path))))
-        .filter((p) => !groupPhotoIds.has(p));
-      await addFromList('Review', reviewIds);
-      await addFromList('No Face', activeResult.no_face_paths);
+      addFromList('Review', reviewZipPhotoIds);
+      addFromList('No Face', activeResult.no_face_paths);
 
-      if (entries.length === 0) {
+      if (zipSources.length === 0) {
         setError('No photos available to zip.');
         return;
       }
-      triggerBlobDownload(createZipBlob(entries), `${sanitizeFilename(activeBrowserRun.name)}_sorted.zip`);
+      const { totalParts, totalFiles } = await downloadZipInParts(
+        zipSources,
+        `${sanitizeFilename(activeBrowserRun.name)}_sorted.zip`,
+        {
+          onPart: (idx, total, count) => {
+            if (total > 1) {
+              setNotice(`Downloading sorted ZIP part ${idx} of ${total} (${count} files)...`);
+            }
+          },
+        }
+      );
+      const reviewInGroupCount = reviewAllPhotoIds.length - reviewZipPhotoIds.length;
       setNotice(
-        `Downloaded sorted ZIP (${entries.length} ${usedThumbOnly ? 'thumbnail previews' : 'files'}` +
+        `Downloaded sorted ZIP${totalParts > 1 ? ` in ${totalParts} parts` : ''} (${totalFiles} ${usedThumbOnly ? 'thumbnail previews' : 'files'}` +
           (groupPhotoIds.size > 0
             ? includeGroupInPersonZip
               ? `, ${groupPhotoIds.size} group photo(s) in "Group photos" & each person`
               : `, ${groupPhotoIds.size} group photo(s) placed in "Group photos"`
+            : '') +
+          (reviewInGroupCount > 0
+            ? `; Review folder has ${reviewZipPhotoIds.length} photo(s) because ${reviewInGroupCount} photo(s) with unclear faces are already in "Group photos"`
             : '') +
           ').' +
           (usedThumbOnly ? ' Reselect original files above to export full-resolution photos.' : '')
@@ -2013,6 +2067,9 @@ export function SortView({
         <div className="lg:col-span-7 space-y-5">
           <div
             tabIndex={0}
+            onMouseEnter={() => markPasteZoneActive('sort', 'main')}
+            onFocus={() => markPasteZoneActive('sort', 'main')}
+            onClick={() => markPasteZoneActive('sort', 'main')}
             onPaste={handlePaste}
             onDragOver={(e) => {
               e.preventDefault();
@@ -2620,11 +2677,11 @@ export function SortView({
                   type="button"
                   onClick={() => {
                     setError(null);
-                    void runSortWithOptionalResume(null, true);
+                    void runSortWithOptionalResume(null, true, true);
                   }}
                   className="px-3 py-1.5 bg-[var(--fn-accent)] hover:bg-[var(--fn-accent-hover)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer shrink-0"
                 >
-                  Retry
+                  Retry (fresh scan)
                 </button>
               )}
             </div>
@@ -2953,15 +3010,25 @@ export function SortView({
             <div>
               <p className="text-[11px] uppercase tracking-[0.15em] text-[var(--fn-accent)] font-medium">
                 Active Run · {activeResult.provider || 'On-device'}
+                {activeBrowserRun?.appVersion ? ` · v${activeBrowserRun.appVersion}` : ''}
               </p>
               <h2 className="fn-serif text-3xl font-medium mt-1">
                 {activeResult.clusters.length} people across {activeResult.total_images_scanned} items
               </h2>
               <p className="text-xs text-[var(--fn-muted)] mt-1 tabular-nums">
-                Group photos: {groupPhotoIds.size} · Others:{' '}
-                {activeResult.others_paths?.length ?? activeResult.others_faces?.length ?? 0} · Review:{' '}
-                {activeResult.review_paths?.length ?? activeResult.review_faces.length} · No Face:{' '}
-                {activeResult.no_face_paths.length} · Unreadable: {activeResult.unreadable_files.length}
+                Group photos: {groupPhotoIds.size} · Others: {othersZipPhotoIds.length} in ZIP
+                {othersAllPhotoIds.length > othersZipPhotoIds.length
+                  ? ` (${othersAllPhotoIds.length - othersZipPhotoIds.length} also in Group)`
+                  : ''}{' '}
+                · Review: {reviewZipPhotoIds.length} photo(s) in ZIP
+                {activeResult.review_faces.length !== reviewZipPhotoIds.length
+                  ? ` (${activeResult.review_faces.length} unclear face(s)${
+                      reviewAllPhotoIds.length > reviewZipPhotoIds.length
+                        ? `, ${reviewAllPhotoIds.length - reviewZipPhotoIds.length} photo(s) in Group`
+                        : ''
+                    })`
+                  : ''}{' '}
+                · No Face: {activeResult.no_face_paths.length} · Unreadable: {activeResult.unreadable_files.length}
                 {typeof activeResult.images_per_sec === 'number' && activeResult.images_per_sec > 0
                   ? ` · ${activeResult.images_per_sec.toFixed(1)}/s`
                   : ''}
@@ -3031,7 +3098,11 @@ export function SortView({
                     }`}
                   >
                     <AlertTriangle className="w-3.5 h-3.5" />
-                    Review ({activeResult.review_faces.length})
+                    Review ({reviewZipPhotoIds.length} ZIP
+                    {activeResult.review_faces.length !== reviewZipPhotoIds.length
+                      ? ` · ${activeResult.review_faces.length} faces`
+                      : ''}
+                    )
                   </button>
                 )}
                 {activeBrowserRun && suggestedMerges.length > 0 && (

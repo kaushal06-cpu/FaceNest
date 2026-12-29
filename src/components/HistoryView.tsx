@@ -800,6 +800,7 @@ export function HistoryView({
                       {run.noFaceCount} No Face
                       {run.imagesPerSec > 0 ? ` · ${run.imagesPerSec.toFixed(1)}/s` : ''}
                       {run.cacheHits > 0 ? ` · ${run.cacheHits} cached` : ''}
+                      {run.appVersion ? ` · v${run.appVersion}` : ''}
                     </p>
                   </div>
 

@@ -1086,63 +1086,19 @@ export function isPlausibleHumanFaceDetection(
 }
 
 /**
- * Lightweight pixel-level guard on aligned 112x112 crops to filter obvious non-human
- * painted deity idols (highly saturated blue/green/metallic-gold skin) and extreme
- * golden-orange animal fur coats without rejecting grayscale, sepia, faded prints,
- * children, glasses, beards, or any natural human skin tone (including deep brown).
+ * Deprecated color/hue guard kept for API compatibility.
+ * Skin color, colored stage/event lighting (blue/green/magenta/amber), and face paint
+ * must NEVER reject a real human face. Non-human filtering relies on non-color
+ * geometric/landmark checks in `isPlausibleHumanFaceDetection`.
  */
 export function hasSyntheticNonHumanFaceTint(
   rgba: Uint8ClampedArray | Uint8Array,
   width: number,
   height: number
 ): boolean {
-  if (width < 16 || height < 16 || rgba.length < width * height * 4) return false;
-  const x0 = Math.floor(width * 0.22);
-  const x1 = Math.ceil(width * 0.78);
-  const y0 = Math.floor(height * 0.20);
-  const y1 = Math.ceil(height * 0.78);
-
-  let total = 0;
-  let syntheticDeityPx = 0; // strongly saturated blue, cyan, green, magenta, or pure gold paint
-  let brightOrangeFurPx = 0; // saturated tawny/amber fur covering the whole face
-
-  for (let y = y0; y < y1; y++) {
-    for (let x = x0; x < x1; x++) {
-      const i = (y * width + x) * 4;
-      const r = rgba[i] / 255;
-      const g = rgba[i + 1] / 255;
-      const b = rgba[i + 2] / 255;
-      const max = Math.max(r, g, b);
-      const min = Math.min(r, g, b);
-      const delta = max - min;
-      const sat = max > 1e-4 ? delta / max : 0;
-      total += 1;
-
-      if (sat < 0.36 || max < 0.22) continue;
-
-      let hue = 0;
-      if (delta > 1e-4) {
-        if (max === r) hue = ((g - b) / delta) % 6;
-        else if (max === g) hue = (b - r) / delta + 2;
-        else hue = (r - g) / delta + 4;
-        hue *= 60;
-        if (hue < 0) hue += 360;
-      }
-
-      // Blue/cyan/green/purple/magenta deity paint or vivid artificial idol finish.
-      if (sat >= 0.44 && hue >= 75 && hue <= 315) {
-        syntheticDeityPx += 1;
-      }
-      // Vivid bright amber/gold-orange fur/statue coat (well outside natural human skin/sepia saturation).
-      if (sat >= 0.62 && max >= 0.55 && hue >= 28 && hue <= 52) {
-        brightOrangeFurPx += 1;
-      }
-    }
-  }
-
-  if (total === 0) return false;
-  if (syntheticDeityPx / total >= 0.42) return true;
-  if (brightOrangeFurPx / total >= 0.58) return true;
+  void rgba;
+  void width;
+  void height;
   return false;
 }
 

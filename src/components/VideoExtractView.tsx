@@ -16,7 +16,9 @@ import {
 import {
   buildUnsupportedPasteNote,
   extractFilesFromClipboardEvent,
+  markPasteZoneActive,
   readFilesFromClipboardButton,
+  registerPasteZone,
 } from '../utils/clipboardUpload';
 import type { BackendHealth } from '../types/facenest';
 import { ProgressPanel } from './ProgressPanel';
@@ -624,11 +626,9 @@ export function VideoExtractView({
     void handleVideoFileOrZip(file);
   };
 
-  const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
-    const pasted = extractFilesFromClipboardEvent(e, 'pasted_video');
+  const handlePasteFiles = (pasted: File[]) => {
     const video = pasted.find(isVideoFile) ?? pasted.find((f) => f.name.toLowerCase().endsWith('.zip'));
     if (video) {
-      e.preventDefault();
       void handleVideoFileOrZip(video);
       return;
     }
@@ -637,13 +637,26 @@ export function VideoExtractView({
     }
   };
 
+  const pasteVideoRef = useRef(handlePasteFiles);
+  pasteVideoRef.current = handlePasteFiles;
+  useEffect(() => registerPasteZone('video', 'main', (files) => pasteVideoRef.current(files), true), []);
+
+  const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    const pasted = extractFilesFromClipboardEvent(e, 'pasted_video');
+    if (pasted.length === 0) return;
+    e.preventDefault();
+    handlePasteFiles(pasted);
+  };
+
   const handlePasteButton = async () => {
-    const res = await readFilesFromClipboardButton(['videos', 'zips'], 'pasted_video');
+    const res = await readFilesFromClipboardButton(['videos', 'zips'], 'pasted_video', {
+      onFallbackPick: () => videoInputRef.current?.click(),
+    });
     if (res.files.length > 0) {
       const video = res.files.find(isVideoFile) ?? res.files[0];
       void handleVideoFileOrZip(video);
     }
-    setNotice(res.notice ?? buildUnsupportedPasteNote(['videos', 'zips']));
+    if (res.notice) setNotice(res.notice);
   };
 
   const activeDecoder: 'webcodecs' | 'ffmpeg-wasm' | 'browser-video' =
@@ -1194,6 +1207,9 @@ export function VideoExtractView({
 
       <section
         tabIndex={0}
+        onMouseEnter={() => markPasteZoneActive('video', 'main')}
+        onFocus={() => markPasteZoneActive('video', 'main')}
+        onClick={() => markPasteZoneActive('video', 'main')}
         onPaste={handlePaste}
         onDragOver={(e) => {
           e.preventDefault();

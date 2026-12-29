@@ -224,6 +224,15 @@ export function SortedResultsBrowser({
     [activeResult.review_paths, reviewFaces]
   );
   const noFaceIds = activeResult.no_face_paths ?? [];
+  const groupPhotoIdSet = useMemo(() => new Set(groupPhotoList), [groupPhotoList]);
+  const othersZipCount = useMemo(
+    () => othersPhotoIds.filter((p) => !groupPhotoIdSet.has(p)).length,
+    [othersPhotoIds, groupPhotoIdSet]
+  );
+  const reviewZipCount = useMemo(
+    () => reviewPhotoIds.filter((p) => !groupPhotoIdSet.has(p)).length,
+    [reviewPhotoIds, groupPhotoIdSet]
+  );
 
   // Map photo_id -> cluster names for Group photo badges
   const photoPeopleNames = useMemo(() => {
@@ -584,11 +593,16 @@ export function SortedResultsBrowser({
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium">Others</p>
                 <p className="text-xs text-[var(--fn-muted)] tabular-nums">
-                  {othersPhotoIds.length} {othersPhotoIds.length === 1 ? 'photo' : 'photos'}
-                  {othersFaces.length > 0 ? ` · ${othersFaces.length} one-off` : ''}
+                  {othersZipCount} in ZIP
+                  {othersPhotoIds.length > othersZipCount ? ` (${othersPhotoIds.length} total)` : ''}
+                  {othersFaces.length > 0 ? ` · ${othersFaces.length} faces` : ''}
                 </p>
                 <p className="text-[11px] text-[var(--fn-muted)] mt-0.5 truncate">
-                  {othersPhotoIds.length > 0 ? 'One-off background faces' : 'None separated'}
+                  {othersPhotoIds.length > 0
+                    ? othersPhotoIds.length > othersZipCount
+                      ? `${othersPhotoIds.length - othersZipCount} also in Group photos`
+                      : 'One-off background faces'
+                    : 'None separated'}
                 </p>
               </div>
             </button>
@@ -616,11 +630,16 @@ export function SortedResultsBrowser({
               <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium">Review</p>
                 <p className="text-xs text-[var(--fn-muted)] tabular-nums">
-                  {reviewPhotoIds.length} {reviewPhotoIds.length === 1 ? 'photo' : 'photos'}
-                  {reviewFaces.length > 0 ? ` · ${reviewFaces.length} unclear` : ''}
+                  {reviewZipCount} in ZIP
+                  {reviewPhotoIds.length > reviewZipCount ? ` (${reviewPhotoIds.length} total)` : ''}
+                  {reviewFaces.length > 0 ? ` · ${reviewFaces.length} faces` : ''}
                 </p>
                 <p className="text-[11px] text-[var(--fn-muted)] mt-0.5 truncate">
-                  {reviewPhotoIds.length > 0 ? 'Blurry, small, or uncertain' : 'None left to review'}
+                  {reviewPhotoIds.length > 0
+                    ? reviewPhotoIds.length > reviewZipCount
+                      ? `${reviewPhotoIds.length - reviewZipCount} also in Group photos`
+                      : 'Blurry, small, or uncertain'
+                    : 'None left to review'}
                 </p>
               </div>
             </button>

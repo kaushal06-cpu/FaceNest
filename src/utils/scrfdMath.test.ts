@@ -899,7 +899,7 @@ test('rotateRgbaQuarterTurn and remapRotatedDetectionToOriginal preserve exact p
     }
   }
 });
-test('hasSyntheticNonHumanFaceTint rejects painted idols and bright orange fur without rejecting real skin, sepia, or grayscale', () => {
+test('hasSyntheticNonHumanFaceTint never rejects faces by skin color, colored event lighting, face paint, sepia, or grayscale', () => {
   const mkSolid = (r: number, g: number, b: number) => {
     const out = new Uint8ClampedArray(64 * 64 * 4);
     for (let i = 0; i < 64 * 64; i++) {
@@ -910,12 +910,12 @@ test('hasSyntheticNonHumanFaceTint rejects painted idols and bright orange fur w
     }
     return out;
   };
-  // Saturated blue painted idol & vivid green/purple deity tint -> rejected
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(25, 110, 235), 64, 64), true);
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(30, 195, 70), 64, 64), true);
-  // Vivid orange/amber lion fur -> rejected
-  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(235, 150, 25), 64, 64), true);
-  // Real Indian skin tones (warm brown, medium tan, light wheatish), grayscale, sepia/faded print -> accepted
+  // Colored concert/wedding lighting & face paint must NEVER drop real human faces
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(25, 110, 235), 64, 64), false);
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(30, 195, 70), 64, 64), false);
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(225, 45, 195), 64, 64), false);
+  assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(235, 150, 25), 64, 64), false);
+  // Real skin tones, grayscale, and sepia/faded prints remain accepted
   assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(140, 95, 68), 64, 64), false);
   assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(196, 146, 112), 64, 64), false);
   assert.equal(hasSyntheticNonHumanFaceTint(mkSolid(224, 186, 156), 64, 64), false);

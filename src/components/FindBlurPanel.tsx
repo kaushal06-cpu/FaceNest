@@ -19,7 +19,9 @@ import { isImageFile, measureWholePhotoBlurScore } from '../utils/browserMedia';
 import {
   buildUnsupportedPasteNote,
   extractFilesFromClipboardEvent,
+  markPasteZoneActive,
   readFilesFromClipboardButton,
+  registerPasteZone,
 } from '../utils/clipboardUpload';
 import { expandZipFiles, formatZipExpandSummary } from '../utils/zipWorkerClient';
 import { findBlurryPhotosWithWholeScores, type BlurryPhotoItem } from '../utils/scrfdMath';
@@ -353,6 +355,10 @@ export function FindBlurPanel({
     void loadStandaloneFiles(pasted);
   };
 
+  const pasteBlurRef = useRef(loadStandaloneFiles);
+  pasteBlurRef.current = loadStandaloneFiles;
+  useEffect(() => registerPasteZone('extras', 'blur', (files) => void pasteBlurRef.current(files), false), []);
+
   const allSelected = blurryItems.length > 0 && selectedPaths.size === blurryItems.length;
 
   const toggleSelectAll = () => {
@@ -389,6 +395,9 @@ export function FindBlurPanel({
   return (
     <section
       tabIndex={0}
+      onMouseEnter={() => markPasteZoneActive('extras', 'blur')}
+      onFocus={() => markPasteZoneActive('extras', 'blur')}
+      onClick={() => markPasteZoneActive('extras', 'blur')}
       onPaste={handleBlurPaste}
       className="fn-card p-6 space-y-5 lg:col-span-2 focus:outline-none focus:ring-1 focus:ring-[var(--fn-accent)]"
     >
@@ -473,7 +482,9 @@ export function FindBlurPanel({
           type="button"
           disabled={scanning}
           onClick={async () => {
-            const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_blur');
+            const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_blur', {
+              onFallbackPick: () => photosInputRef.current?.click(),
+            });
             if (res.files.length > 0) void loadStandaloneFiles(res.files);
             else if (res.notice) onNotice(res.notice);
           }}

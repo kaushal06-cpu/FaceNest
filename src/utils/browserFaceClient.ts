@@ -42,11 +42,33 @@ import {
 } from './engineAssets';
 import { decodeRgbaInWorker } from './thumbWorkerClient';
 import { recordSafeUploadSignals } from './learnerWorkerClient';
+import { APP_VERSION } from './appVersion';
+
+/**
+ * Pure guard for silent total failures (P2): triggers when a large decoded batch
+ * returns zero faces, or when inference/model errors produce zero usable faces.
+ */
+export function detectSilentTotalFailure(params: {
+  decodedCount: number;
+  faceCount: number;
+  errorCount: number;
+  largeBatchThreshold?: number;
+}): string | null {
+  const threshold = params.largeBatchThreshold ?? 10;
+  if (params.faceCount > 0) return null;
+  if (params.errorCount > 0 && (params.decodedCount > 0 || params.errorCount >= 3)) {
+    return `Face detection failed across ${params.errorCount} item(s) with 0 faces found (v${APP_VERSION}). Nothing was cached or saved as a completed run — please retry.`;
+  }
+  if (params.decodedCount >= threshold) {
+    return `Zero faces were detected across all ${params.decodedCount} decoded photo(s) (v${APP_VERSION}). To avoid saving a broken run or poisoning the cache, this batch was NOT cached or saved. Click Retry to rescan fresh.`;
+  }
+  return null;
+}
 
 /**
  * Shared cache key used by BOTH Sort and Find People so nothing is ever scanned twice.
  */
-export const FACE_CACHE_VERSION = 'v5';
+export const FACE_CACHE_VERSION = 'v6';
 
 export function sharedFaceCacheKey(
   sha256: string,
@@ -79,6 +101,9 @@ export function getCandidateCacheKeys(
   }
   // Legacy keys for non-empty valid face entries only (zero-face legacy entries are ALWAYS rejected).
   for (const s of sizes) {
+    keys.push(`${sha256}:${s}:${recModel}:${mode}:v5`);
+  }
+  for (const s of sizes) {
     keys.push(`${sha256}:${s}:${recModel}:${mode}:v4`);
   }
   keys.push(`${sha256}:${inputSize}:${recModel}:${mode}:cpu3`);
@@ -89,7 +114,7 @@ export function getCandidateCacheKeys(
 /**
  * Decides whether a cached face entry is safe to reuse.
  * - Non-empty valid entries can be reused from exact, higher-res, crowd, or legacy keys.
- * - Empty ([]) entries are ONLY trusted when they came from :v5 with zeroFaceVerified === true
+ * - Empty ([]) entries are ONLY trusted when they came from :v6 with zeroFaceVerified === true
  *   (padded close-up, 90°/270° retries, and crowd tile pass all ran without error and found 0 faces).
  */
 export function shouldTrustCachedFaceEntry(
@@ -2080,6 +2105,7 @@ export async function runBrowserFaceSort(
           items: [...storedItems],
           thumbnails: [...thumbnails],
           runStatus: 'cancelled',
+          appVersion: APP_VERSION,
         });
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new Event('facenest:history-changed'));
@@ -2109,9 +2135,31 @@ export async function runBrowserFaceSort(
   const providerLabel = `${baseProviderLabel}${recModel === 'r50' ? ' · ResNet-50' : ''} · ${activeWorkerCount}w×${activeNumThreads}t (${activeTotalThreads}t)${
     gpuRecoveredCount > 0 ? ` · ${gpuRecoveredCount} redone on CPU` : ''
   }`;
+  const decodedCount = Math.max(0, items.length - unreadableFiles.length);
+  const silentFailureMsg = detectSilentTotalFailure({
+    decodedCount,
+    faceCount: allFaces.length,
+    errorCount: unreadableFiles.length,
+  });
+  if (silentFailureMsg) {
+    options.onProgress({
+      status: 'error',
+      provider: activeProvider,
+      done: doneCount,
+      total: items.length,
+      percent: items.length ? (doneCount / items.length) * 100 : 0,
+      imagesPerSec: currentIps(),
+      elapsedSeconds,
+      etaSeconds: null,
+      cacheHits,
+      currentName: '',
+      message: silentFailureMsg,
+      ...runtimeMeta(),
+    });
+    throw new Error(silentFailureMsg);
+  }
   // Commit face cache writes only when the run actually found faces on a decoded batch
   // (prevents a broken/zero-face run from poisoning the reusable cache).
-  const decodedCount = Math.max(0, items.length - unreadableFiles.length);
   if (!options.ignoreCache && (allFaces.length > 0 || decodedCount === 0)) {
     for (const rec of pendingCacheWrites) {
       void setCachedFaces(rec).catch(() => {});
@@ -2177,6 +2225,7 @@ export async function runBrowserFaceSort(
     thumbnails: finalThumbnails,
     personThumbs,
     runStatus: 'completed',
+    appVersion: APP_VERSION,
   };
 
   await saveBrowserRun(runRecord);

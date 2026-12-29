@@ -164,6 +164,93 @@ export function createZipBlob(entries: ZipEntry[]): Blob {
   return new Blob(allParts, { type: 'application/zip' });
 }
 
+export interface ZipSourceItem {
+  name: string;
+  sizeBytes: number;
+  readBytes: () => Promise<Uint8Array>;
+}
+
+export const DEFAULT_ZIP_PART_MAX_BYTES = 200 * 1024 * 1024;
+export const DEFAULT_ZIP_PART_MAX_FILES = 350;
+
+/**
+ * Pure planner that splits a list of ZIP source items into bounded parts
+ * so large exports never allocate one huge archive in browser memory.
+ */
+export function planZipParts<T extends { sizeBytes: number }>(
+  items: T[],
+  maxPartBytes = DEFAULT_ZIP_PART_MAX_BYTES,
+  maxPartFiles = DEFAULT_ZIP_PART_MAX_FILES
+): T[][] {
+  if (items.length === 0) return [];
+  const safeMaxBytes = Math.max(1, maxPartBytes);
+  const safeMaxFiles = Math.max(1, maxPartFiles);
+  const parts: T[][] = [];
+  let current: T[] = [];
+  let currentBytes = 0;
+
+  for (const item of items) {
+    const size = Math.max(0, item.sizeBytes || 0);
+    const exceedsBytes = current.length > 0 && currentBytes + size > safeMaxBytes;
+    const exceedsFiles = current.length >= safeMaxFiles;
+    if (exceedsBytes || exceedsFiles) {
+      parts.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += size;
+  }
+  if (current.length > 0) parts.push(current);
+  return parts;
+}
+
+/**
+ * Reads, packs, and triggers downloads one ZIP part at a time so previous
+ * part buffers can be garbage-collected before reading the next batch.
+ */
+export async function downloadZipInParts(
+  items: ZipSourceItem[],
+  baseFilename: string,
+  options?: {
+    maxPartBytes?: number;
+    maxPartFiles?: number;
+    onPart?: (partIndex: number, totalParts: number, fileCount: number) => void;
+  }
+): Promise<{ totalParts: number; totalFiles: number }> {
+  const parts = planZipParts(
+    items,
+    options?.maxPartBytes ?? DEFAULT_ZIP_PART_MAX_BYTES,
+    options?.maxPartFiles ?? DEFAULT_ZIP_PART_MAX_FILES
+  );
+  if (parts.length === 0) return { totalParts: 0, totalFiles: 0 };
+
+  const cleanBase = baseFilename.replace(/\.zip$/i, '');
+  let totalFiles = 0;
+
+  for (let p = 0; p < parts.length; p++) {
+    const batch = parts[p];
+    const entries: ZipEntry[] = [];
+    for (const item of batch) {
+      const data = await item.readBytes();
+      entries.push({ name: item.name, data });
+    }
+    const zipBlob = createZipBlob(entries);
+    const filename =
+      parts.length === 1
+        ? `${cleanBase}.zip`
+        : `${cleanBase}_part${p + 1}of${parts.length}.zip`;
+    triggerBlobDownload(zipBlob, filename);
+    totalFiles += entries.length;
+    options?.onPart?.(p + 1, parts.length, entries.length);
+    entries.length = 0;
+    if (p + 1 < parts.length) {
+      await new Promise((r) => window.setTimeout(r, 250));
+    }
+  }
+  return { totalParts: parts.length, totalFiles };
+}
+
 // ---------------------------------------------------------------------------
 // Browser-side SHA-256 duplicate finder
 // ---------------------------------------------------------------------------

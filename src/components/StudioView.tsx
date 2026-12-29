@@ -23,7 +23,9 @@ import {
 import {
   buildUnsupportedPasteNote,
   extractFilesFromClipboardEvent,
+  markPasteZoneActive,
   readFilesFromClipboardButton,
+  registerPasteZone,
 } from '../utils/clipboardUpload';
 import { backendApi, mediaDownloadUrl } from '../api/backendClient';
 import {
@@ -603,28 +605,109 @@ export function StudioView({
     if (files.length) void ingestImages(files);
   };
 
+  const handlePasteFiles = (pasted: File[]) => {
+    if (pasted.length === 0) return;
+    const isZip = (f: File) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip' || f.type === 'application/x-zip-compressed';
+    const mediaOrZip = pasted.filter((f) => isImageFile(f) || isZip(f));
+    const audioFiles = pasted.filter(isAudioFile);
+    if (mediaOrZip.length > 0) {
+      void ingestImages(mediaOrZip);
+      if (audioFiles.length > 0) {
+        void applyMusicFile(audioFiles[0], audioFiles[0].name, null);
+      }
+      setNotice(
+        `Pasted ${mediaOrZip.length} photo/ZIP file(s)${audioFiles.length > 0 ? ` and audio "${audioFiles[0].name}"` : ''} into Studio.`
+      );
+      return;
+    }
+    if (audioFiles.length > 0) {
+      void applyMusicFile(audioFiles[0], audioFiles[0].name, null);
+      setNotice(`Pasted audio: ${audioFiles[0].name}`);
+      return;
+    }
+    const video = pasted.find(isVideoFile);
+    if (video) {
+      void handleExtractAudioFromVideoFile(video);
+      return;
+    }
+    setNotice(buildUnsupportedPasteNote(['images', 'zips', 'audio', 'videos']));
+  };
+
   const handlePaste = (e: ClipboardEvent<HTMLDivElement>) => {
     const pasted = extractFilesFromClipboardEvent(e, 'pasted_studio');
     if (pasted.length === 0) return;
     e.preventDefault();
-    const images = pasted.filter(isImageFile);
-    if (images.length > 0) {
-      void ingestImages(images);
-      setNotice(`Pasted ${images.length} photo(s) into Studio.`);
-    } else {
-      setNotice(buildUnsupportedPasteNote(['images', 'zips']));
-    }
+    handlePasteFiles(pasted);
   };
 
   const handlePasteButton = async () => {
-    const res = await readFilesFromClipboardButton(['images', 'zips'], 'pasted_studio');
+    const res = await readFilesFromClipboardButton(['images', 'zips', 'audio'], 'pasted_studio', {
+      onFallbackPick: () => photosInputRef.current?.click(),
+    });
     if (res.files.length > 0) {
-      void ingestImages(res.files);
-      setNotice(res.notice ?? `Pasted ${res.files.length} photo(s) into Studio.`);
+      handlePasteFiles(res.files);
+      if (res.notice) setNotice(res.notice);
     } else if (res.notice) {
       setNotice(res.notice);
     }
   };
+
+  const handleExtractAudioFromVideoFile = async (videoFile: File) => {
+    if (!isVideoFile(videoFile)) {
+      setError('Please choose a video file (MP4, WebM, MOV) containing audio.');
+      return;
+    }
+    setError(null);
+    setLoadingAudio(true);
+    try {
+      const wavFile = await extractAudioFromVideoFile(videoFile);
+      await applyMusicFile(wavFile, `From video: ${videoFile.name}`, null);
+      setNotice(`Extracted audio from "${videoFile.name}" (${formatBytes(wavFile.size)}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not extract audio from video.');
+    } finally {
+      setLoadingAudio(false);
+    }
+  };
+
+  const pastePhotosRef = useRef(handlePasteFiles);
+  pastePhotosRef.current = handlePasteFiles;
+  const pasteMusicRef = useRef((files: File[]) => {
+    const audio = files.find(isAudioFile);
+    if (audio) {
+      void applyMusicFile(audio, audio.name, null);
+      setNotice(`Pasted audio: ${audio.name}`);
+      return;
+    }
+    const video = files.find(isVideoFile);
+    if (video) {
+      void handleExtractAudioFromVideoFile(video);
+      return;
+    }
+    pastePhotosRef.current(files);
+  });
+  pasteMusicRef.current = (files: File[]) => {
+    const audio = files.find(isAudioFile);
+    if (audio) {
+      void applyMusicFile(audio, audio.name, null);
+      setNotice(`Pasted audio: ${audio.name}`);
+      return;
+    }
+    const video = files.find(isVideoFile);
+    if (video) {
+      void handleExtractAudioFromVideoFile(video);
+      return;
+    }
+    pastePhotosRef.current(files);
+  };
+  useEffect(() => {
+    const offPhotos = registerPasteZone('studio', 'photos', (files) => pastePhotosRef.current(files), true);
+    const offMusic = registerPasteZone('studio', 'music', (files) => pasteMusicRef.current(files), false);
+    return () => {
+      offPhotos();
+      offMusic();
+    };
+  }, []);
 
   const handleMusicPicked = async (e: ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0] ?? null;
@@ -739,21 +822,7 @@ export function StudioView({
     const videoFile = e.target.files?.[0] ?? null;
     e.currentTarget.value = '';
     if (!videoFile) return;
-    if (!isVideoFile(videoFile)) {
-      setError('Please choose a video file (MP4, WebM, MOV) containing audio.');
-      return;
-    }
-    setError(null);
-    setLoadingAudio(true);
-    try {
-      const wavFile = await extractAudioFromVideoFile(videoFile);
-      await applyMusicFile(wavFile, `From video: ${videoFile.name}`, null);
-      setNotice(`Extracted audio from "${videoFile.name}" (${formatBytes(wavFile.size)}).`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not extract audio from video.');
-    } finally {
-      setLoadingAudio(false);
-    }
+    await handleExtractAudioFromVideoFile(videoFile);
   };
 
   const removeMusic = () => {
@@ -1122,6 +1191,9 @@ export function StudioView({
           {/* Source picker / Drop zone */}
           <div
             tabIndex={0}
+            onMouseEnter={() => markPasteZoneActive('studio', 'photos')}
+            onFocus={() => markPasteZoneActive('studio', 'photos')}
+            onClick={() => markPasteZoneActive('studio', 'photos')}
             onPaste={handlePaste}
             onDragOver={(e) => {
               e.preventDefault();
@@ -1181,7 +1253,7 @@ export function StudioView({
               )}
             </div>
             <p className="text-[11px] text-[var(--fn-muted)]">
-              {buildUnsupportedPasteNote(['images', 'zips'])}
+              {buildUnsupportedPasteNote(['images', 'zips', 'audio'])}
             </p>
 
             {available.length > 0 && (
@@ -1551,7 +1623,12 @@ export function StudioView({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div
+              className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+              onMouseEnter={() => markPasteZoneActive('studio', 'music')}
+              onFocus={() => markPasteZoneActive('studio', 'music')}
+              onClick={() => markPasteZoneActive('studio', 'music')}
+            >
               <button
                 type="button"
                 disabled={loadingAudio}
@@ -1567,6 +1644,21 @@ export function StudioView({
                 className="py-2 px-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Film className="w-3.5 h-3.5" /> From my video
+              </button>
+              <button
+                type="button"
+                disabled={loadingAudio}
+                onClick={async () => {
+                  markPasteZoneActive('studio', 'music');
+                  const res = await readFilesFromClipboardButton(['audio', 'videos'], 'pasted_audio', {
+                    onFallbackPick: () => musicInputRef.current?.click(),
+                  });
+                  if (res.files.length > 0) pasteMusicRef.current(res.files);
+                  else if (res.notice) setNotice(res.notice);
+                }}
+                className="sm:col-span-2 py-1.5 px-2.5 border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-[11px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <ClipboardPaste className="w-3.5 h-3.5" /> Paste audio or video
               </button>
             </div>
 
