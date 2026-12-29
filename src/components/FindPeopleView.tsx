@@ -29,8 +29,10 @@ import { sanitizeFolderName } from '../engine/facenestEngine';
 import {
   analyzeBlobWithSlot,
   ensureFindPeopleWorkerPool,
+  requestScreenWakeLock,
   type SpeedProfile,
 } from '../utils/browserFaceClient';
+import type { StoredBrowserRun } from '../utils/facenestDb';
 import {
   createZipBlob,
   formatBytes,
@@ -106,6 +108,8 @@ interface FindPeopleViewProps {
   reopenEntry?: MediaHistoryRecord | null;
   onReopenConsumed?: () => void;
   onSavedToHistory?: () => void;
+  activeSortRun?: StoredBrowserRun | null;
+  onOpenSortCluster?: (clusterId: string) => void;
 }
 
 interface QueuedSearchFile {
@@ -267,6 +271,8 @@ export function FindPeopleView({
   reopenEntry = null,
   onReopenConsumed,
   onSavedToHistory,
+  activeSortRun = null,
+  onOpenSortCluster,
 }: FindPeopleViewProps = {}) {
   const [people, setPeople] = useState<FindPerson[]>(() => loadSavedFindPeople());
   const [newPersonName, setNewPersonName] = useState('');
@@ -318,6 +324,7 @@ export function FindPeopleView({
   const [isApplyingAction, setIsApplyingAction] = useState(false);
   const isApplyingActionRef = useRef(false);
   const [visibleLimitByBucket, setVisibleLimitByBucket] = useState<Record<string, number>>({});
+  const [confirmedSinceRecheck, setConfirmedSinceRecheck] = useState(0);
   const [pendingRejectReason, setPendingRejectReason] = useState<FindMatchEntry | null>(null);
   const [sourcePreviewUrls, setSourcePreviewUrls] = useState<Map<string, string>>(
     () => new Map()
@@ -1299,6 +1306,7 @@ export function FindPeopleView({
     setFrozenMatches([]);
     setRecheckPlan(null);
     setVisibleLimitByBucket({});
+    setConfirmedSinceRecheck(0);
     setMatchOverrides(new Map());
     setLastBulkFeedbackUndo(null);
     setPickingGroupId(null);
@@ -1332,6 +1340,7 @@ export function FindPeopleView({
     livePreviewAtRef.current = 0;
     liveFlushAtRef.current = 0;
     resetPreviousScanPreviews();
+    const releaseWakeLock = requestScreenWakeLock();
 
     const startMs = performance.now();
     const collectedSources: ScannedSourceRecord[] = [];
@@ -1984,6 +1993,7 @@ export function FindPeopleView({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Find People scan failed.');
     } finally {
+      releaseWakeLock();
       clearLivePreview();
       pauseScanRef.current = false;
       setIsPaused(false);
@@ -2136,9 +2146,12 @@ export function FindPeopleView({
       });
 
       setPendingRejectReason(decision === 'rejected' ? match : null);
+      if (decision === 'confirmed') {
+        setConfirmedSinceRecheck((c) => c + 1);
+      }
       setNotice(
         decision === 'confirmed'
-          ? 'Confirmed 1 match. Other matches were not changed — feedback applies to future scans or when you click "Re-check matches".'
+          ? 'Confirmed 1 match. Use "Search again with confirmed" below to find more photos (weak matches are never auto-added).'
           : 'Rejected 1 match. Other matches were not changed — it will not return for this person on re-checks.'
       );
     });
@@ -2301,6 +2314,7 @@ export function FindPeopleView({
       setFrozenMatches(nextMatches);
       setStrictnessAtFreeze(confidentThreshold);
       setRecheckPlan(null);
+      setConfirmedSinceRecheck(0);
 
       const nextHistory = buildHistoryRecordFromMatches(
         lastHistoryEntry,
@@ -3556,6 +3570,30 @@ export function FindPeopleView({
               <p className="text-[11px] text-[var(--fn-muted)]">
                 Global Confirm all / Reject all buttons ignore the active tab filter and include matches not yet loaded on screen.
               </p>
+              {confirmedSinceRecheck > 0 && !recheckPlan && (
+                <div className="mt-2 p-2.5 border border-[var(--fn-accent)] bg-[var(--fn-surface)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--fn-ink)]">
+                    You confirmed <strong>{confirmedSinceRecheck}</strong> new match{confirmedSinceRecheck === 1 ? '' : 'es'}. Search again using them to catch more photos across ages or lighting?
+                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isApplyingAction || isScanning}
+                      onClick={handlePreviewRecheck}
+                      className="px-3 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium cursor-pointer disabled:opacity-40"
+                    >
+                      Search again with confirmed
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmedSinceRecheck(0)}
+                      className="px-2 py-1.5 text-[11px] text-[var(--fn-muted)] hover:text-[var(--fn-ink)] cursor-pointer"
+                    >
+                      Not now
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -4191,7 +4229,7 @@ export function FindPeopleView({
                         {shown.map(renderMatchCard)}
                       </div>
                       {hiddenCount > 0 && (
-                        <div className="flex justify-center pt-1">
+                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                           <button
                             type="button"
                             onClick={() =>
@@ -4204,16 +4242,50 @@ export function FindPeopleView({
                           >
                             Show more ({hiddenCount} remaining)
                           </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setVisibleLimitByBucket((prev) => ({
+                                ...prev,
+                                [bucketKey]: list.length,
+                              }))
+                            }
+                            className="px-4 py-1.5 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium cursor-pointer tabular-nums"
+                          >
+                            Show all ({list.length})
+                          </button>
                         </div>
                       )}
                     </div>
                   );
                 };
 
+                const matchedSortCluster = (() => {
+                  if (!activeSortRun || !onOpenSortCluster) return null;
+                  const targetName = person.name.trim().toLowerCase();
+                  if (!targetName) return null;
+                  return (
+                    activeSortRun.result.clusters.find(
+                      (c) => c.name.trim().toLowerCase() === targetName
+                    ) ?? null
+                  );
+                })();
+
                 return (
                   <div key={person.id} className="fn-card p-5 space-y-4">
                     <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--fn-border)] pb-3">
-                      <h3 className="fn-serif text-2xl font-medium">{person.name}</h3>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <h3 className="fn-serif text-2xl font-medium">{person.name}</h3>
+                        {matchedSortCluster && onOpenSortCluster && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenSortCluster(matchedSortCluster.cluster_id)}
+                            className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[11px] font-medium cursor-pointer tabular-nums"
+                          >
+                            Open in Sort ({matchedSortCluster.photo_paths?.length ?? matchedSortCluster.face_ids.length} photos)
+                          </button>
+                        )}
+                      </div>
                       <span className="text-xs text-[var(--fn-muted)] tabular-nums">
                         Pending: {buckets.surePending.length + buckets.maybePending.length} ({buckets.surePending.length} sure · {buckets.maybePending.length} maybe) · Confirmed: {buckets.confirmed.length} · Rejected: {buckets.rejected.length}
                       </span>

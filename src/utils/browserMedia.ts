@@ -615,6 +615,8 @@ export async function streamBrowserVideoFrames(
 
     const totalExpected = (options.startIndexOffset ?? 0) + timestamps.length;
     let cancelled = false;
+    let skippedSeeks = 0;
+    let firstSeekError: Error | null = null;
     for (let i = 0; i < timestamps.length; i++) {
       if (options.shouldCancel?.()) {
         cancelled = true;
@@ -626,25 +628,63 @@ export async function streamBrowserVideoFrames(
         break;
       }
       const t = timestamps[i];
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const finishSeek = (fn: () => void) => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(seekTimer);
-          video.removeEventListener('seeked', onSeeked);
-          video.removeEventListener('error', onError);
-          fn();
-        };
-        const seekTimer = window.setTimeout(() => {
-          finishSeek(() => reject(new Error(`Timed out seeking to ${t.toFixed(2)}s on this device.`)));
-        }, 8_000);
-        const onSeeked = () => finishSeek(resolve);
-        const onError = () => finishSeek(() => reject(new Error(`Failed to read frame at ${t.toFixed(2)}s.`)));
-        video.addEventListener('seeked', onSeeked);
-        video.addEventListener('error', onError);
-        video.currentTime = Math.min(t, Math.max(0, duration - 0.001));
-      });
+      const targetT = Math.min(t, Math.max(0, duration - 0.001));
+      try {
+        await new Promise<void>((resolve, reject) => {
+          // Some browsers never fire 'seeked' when assigning the same currentTime (e.g. t = 0 on frame 1).
+          if (Math.abs(video.currentTime - targetT) < 0.004 && video.readyState >= 2) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const finishSeek = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(seekTimer);
+            video.removeEventListener('seeked', onSeeked);
+            video.removeEventListener('loadeddata', onReady);
+            video.removeEventListener('canplay', onReady);
+            video.removeEventListener('error', onError);
+            fn();
+          };
+          const seekTimer = window.setTimeout(() => {
+            if (video.readyState >= 2) {
+              finishSeek(resolve);
+              return;
+            }
+            finishSeek(() => reject(new Error(`Timed out seeking to ${t.toFixed(2)}s on this device.`)));
+          }, 8_000);
+          let sought = false;
+          const onSeeked = () => {
+            sought = true;
+            if (video.readyState >= 2) {
+              finishSeek(resolve);
+            }
+          };
+          const onReady = () => {
+            if (sought || Math.abs(video.currentTime - targetT) < 0.02) {
+              finishSeek(resolve);
+            }
+          };
+          const onError = () => finishSeek(() => reject(new Error(`Failed to read frame at ${t.toFixed(2)}s.`)));
+          video.addEventListener('seeked', onSeeked);
+          video.addEventListener('loadeddata', onReady);
+          video.addEventListener('canplay', onReady);
+          video.addEventListener('error', onError);
+          try {
+            video.currentTime = targetT;
+          } catch (seekErr) {
+            finishSeek(() => reject(seekErr instanceof Error ? seekErr : new Error('Seek failed.')));
+          }
+        });
+      } catch (frameErr) {
+        skippedSeeks += 1;
+        if (!firstSeekError) {
+          firstSeekError = frameErr instanceof Error ? frameErr : new Error('Failed to seek frame.');
+        }
+        // Only abort if the entire video fails to yield any readable frames.
+        continue;
+      }
 
       const blob = await grabBlob();
       if (blob) {
@@ -661,6 +701,10 @@ export async function streamBrowserVideoFrames(
           totalExpected
         );
       }
+    }
+
+    if (!cancelled && count === (options.startIndexOffset ?? 0) && skippedSeeks > 0 && firstSeekError) {
+      throw firstSeekError;
     }
 
     return { extractedCount: count, durationSeconds: duration, cancelled };

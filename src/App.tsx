@@ -103,6 +103,7 @@ export default function App() {
   const [reopenVideoEntry, setReopenVideoEntry] = useState<MediaHistoryRecord | null>(null);
   const [reopenStudioEntry, setReopenStudioEntry] = useState<MediaHistoryRecord | null>(null);
   const [reopenFindEntry, setReopenFindEntry] = useState<MediaHistoryRecord | null>(null);
+  const [focusClusterRequest, setFocusClusterRequest] = useState<{ clusterId: string; nonce: number } | null>(null);
   const [historyRefreshToken, setHistoryRefreshToken] = useState(0);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [pullDistance, setPullDistance] = useState(0);
@@ -405,6 +406,8 @@ export default function App() {
             }}
             onClearActiveRun={clearActiveRunState}
             onRefreshHealth={refreshHealth}
+            focusClusterRequest={focusClusterRequest}
+            onFocusClusterConsumed={() => setFocusClusterRequest(null)}
           />
         </div>
 
@@ -413,6 +416,11 @@ export default function App() {
             reopenEntry={reopenFindEntry}
             onReopenConsumed={() => setReopenFindEntry(null)}
             onSavedToHistory={bumpHistory}
+            activeSortRun={activeBrowserRun}
+            onOpenSortCluster={(clusterId) => {
+              setFocusClusterRequest({ clusterId, nonce: Date.now() });
+              setActiveTab('sort');
+            }}
           />
         </div>
 

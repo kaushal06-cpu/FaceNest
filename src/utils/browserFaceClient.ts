@@ -1227,6 +1227,96 @@ export async function ensureFindPeopleWorkerPool(
 }
 
 /**
+ * Requests a Screen Wake Lock during long on-device scans so phones don't
+ * kill/throttle the tab mid-batch. Safe no-op when unsupported.
+ */
+export function requestScreenWakeLock(): () => void {
+  let released = false;
+  let sentinel: { release: () => Promise<void> } | null = null;
+  const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & {
+    wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+  }) : undefined;
+  if (nav?.wakeLock?.request) {
+    nav.wakeLock
+      .request('screen')
+      .then((s) => {
+        if (released) {
+          void s.release().catch(() => {});
+        } else {
+          sentinel = s;
+        }
+      })
+      .catch(() => {
+        // Wake lock denied or unsupported (e.g. battery saver mode).
+      });
+  }
+  return () => {
+    released = true;
+    if (sentinel) {
+      const s = sentinel;
+      sentinel = null;
+      void s.release().catch(() => {});
+    }
+  };
+}
+
+function sendAnalyzeWithTimeout(
+  slot: WorkerSlot,
+  payload: Record<string, unknown>,
+  transfer: Transferable[],
+  timeoutMs: number
+): Promise<{
+  provider: 'WebGPU' | 'WASM';
+  faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
+  elapsedMs: number;
+  gpuStatus: GpuStatus;
+  gpuReason: string | null;
+  gpuRecovered: boolean;
+  numThreads: number;
+  crossOriginIsolated: boolean;
+  zeroFaceVerified?: boolean;
+}> {
+  const id = String(payload.id);
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      const pending = slot.pending.get(id);
+      if (!pending) return;
+      slot.pending.delete(id);
+      // Respawn the stuck worker so subsequent photos can keep progressing instead of freezing the whole batch.
+      try {
+        slot.worker.terminate();
+      } catch {
+        // ignore
+      }
+      const replacement = createWorkerSlot();
+      slot.worker = replacement.worker;
+      slot.provider = null;
+      slot.recModel = null;
+      slot.speedProfile = null;
+      slot.preferWebGpu = null;
+      const err = new Error(`Timed out analyzing photo after ${Math.round(timeoutMs / 1000)}s.`);
+      for (const [k, other] of slot.pending.entries()) {
+        slot.pending.delete(k);
+        other.reject(err);
+      }
+      reject(err);
+    }, timeoutMs);
+
+    slot.pending.set(id, {
+      resolve: (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      reject: (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    });
+    slot.worker.postMessage(payload, transfer);
+  });
+}
+
+/**
  * Analyzes a single image/page/frame blob using an assigned worker slot.
  * When `crowdMode` is true, scans big images in overlapping tiles to detect
  * small faces in large crowds (100+ faces). Never alters normal sorting.
@@ -1285,37 +1375,27 @@ export async function analyzeBlobWithSlot(
 
   const decoded = await decodeBlobToRgba(blob, maxDecodeSide, options.name);
   const id = `fp_${++reqSeq}`;
-  const res = await new Promise<{
-    provider: 'WebGPU' | 'WASM';
-    faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
-    elapsedMs: number;
-    gpuStatus: GpuStatus;
-    gpuReason: string | null;
-    gpuRecovered: boolean;
-    numThreads: number;
-    crossOriginIsolated: boolean;
-    zeroFaceVerified?: boolean;
-  }>((resolve, reject) => {
-    slot.pending.set(id, { resolve, reject });
-    slot.worker.postMessage(
-      {
-        type: 'analyze',
-        id,
-        rgba: decoded.rgba,
-        width: decoded.width,
-        height: decoded.height,
-        inputSize,
-        retryCloseup: options.retryCloseup !== false,
-        crowdMode: Boolean(options.crowdMode),
-        detScoreThreshold,
-        recModel,
-        preferWebGpu: false,
-        speedProfile: options.speedProfile ?? 'responsive',
-        threadsPerWorker: options.threadsPerWorker ?? slot.threadsPerWorker,
-      },
-      [decoded.rgba]
-    );
-  });
+  const timeoutMs = options.crowdMode ? 90_000 : 45_000;
+  const res = await sendAnalyzeWithTimeout(
+    slot,
+    {
+      type: 'analyze',
+      id,
+      rgba: decoded.rgba,
+      width: decoded.width,
+      height: decoded.height,
+      inputSize,
+      retryCloseup: options.retryCloseup !== false,
+      crowdMode: Boolean(options.crowdMode),
+      detScoreThreshold,
+      recModel,
+      preferWebGpu: false,
+      speedProfile: options.speedProfile ?? 'responsive',
+      threadsPerWorker: options.threadsPerWorker ?? slot.threadsPerWorker,
+    },
+    [decoded.rgba],
+    timeoutMs
+  );
 
   const normalizedFaces = hydrateNormalizedBoxes(res.faces, decoded.width, decoded.height);
   const safeToCache =
@@ -1790,14 +1870,16 @@ export async function runBrowserFaceSort(
     }
   };
 
+  const checkpointEvery = Math.max(4, Math.min(20, Math.floor(items.length / 25)));
+  const checkpointIntervalMs = items.length >= 120 ? 4500 : 2000;
   const flushCheckpoint = async (force = false) => {
     if (!options.onCheckpoint) return;
     const now = performance.now();
     const shouldWrite =
       force ||
       doneCount >= items.length ||
-      doneCount - lastCheckpointCount >= 4 ||
-      now - lastCheckpointMs >= 1500;
+      doneCount - lastCheckpointCount >= checkpointEvery ||
+      now - lastCheckpointMs >= checkpointIntervalMs;
     if (!shouldWrite) return;
     lastCheckpointMs = now;
     lastCheckpointCount = doneCount;
@@ -1860,37 +1942,26 @@ export async function runBrowserFaceSort(
         decodedW = decoded.width;
         decodedH = decoded.height;
         const reqId = `job_${++reqSeq}`;
-        const workerRes = await new Promise<{
-          provider: 'WebGPU' | 'WASM';
-          faces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
-          elapsedMs: number;
-          gpuStatus: GpuStatus;
-          gpuReason: string | null;
-          gpuRecovered: boolean;
-          numThreads: number;
-          crossOriginIsolated: boolean;
-          zeroFaceVerified?: boolean;
-        }>((resolve, reject) => {
-          slot.pending.set(reqId, { resolve, reject });
-          slot.worker.postMessage(
-            {
-              type: 'analyze',
-              id: reqId,
-              rgba: decoded.rgba,
-              width: decoded.width,
-              height: decoded.height,
-              inputSize,
-              retryCloseup: options.retryCloseup,
-              crowdMode: options.crowdMode,
-              detScoreThreshold,
-              recModel,
-              preferWebGpu,
-              speedProfile,
-              threadsPerWorker: slot.threadsPerWorker,
-            },
-            [decoded.rgba]
-          );
-        });
+        const workerRes = await sendAnalyzeWithTimeout(
+          slot,
+          {
+            type: 'analyze',
+            id: reqId,
+            rgba: decoded.rgba,
+            width: decoded.width,
+            height: decoded.height,
+            inputSize,
+            retryCloseup: options.retryCloseup,
+            crowdMode: options.crowdMode,
+            detScoreThreshold,
+            recModel,
+            preferWebGpu,
+            speedProfile,
+            threadsPerWorker: slot.threadsPerWorker,
+          },
+          [decoded.rgba],
+          options.crowdMode ? 90_000 : 45_000
+        );
         activeProvider = workerRes.provider;
         activeGpuStatus = workerRes.gpuStatus;
         activeGpuReason = workerRes.gpuReason;

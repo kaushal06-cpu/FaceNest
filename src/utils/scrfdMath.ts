@@ -48,13 +48,67 @@ function iou(a: [number, number, number, number], b: [number, number, number, nu
   return inter / Math.max(1e-6, areaA + areaB - inter);
 }
 
+function intersectionOverSmaller(
+  a: [number, number, number, number],
+  b: [number, number, number, number]
+): number {
+  const x1 = Math.max(a[0], b[0]);
+  const y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[2], b[2]);
+  const y2 = Math.min(a[3], b[3]);
+  const w = Math.max(0, x2 - x1);
+  const h = Math.max(0, y2 - y1);
+  const inter = w * h;
+  if (inter <= 0) return 0;
+  const areaA = Math.max(0, a[2] - a[0]) * Math.max(0, a[3] - a[1]);
+  const areaB = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+  const minArea = Math.min(areaA, areaB);
+  return minArea > 1e-6 ? inter / minArea : 0;
+}
+
+/**
+ * Checks whether two detections describe the same face even when box IoU falls
+ * below 0.4 (e.g., nested close-up face boxes or slightly shifted multi-scale passes).
+ * Deliberately requires strong containment or near-identical eye-midpoint + nose
+ * coordinates so adjacent real faces in crowds are never merged.
+ */
+function isDuplicateFaceDetection(a: ScrfdDetection, b: ScrfdDetection, iouThreshold: number): boolean {
+  if (iou(a.bbox, b.bbox) > iouThreshold) return true;
+
+  // Nested sub-box duplicate (common on tight single-child close-ups).
+  const ioMin = intersectionOverSmaller(a.bbox, b.bbox);
+  if (ioMin >= 0.78) return true;
+
+  // Moderate containment paired with nearly identical facial landmarks.
+  if (
+    ioMin >= 0.55 &&
+    a.landmarks5.length >= 3 &&
+    b.landmarks5.length >= 3
+  ) {
+    const minSideA = Math.min(Math.max(1, a.bbox[2] - a.bbox[0]), Math.max(1, a.bbox[3] - a.bbox[1]));
+    const minSideB = Math.min(Math.max(1, b.bbox[2] - b.bbox[0]), Math.max(1, b.bbox[3] - b.bbox[1]));
+    const refSide = Math.min(minSideA, minSideB);
+    const eyeMidAx = (a.landmarks5[0][0] + a.landmarks5[1][0]) * 0.5;
+    const eyeMidAy = (a.landmarks5[0][1] + a.landmarks5[1][1]) * 0.5;
+    const eyeMidBx = (b.landmarks5[0][0] + b.landmarks5[1][0]) * 0.5;
+    const eyeMidBy = (b.landmarks5[0][1] + b.landmarks5[1][1]) * 0.5;
+    const eyeShift = Math.hypot(eyeMidAx - eyeMidBx, eyeMidAy - eyeMidBy) / refSide;
+    const noseShift =
+      Math.hypot(a.landmarks5[2][0] - b.landmarks5[2][0], a.landmarks5[2][1] - b.landmarks5[2][1]) /
+      refSide;
+    if (eyeShift <= 0.28 && noseShift <= 0.30) return true;
+  }
+
+  return false;
+}
+
 export function nmsDetections(dets: ScrfdDetection[], iouThreshold = 0.4): ScrfdDetection[] {
   const sorted = [...dets].sort((a, b) => b.score - a.score);
   const keep: ScrfdDetection[] = [];
   for (const det of sorted) {
     let suppressed = false;
     for (const kept of keep) {
-      if (iou(det.bbox, kept.bbox) > iouThreshold) {
+      if (isDuplicateFaceDetection(det, kept, iouThreshold)) {
         suppressed = true;
         break;
       }
@@ -620,11 +674,19 @@ export interface PersonRankedShots {
   shots: BrowserBestShot[];
 }
 
+/**
+ * Scores a single face shot on real measured quality signals:
+ * - When `lightScore` is provided: 0.34 sharpness + 0.18 openEyes + 0.20 pose + 0.12 framing + 0.06 smile + 0.10 light.
+ * - When `lightScore` is omitted (not yet measured): light is NOT treated as a fake 0.65 constant;
+ *   weights are normalized over real measured factors (0.38 sharpness + 0.20 openEyes + 0.22 pose + 0.14 framing + 0.06 smile).
+ * Very blurry faces (blur_score < 55) are penalized so a blurry huge grin never beats a sharp clear portrait.
+ */
 export function scoreFaceShotFactors(
   f: EngineFaceObservation,
   lightScore?: number
 ): ShotQualityBreakdown {
-  const sharpness = Math.max(0, Math.min(1, f.blur_score / 220));
+  const rawSharpness = Math.max(0, Math.min(1, f.blur_score / 220));
+  const sharpness = f.blur_score < 55 ? rawSharpness * 0.6 : rawSharpness;
   // Open-eyes proxy from eye detection confidence + horizontal eye alignment stability
   let openEyes = Math.max(0, Math.min(1, f.det_score));
   let smile = 0.5;
@@ -646,15 +708,13 @@ export function scoreFaceShotFactors(
       const rollSin = Math.abs(eyeDy) / eyeDist;
       pose = Math.max(0, Math.min(1, 1 - yawOffset * 1.4 - rollSin * 0.9));
       // Open-eyes cue rewards clear frontal eyes
-      openEyes = Math.max(0, Math.min(1, f.det_score * (0.75 + 0.25 * pose)));
+      openEyes = Math.max(0, Math.min(1, f.det_score * (0.72 + 0.28 * pose)));
     }
   }
-  const light =
-    typeof lightScore === 'number' && Number.isFinite(lightScore)
-      ? Math.max(0, Math.min(1, lightScore))
-      : 0.65;
+  const hasLight = typeof lightScore === 'number' && Number.isFinite(lightScore);
+  const light = hasLight ? Math.max(0, Math.min(1, lightScore)) : 0;
   // Framing: face size + distance from image center (when bbox_norm is present)
-  const sizeNorm = Math.max(0, Math.min(1, f.face_size_px / 220));
+  const sizeNorm = Math.max(0, Math.min(1, f.face_size_px / 200));
   let centerNorm = 0.65;
   if (f.bbox_norm && f.bbox_norm.length === 4) {
     const cx = (f.bbox_norm[0] + f.bbox_norm[2]) / 2;
@@ -663,19 +723,24 @@ export function scoreFaceShotFactors(
     centerNorm = Math.max(0, Math.min(1, 1 - dist * 1.3));
   }
   const framing = 0.65 * sizeNorm + 0.35 * centerNorm;
-  const total =
-    0.26 * sharpness +
-    0.16 * openEyes +
-    0.14 * smile +
-    0.18 * pose +
-    0.10 * light +
-    0.16 * framing;
+  const total = hasLight
+    ? 0.34 * sharpness +
+      0.18 * openEyes +
+      0.06 * smile +
+      0.20 * pose +
+      0.10 * light +
+      0.12 * framing
+    : 0.38 * sharpness +
+      0.20 * openEyes +
+      0.06 * smile +
+      0.22 * pose +
+      0.14 * framing;
   return {
     sharpness: Number(sharpness.toFixed(3)),
     openEyes: Number(openEyes.toFixed(3)),
     smile: Number(smile.toFixed(3)),
     pose: Number(pose.toFixed(3)),
-    light: Number(light.toFixed(3)),
+    light: Number((hasLight ? light : 0).toFixed(3)),
     framing: Number(framing.toFixed(3)),
     total: Number(total.toFixed(3)),
   };
@@ -714,7 +779,17 @@ export function computeAllRankedShots(
         breakdown: bd,
       });
     }
-    shots.sort((a, b) => b.quality_score - a.quality_score);
+    shots.sort((a, b) => {
+      if (b.quality_score !== a.quality_score) return b.quality_score - a.quality_score;
+      const sa = a.breakdown?.sharpness ?? 0;
+      const sb = b.breakdown?.sharpness ?? 0;
+      if (sb !== sa) return sb - sa;
+      if (b.det_score !== a.det_score) return b.det_score - a.det_score;
+      const fa = a.breakdown?.framing ?? 0;
+      const fb = b.breakdown?.framing ?? 0;
+      if (fb !== fa) return fb - fa;
+      return a.photo_path.localeCompare(b.photo_path);
+    });
     if (shots.length > 0) {
       out.push({ cluster_id: cluster.cluster_id, name: cluster.name, shots });
     }
@@ -1543,3 +1618,98 @@ export function remapRotatedDetectionToOriginal(
     ),
   };
 }
+
+export interface PersonDateTimelineEntry {
+  clusterId: string;
+  name: string;
+  datedCount: number;
+  unknownDateCount: number;
+  buckets: Array<{ dateKey: string; year: string; photoIds: string[] }>;
+}
+
+/**
+ * Builds a chronological per-person timeline ordered oldest → newest using
+ * filename dates (e.g. IMG_20180512.jpg, 2024-06-15.jpg) or file.lastModified.
+ * Never invents or guesses biological ages when no date metadata exists.
+ */
+export function computePersonTimelineByDate(
+  items: Array<{ id: string; name: string; lastModified?: number }>,
+  result: EngineImportResult
+): PersonDateTimelineEntry[] {
+  const itemMeta = new Map<string, { name: string; lastModified?: number }>();
+  for (const it of items) itemMeta.set(it.id, { name: it.name, lastModified: it.lastModified });
+  const faceById = new Map<string, EngineFaceObservation>();
+  for (const f of result.all_faces ?? []) faceById.set(f.face_id, f);
+
+  return result.clusters.map((cluster) => {
+    const byDate = new Map<string, string[]>();
+    const seen = new Set<string>();
+    for (const fid of cluster.face_ids) {
+      const f = faceById.get(fid);
+      if (!f || seen.has(f.photo_path)) continue;
+      seen.add(f.photo_path);
+      const meta = itemMeta.get(f.photo_path);
+      const key = inferPhotoDateKey(meta?.name ?? f.photo_path, meta?.lastModified);
+      const list = byDate.get(key) ?? [];
+      list.push(f.photo_path);
+      byDate.set(key, list);
+    }
+    const buckets = Array.from(byDate.entries())
+      .sort((a, b) => {
+        if (a[0] === 'Unknown date') return 1;
+        if (b[0] === 'Unknown date') return -1;
+        return a[0].localeCompare(b[0]); // oldest -> newest
+      })
+      .map(([dateKey, photoIds]) => ({
+        dateKey,
+        year: dateKey === 'Unknown date' ? 'Unknown' : dateKey.slice(0, 4),
+        photoIds,
+      }));
+    const unknownDateCount = byDate.get('Unknown date')?.length ?? 0;
+    const datedCount = seen.size - unknownDateCount;
+    return {
+      clusterId: cluster.cluster_id,
+      name: cluster.name,
+      datedCount,
+      unknownDateCount,
+      buckets,
+    };
+  });
+}
+
+export interface ScanFileReport {
+  totalScanned: number;
+  withFacesCount: number;
+  noFaceCount: number;
+  failedCount: number;
+  skippedCount: number;
+  noFacePaths: string[];
+  failedFiles: Array<{ path: string; reason: string }>;
+  skippedFiles: Array<{ name: string; reason: string }>;
+}
+
+/**
+ * Produces an honest per-run report of scanned, with-faces, no-face, skipped, and failed files.
+ */
+export function buildScanFileReport(
+  result: EngineImportResult,
+  skippedFiles: Array<{ name: string; reason: string }> = []
+): ScanFileReport {
+  const withFacePhotos = new Set<string>();
+  for (const f of result.all_faces ?? []) {
+    if (f.photo_path) withFacePhotos.add(f.photo_path);
+  }
+  const noFacePaths = result.no_face_paths ?? [];
+  const failedFiles = result.unreadable_files ?? [];
+  return {
+    totalScanned: result.total_images_scanned,
+    withFacesCount: withFacePhotos.size,
+    noFaceCount: noFacePaths.length,
+    failedCount: failedFiles.length,
+    skippedCount: skippedFiles.length,
+    noFacePaths,
+    failedFiles,
+    skippedFiles,
+  };
+}
+

@@ -78,6 +78,7 @@ import {
 import { loadRoyaltyFreeTrackAsFile, ROYALTY_FREE_TRACKS } from '../data/royaltyFreeTracks';
 import { CUSTOM_AUDIO_CHANGED_EVENT } from '../utils/customAudioLibrary';
 import { listCustomAudioTracks, type CustomAudioTrackRecord } from '../utils/facenestDb';
+import { convertHeicBlobToJpeg, getUnpreviewableReason, isHeicFileOrName } from '../utils/previewUtils';
 import { CustomAudioLibraryPanel } from './CustomAudioLibraryPanel';
 import { FindBlurPanel } from './FindBlurPanel';
 
@@ -358,9 +359,29 @@ export function ExtrasView({
       setSelfiePreviewUrl(null);
       return;
     }
-    const url = URL.createObjectURL(selfieFile);
-    setSelfiePreviewUrl(url);
-    return () => URL.revokeObjectURL(url);
+    let cancelled = false;
+    let activeUrl: string | null = null;
+    const isHeic = isHeicFileOrName({ name: selfieFile.name, mimeType: selfieFile.type });
+    if (isHeic) {
+      // Try native preview first on Safari/iOS; otherwise convert HEIC -> JPEG so browsers show the selfie.
+      const nativeUrl = URL.createObjectURL(selfieFile);
+      activeUrl = nativeUrl;
+      setSelfiePreviewUrl(nativeUrl);
+      void convertHeicBlobToJpeg(selfieFile).then((jpegBlob) => {
+        if (cancelled || !jpegBlob) return;
+        const convertedUrl = URL.createObjectURL(jpegBlob);
+        URL.revokeObjectURL(nativeUrl);
+        activeUrl = convertedUrl;
+        setSelfiePreviewUrl(convertedUrl);
+      });
+    } else {
+      activeUrl = URL.createObjectURL(selfieFile);
+      setSelfiePreviewUrl(activeUrl);
+    }
+    return () => {
+      cancelled = true;
+      if (activeUrl) URL.revokeObjectURL(activeUrl);
+    };
   }, [selfieFile]);
 
   const dateTimelineBuckets: DateTimelineBucket[] = useMemo(() => {
@@ -1208,20 +1229,46 @@ export function ExtrasView({
             </button>
             {selfieFile && <span className="text-xs text-[var(--fn-muted)] truncate max-w-[200px]">{selfieFile.name}</span>}
           </div>
-          {selfiePreviewUrl && (
+          {selfieFile && (
             <div className="flex items-center gap-3 border border-[var(--fn-border)] bg-[var(--fn-surface)] p-2.5">
-              <img
-                src={selfiePreviewUrl}
-                alt={selfieFile?.name ?? 'Selected selfie preview'}
-                className="w-20 h-20 object-cover border border-[var(--fn-border)] bg-[var(--fn-card)] shrink-0"
-              />
+              {selfiePreviewUrl ? (
+                <img
+                  src={selfiePreviewUrl}
+                  alt={selfieFile.name || 'Selected selfie preview'}
+                  className="w-20 h-20 object-cover border border-[var(--fn-border)] bg-[var(--fn-card)] shrink-0"
+                  onError={() => {
+                    if (isHeicFileOrName({ name: selfieFile.name, mimeType: selfieFile.type })) {
+                      void convertHeicBlobToJpeg(selfieFile).then((jpegBlob) => {
+                        if (jpegBlob) {
+                          setSelfiePreviewUrl(URL.createObjectURL(jpegBlob));
+                        } else {
+                          setSelfiePreviewUrl(null);
+                          setNotice(getUnpreviewableReason(selfieFile.name, selfieFile.type, true));
+                        }
+                      });
+                    } else {
+                      setSelfiePreviewUrl(null);
+                      setNotice(`Could not show preview for "${selfieFile.name}". You can still press Search or pick a JPG/PNG copy.`);
+                    }
+                  }}
+                />
+              ) : (
+                <div className="w-20 h-20 border border-[var(--fn-border)] bg-[var(--fn-card)] shrink-0 flex items-center justify-center text-[10px] text-[var(--fn-muted)] text-center px-1">
+                  Preview unavailable
+                </div>
+              )}
               <div className="min-w-0 flex-1 space-y-1 text-xs">
-                <p className="font-medium truncate">{selfieFile?.name}</p>
-                <p className="text-[11px] text-[var(--fn-muted)]">Selfie preview ready — press Search to match.</p>
+                <p className="font-medium truncate">{selfieFile.name}</p>
+                <p className="text-[11px] text-[var(--fn-muted)]">
+                  {selfiePreviewUrl
+                    ? 'Selfie preview ready — press Search to match.'
+                    : 'Selected — press Search to match, or pick a JPG/PNG for preview.'}
+                </p>
                 <button
                   type="button"
                   onClick={() => {
                     setSelfieFile(null);
+                    setSelfiePreviewUrl(null);
                     setSelfieMatches([]);
                     setSelfieMatchedPeople([]);
                   }}

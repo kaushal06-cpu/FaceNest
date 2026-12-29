@@ -61,6 +61,7 @@ import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import {
   buildResultFromObservations,
   matchResumedItems,
+  requestScreenWakeLock,
   runBrowserFaceSort,
   type BrowserSortController,
   type BrowserSortInputItem,
@@ -97,7 +98,9 @@ import {
 import { renderPdfToPages } from '../utils/pdfRender';
 import { generateThumbnailInWorker } from '../utils/thumbWorkerClient';
 import {
+  buildScanFileReport,
   classifyUploadedFiles,
+  computePersonTimelineByDate,
   groupUnreadableFiles,
   hydrateClusterPhotoPaths,
   type UploadCategoryStats,
@@ -142,6 +145,8 @@ interface SortViewProps {
   onResultReady: (result: EngineImportResult, runId?: string, undoDepth?: number) => void;
   onClearActiveRun: () => void;
   onRefreshHealth: () => void;
+  focusClusterRequest?: { clusterId: string; nonce: number } | null;
+  onFocusClusterConsumed?: () => void;
 }
 
 async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
@@ -241,7 +246,13 @@ export function SortView({
   onResultReady,
   onClearActiveRun,
   onRefreshHealth,
+  focusClusterRequest = null,
+  onFocusClusterConsumed,
 }: SortViewProps) {
+  const autoResumePendingRef = useRef<SortCheckpointState | null>(null);
+  const [showScanReport, setShowScanReport] = useState(false);
+  const [showPersonTimeline, setShowPersonTimeline] = useState(false);
+  const [skippedInputFiles, setSkippedInputFiles] = useState<Array<{ name: string; reason: string }>>([]);
   const [sourceLabel, setSourceLabel] = useState<string | null>(null);
   const [pickedItems, setPickedItems] = useState<PickedSortItem[]>([]);
   const [uploadStats, setUploadStats] = useState<UploadCategoryStats | null>(null);
@@ -440,6 +451,13 @@ export function SortView({
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
+
+  // Jump straight to a cluster when linked from Find People.
+  useEffect(() => {
+    if (!focusClusterRequest) return;
+    setSelectedClusterId(focusClusterRequest.clusterId);
+    onFocusClusterConsumed?.();
+  }, [focusClusterRequest, onFocusClusterConsumed]);
 
   // Persist settings metadata only (never store original photo copies in drafts).
   useEffect(() => {
@@ -746,6 +764,30 @@ export function SortView({
     }
     setSourceLabel(label);
 
+    const nextSkipped: Array<{ name: string; reason: string }> = [];
+    for (const vf of stats.videos.files) {
+      nextSkipped.push({ name: vf.name, reason: 'Video file (use Video tab to extract frames).' });
+    }
+    for (const uf of stats.unsupported.files) {
+      nextSkipped.push({ name: uf.name, reason: 'Unsupported file format.' });
+    }
+    setSkippedInputFiles(nextSkipped);
+
+    const resumeCp = autoResumePendingRef.current;
+    autoResumePendingRef.current = null;
+    if (resumeCp) {
+      const matched = matchResumedItems(nextItems, resumeCp.completedIds, resumeCp.storedItems);
+      setNotice(
+        matched.matchedCompletedIds.size > 0
+          ? `Resuming sort — skipping ${matched.matchedCompletedIds.size} already finished item(s), scanning ${matched.pendingItems.length} remaining.`
+          : `Continuing sort with ${nextItems.length} selected item(s).`
+      );
+      window.setTimeout(() => {
+        void runSortWithOptionalResume(resumeCp, false, false, nextItems);
+      }, 40);
+      return;
+    }
+
     const resumeHint = savedDraft?.pendingJob
       ? (() => {
           const matched = matchResumedItems(
@@ -851,13 +893,14 @@ export function SortView({
   const runSortWithOptionalResume = async (
     checkpoint: SortCheckpointState | null,
     forceFreshEngine = false,
-    ignoreCache = false
+    ignoreCache = false,
+    overrideItems?: PickedSortItem[]
   ) => {
-    if (checkedItems.length === 0) {
+    const itemsToSort = overrideItems ?? checkedItems;
+    if (itemsToSort.length === 0) {
       if (checkpoint) {
-        setError(
-          `Your browser cleared the selected file handles on reload. Reselect the same folder, photos, or ZIP and FaceNest will skip all ${checkpoint.completedIds.length} finished item(s) automatically — or tap "Show finished results so far".`
-        );
+        autoResumePendingRef.current = checkpoint;
+        photosInputRef.current?.click();
       } else {
         setError('Choose photos, a folder, a PDF, or a ZIP first.');
       }
@@ -866,6 +909,7 @@ export function SortView({
     setError(null);
     setNotice(null);
     wasRunningRef.current = true;
+    const releaseWakeLock = requestScreenWakeLock();
 
     if (!checkpoint && useAccelerator && acceleratorReady) {
       try {
@@ -929,7 +973,7 @@ export function SortView({
       }
     }
 
-    const inputItems: BrowserSortInputItem[] = checkedItems.map((it) => ({
+    const inputItems: BrowserSortInputItem[] = itemsToSort.map((it) => ({
       id: it.id,
       name: it.name,
       relPath: it.relPath,
@@ -1024,6 +1068,8 @@ export function SortView({
           setSavedDraft({ ...refreshedDraft, pendingJob: refreshedCp.pendingJob });
         }
       }
+    } finally {
+      releaseWakeLock();
     }
   };
 
@@ -2027,16 +2073,16 @@ export function SortView({
         />
       )}
 
-      {/* Resume unfinished sort after reload */}
+      {/* Resume unfinished sort after reload (single clear step, phone-safe) */}
       {pendingJob && !isWorking && pendingJob.completedIds.length < pendingJob.total && (
-        <div className="fn-card p-4 border border-[var(--fn-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="fn-card p-4 border border-[var(--fn-accent)]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="text-xs space-y-0.5">
             <p className="font-medium text-sm">Unfinished sort saved</p>
             <p className="text-[var(--fn-muted)] tabular-nums">
               {pendingJob.completedIds.length} of {pendingJob.total} items finished before closing.{' '}
               {checkedItems.length === 0
-                ? 'Your browser lost access to the selected files after closing or reloading. Tap Reselect to pick them again, or tap Resume to check saved progress.'
-                : 'Tap Resume to continue where sorting stopped, or Reselect to change files.'}
+                ? 'Tap Continue to re-select your photos, PDF, or ZIP — sorting restarts automatically from where it stopped.'
+                : 'Tap Continue to finish the remaining items right away.'}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -2044,24 +2090,29 @@ export function SortView({
               type="button"
               onClick={() => {
                 if (checkedItems.length === 0) {
-                  setError(
-                    'Your browser lost access to the selected files after reloading. Tap "Reselect" to pick the same folder, photos, or ZIP — all finished items will be skipped automatically.'
-                  );
+                  autoResumePendingRef.current = pendingJob;
+                  photosInputRef.current?.click();
                   return;
                 }
                 void runSortWithOptionalResume(pendingJob);
               }}
               className="min-h-[44px] px-4 py-2 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Play className="w-3.5 h-3.5" /> Resume
+              <Play className="w-3.5 h-3.5" />
+              {checkedItems.length === 0 ? 'Continue — re-pick photos' : 'Continue sort'}
             </button>
-            <button
-              type="button"
-              onClick={() => folderInputRef.current?.click()}
-              className="min-h-[44px] px-4 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <FolderOpen className="w-3.5 h-3.5" /> Reselect
-            </button>
+            {checkedItems.length === 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  autoResumePendingRef.current = pendingJob;
+                  folderInputRef.current?.click();
+                }}
+                className="min-h-[44px] px-3 py-2 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5" /> Folder
+              </button>
+            )}
             {pendingJob.allFaces.length > 0 && (
               <button
                 type="button"
@@ -2074,6 +2125,7 @@ export function SortView({
             <button
               type="button"
               onClick={async () => {
+                autoResumePendingRef.current = null;
                 setSavedDraft(null);
                 await Promise.all([
                   deleteDraftRecord('sort_draft').catch(() => {}),
@@ -3063,6 +3115,99 @@ export function SortView({
                 {lastRunModeSummary ??
                   `Speed: ${fastMode ? 'Fast' : speedProfile} · Retry close-up: ${retryCloseup ? 'On' : 'Off'} · Crowd tiles: ${crowdMode ? 'On' : 'Off'} · Graphics: ${activeResult.provider || 'WASM'}`}
               </p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowScanReport((v) => !v)}
+                  className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[11px] font-medium cursor-pointer tabular-nums"
+                >
+                  {showScanReport ? 'Hide scan report' : `Scan report (${activeResult.total_images_scanned})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPersonTimeline((v) => !v)}
+                  className="px-2.5 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] bg-[var(--fn-surface)] text-[11px] font-medium cursor-pointer"
+                >
+                  {showPersonTimeline ? 'Hide timeline' : 'Timeline by date'}
+                </button>
+              </div>
+              {showScanReport && (() => {
+                const report = buildScanFileReport(activeResult, skippedInputFiles);
+                return (
+                  <div className="mt-2 p-3 border border-[var(--fn-border)] bg-[var(--fn-surface)] text-xs space-y-2 max-w-2xl">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-medium">
+                        File scan report — {report.totalScanned} scanned · {report.withFacesCount} with faces · {report.noFaceCount} no face · {report.skippedCount} skipped · {report.failedCount} failed
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerBlobDownload(
+                            new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }),
+                            `facenest_scan_report_${sanitizeFilename(activeResult.run_id ?? 'run')}.json`
+                          );
+                        }}
+                        className="px-2 py-1 border border-[var(--fn-border)] hover:border-[var(--fn-accent)] text-[11px] cursor-pointer"
+                      >
+                        Download JSON
+                      </button>
+                    </div>
+                    {report.failedFiles.length > 0 && (
+                      <div className="space-y-1">
+                        <p className="text-[11px] font-medium text-rose-600">Failed ({report.failedFiles.length})</p>
+                        <ul className="max-h-28 overflow-y-auto text-[11px] text-[var(--fn-muted)] space-y-0.5 list-disc list-inside">
+                          {report.failedFiles.slice(0, 50).map((f, idx) => (
+                            <li key={`${f.path}-${idx}`}>{f.path}: {f.reason}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {report.skippedFiles.length > 0 && (
+                      <div className="space-y-1">
+                        <p className="text-[11px] font-medium text-amber-700 dark:text-amber-400">Skipped ({report.skippedFiles.length})</p>
+                        <ul className="max-h-28 overflow-y-auto text-[11px] text-[var(--fn-muted)] space-y-0.5 list-disc list-inside">
+                          {report.skippedFiles.slice(0, 50).map((f, idx) => (
+                            <li key={`${f.name}-${idx}`}>{f.name}: {f.reason}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {report.failedFiles.length === 0 && report.skippedFiles.length === 0 && (
+                      <p className="text-[11px] text-[var(--fn-muted)]">No skipped or failed files in this run.</p>
+                    )}
+                  </div>
+                );
+              })()}
+              {showPersonTimeline && (() => {
+                const timelineItems = (activeBrowserRun?.items ?? []).map((it) => ({
+                  id: it.id,
+                  name: it.name,
+                }));
+                const entries = computePersonTimelineByDate(timelineItems, activeResult);
+                return (
+                  <div className="mt-2 p-3 border border-[var(--fn-border)] bg-[var(--fn-surface)] text-xs space-y-2 max-w-2xl">
+                    <p className="text-[11px] text-[var(--fn-muted)]">
+                      Ordered oldest to newest using photo filename dates (never guesses ages).
+                    </p>
+                    <div className="max-h-60 overflow-y-auto space-y-2">
+                      {entries.map((entry) => (
+                        <div key={entry.clusterId} className="border-b border-[var(--fn-border)] pb-2 last:border-b-0">
+                          <p className="font-medium">
+                            {entry.name} <span className="text-[11px] text-[var(--fn-muted)] font-normal tabular-nums">({entry.datedCount} dated{entry.unknownDateCount > 0 ? `, ${entry.unknownDateCount} undated` : ''})</span>
+                          </p>
+                          <div className="flex flex-wrap gap-1.5 mt-1">
+                            {entry.buckets.map((b) => (
+                              <span key={b.dateKey} className="px-2 py-0.5 border border-[var(--fn-border)] bg-[var(--fn-card)] text-[10px] tabular-nums">
+                                {b.dateKey}: {b.photoIds.length}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
               {activeBrowserRun &&
                 activeResult.total_images_scanned > activeResult.unreadable_files.length &&
                 activeResult.clusters.length === 0 &&
@@ -3646,12 +3791,12 @@ export function SortView({
             </div>
           )}
 
-          {/* Fix 4: Blocked moves (same-photo collision / photo-in-photo?) */}
+          {/* Fix 4: Blocked moves (same-photo collision / photo-in-photo?) with distinct face highlights */}
           {blockedMoves.length > 0 && activeBrowserRun && (
             <div className="fn-card p-4 space-y-3 border border-amber-500/70">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-medium">
-                  Blocked moves — photo-in-photo? Compare both faces ({blockedMoves.length})
+                  Blocked moves — same photo has two different faces ({blockedMoves.length})
                 </p>
                 <button
                   type="button"
@@ -3661,41 +3806,70 @@ export function SortView({
                   Dismiss
                 </button>
               </div>
+              <p className="text-[11px] text-[var(--fn-muted)]">
+                FaceNest never puts two faces from the same photo into one folder automatically. Compare the highlighted faces below: keep them separate if they are two people, or allow only if it is a photo-in-photo / reflection.
+              </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {blockedMoves.map((bm, idx) => {
                   const rec = itemById.get(bm.photoPath);
                   const label = rec?.name || bm.photoPath;
+                  const moveFace = (activeBrowserRun.result.all_faces ?? []).find((f) => f.face_id === bm.flag.faceId);
+                  const existingFace = (activeBrowserRun.result.all_faces ?? []).find((f) => f.face_id === bm.existingFaceId);
+                  const renderHighlightBox = (bboxNorm: [number, number, number, number] | undefined, color: string) => {
+                    if (!bboxNorm || bboxNorm.length !== 4) return null;
+                    const [x1, y1, x2, y2] = bboxNorm;
+                    return (
+                      <div
+                        className={`absolute border-2 ${color} pointer-events-none shadow-[0_0_0_1px_rgba(0,0,0,0.5)]`}
+                        style={{
+                          left: `${Math.max(0, Math.min(100, x1 * 100))}%`,
+                          top: `${Math.max(0, Math.min(100, y1 * 100))}%`,
+                          width: `${Math.max(4, Math.min(100, (x2 - x1) * 100))}%`,
+                          height: `${Math.max(4, Math.min(100, (y2 - y1) * 100))}%`,
+                        }}
+                      />
+                    );
+                  };
                   return (
                     <div key={`${bm.flag.faceId}-${bm.existingFaceId}-${idx}`} className="border border-[var(--fn-border)] bg-[var(--fn-surface)] p-3 space-y-2 text-xs">
                       <p className="font-medium truncate">{label}</p>
                       <p className="text-[11px] text-[var(--fn-muted)]">
-                        Moving face into <strong>{bm.targetClusterName}</strong> collided with another face in the same photo.
+                        Moving face into <strong>{bm.targetClusterName}</strong> conflicted with another face already in <strong>{bm.targetClusterName}</strong> from the same photo.
                       </p>
                       <div className="grid grid-cols-2 gap-2">
                         <div className="space-y-1 text-center">
-                          <div className="aspect-square overflow-hidden border border-[var(--fn-border)]">
+                          <div className="relative aspect-square overflow-hidden border border-[var(--fn-accent)]">
                             <ProgressiveThumb
                               blob={rec?.isPreviewable === false ? null : rec?.blob}
                               name={`Face to move (${bm.flag.faceId})`}
                               knownError={rec?.isPreviewable === false ? rec.previewError : null}
                               compact
                             />
+                            {renderHighlightBox(moveFace?.bbox_norm, 'border-[var(--fn-accent)]')}
                           </div>
                           <span className="text-[10px] text-[var(--fn-muted)] block truncate">Face being moved</span>
                         </div>
                         <div className="space-y-1 text-center">
-                          <div className="aspect-square overflow-hidden border border-[var(--fn-border)]">
+                          <div className="relative aspect-square overflow-hidden border border-amber-500">
                             <ProgressiveThumb
                               blob={rec?.isPreviewable === false ? null : rec?.blob}
                               name={`Already in ${bm.targetClusterName} (${bm.existingFaceId})`}
                               knownError={rec?.isPreviewable === false ? rec.previewError : null}
                               compact
                             />
+                            {renderHighlightBox(existingFace?.bbox_norm, 'border-amber-400')}
                           </div>
-                          <span className="text-[10px] text-[var(--fn-muted)] block truncate">In {bm.targetClusterName}</span>
+                          <span className="text-[10px] text-[var(--fn-muted)] block truncate">Already in {bm.targetClusterName}</span>
                         </div>
                       </div>
                       <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setBlockedMoves((prev) => prev.filter((_, i) => i !== idx))}
+                          className="px-2.5 py-1 bg-[var(--fn-surface)] border border-[var(--fn-border)] hover:border-[var(--fn-ink)] text-[11px] font-medium cursor-pointer"
+                        >
+                          Keep separate
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -3711,14 +3885,7 @@ export function SortView({
                           }}
                           className="px-2.5 py-1 bg-[var(--fn-accent)] text-[var(--fn-accent-ink)] text-[11px] font-medium cursor-pointer"
                         >
-                          Move anyway (allow 2 faces)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setBlockedMoves((prev) => prev.filter((_, i) => i !== idx))}
-                          className="px-2.5 py-1 border border-[var(--fn-border)] bg-[var(--fn-card)] text-[11px] cursor-pointer"
-                        >
-                          Keep separate
+                          Same person (photo-in-photo)
                         </button>
                       </div>
                     </div>

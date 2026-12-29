@@ -4,10 +4,13 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ARCFACE_TEMPLATE_112,
+  buildScanFileReport,
   classifyUploadedFiles,
   compareDetectorOutputTensors,
   compareProviderOutputs,
+  computeAllRankedShots,
   computeBestShots,
+  computePersonTimelineByDate,
   computeTogetherAlbums,
   computeVideoTimelines,
   computeVectorL2Norm,
@@ -27,7 +30,9 @@ import {
   isValidFaceCacheEntry,
   matchSelfieEmbedding,
   mergeTiledDetections,
+  nmsDetections,
   remapDetectionToImage,
+  scoreFaceShotFactors,
   shouldAutoCrowdTile,
   type ScrfdDetection,
 } from './scrfdMath';
@@ -992,3 +997,151 @@ test('classifyUploadedFiles accepts .jfif and .jpe image extensions', () => {
   assert.equal(stats.images.count, 2);
   assert.equal(stats.unsupported.count, 1);
 });
+
+test('nmsDetections suppresses nested close-up duplicate (IoU < 0.4) while keeping adjacent crowd faces', () => {
+  const outerChild: ScrfdDetection = {
+    bbox: [100, 80, 420, 460], // 320x380 = 121600
+    score: 0.91,
+    landmarks5: [
+      [190, 210],
+      [330, 210],
+      [260, 290],
+      [205, 360],
+      [315, 360],
+    ],
+  };
+  // Tighter inner face box (area ~41600, IoU = 41600/121600 = 0.34 < 0.4, IoMin = 1.0)
+  const nestedInner: ScrfdDetection = {
+    bbox: [160, 150, 360, 358],
+    score: 0.62,
+    landmarks5: [
+      [195, 212],
+      [325, 212],
+      [260, 288],
+      [210, 340],
+      [310, 340],
+    ],
+  };
+  // Distinct neighbor sitting right beside the child in a group photo
+  const neighbor: ScrfdDetection = {
+    bbox: [410, 95, 650, 390],
+    score: 0.87,
+    landmarks5: [
+      [485, 195],
+      [575, 195],
+      [530, 255],
+      [490, 320],
+      [570, 320],
+    ],
+  };
+  const deduped = nmsDetections([outerChild, nestedInner, neighbor], 0.4);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].score, 0.91);
+  assert.equal(deduped[1].score, 0.87);
+});
+
+test('scoreFaceShotFactors ranks sharp frontal portrait above blurry wide-smile shot and omits fake light constant', () => {
+  const sharpFrontal = {
+    face_id: 'sharp',
+    photo_path: 'a_sharp.jpg',
+    bbox: [200, 150, 380, 350],
+    bbox_norm: [0.35, 0.25, 0.65, 0.65] as [number, number, number, number],
+    det_score: 0.95,
+    blur_score: 210,
+    face_size_px: 180,
+    landmarks_5: [[245, 225], [335, 225], [290, 270], [260, 315], [320, 315]],
+    embedding: [1, 0],
+  };
+  const blurrySmile = {
+    face_id: 'blur',
+    photo_path: 'b_blur.jpg',
+    bbox: [150, 100, 410, 400],
+    bbox_norm: [0.30, 0.20, 0.70, 0.70] as [number, number, number, number],
+    det_score: 0.88,
+    blur_score: 38,
+    face_size_px: 260,
+    landmarks_5: [[220, 210], [340, 210], [280, 270], [205, 330], [355, 330]],
+    embedding: [1, 0],
+  };
+  const sharpScore = scoreFaceShotFactors(sharpFrontal);
+  const blurScore = scoreFaceShotFactors(blurrySmile);
+  assert.equal(sharpScore.light, 0);
+  assert.ok(sharpScore.total > blurScore.total);
+
+  const ranked = computeAllRankedShots({
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.34,
+    total_images_scanned: 2,
+    all_faces: [blurrySmile, sharpFrontal],
+    clusters: [{ cluster_id: 'c1', name: 'Kid', is_named: true, face_ids: ['blur', 'sharp'], centroid: [1, 0] }],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  });
+  assert.equal(ranked[0].shots[0].photo_path, 'a_sharp.jpg');
+  assert.equal(ranked[0].shots[1].photo_path, 'b_blur.jpg');
+
+  const withLight = scoreFaceShotFactors(sharpFrontal, 0.9);
+  assert.equal(withLight.light, 0.9);
+});
+
+test('computePersonTimelineByDate orders oldest to newest without fabricating ages', () => {
+  const result: EngineImportResult = {
+    input_dir: 'in',
+    output_dir: 'out',
+    similarity_threshold: 0.34,
+    total_images_scanned: 3,
+    all_faces: [
+      { face_id: 'f1', photo_path: 'p_new', det_score: 0.9, blur_score: 100, face_size_px: 120, embedding: [1, 0] },
+      { face_id: 'f2', photo_path: 'p_old', det_score: 0.9, blur_score: 100, face_size_px: 120, embedding: [1, 0] },
+      { face_id: 'f3', photo_path: 'p_nodate', det_score: 0.9, blur_score: 100, face_size_px: 120, embedding: [1, 0] },
+    ],
+    clusters: [{ cluster_id: 'c1', name: 'Riya', is_named: true, face_ids: ['f1', 'f2', 'f3'], centroid: [1, 0] }],
+    review_faces: [],
+    no_face_paths: [],
+    unreadable_files: [],
+    copy_actions: [],
+  };
+  const timeline = computePersonTimelineByDate(
+    [
+      { id: 'p_new', name: 'IMG_20240615_093000.jpg' },
+      { id: 'p_old', name: '2021-03-04_birthday.jpg' },
+      { id: 'p_nodate', name: 'portrait.jpg' },
+    ],
+    result
+  );
+  assert.equal(timeline.length, 1);
+  assert.equal(timeline[0].datedCount, 2);
+  assert.equal(timeline[0].unknownDateCount, 1);
+  assert.deepEqual(timeline[0].buckets.map((b) => b.dateKey), ['2021-03-04', '2024-06-15', 'Unknown date']);
+});
+
+test('buildScanFileReport tallies scanned, with-faces, no-face, skipped, and failed files accurately', () => {
+  const report = buildScanFileReport(
+    {
+      input_dir: 'in',
+      output_dir: 'out',
+      similarity_threshold: 0.34,
+      total_images_scanned: 5,
+      all_faces: [
+        { face_id: 'f1', photo_path: 'a.jpg', det_score: 0.9, blur_score: 120, face_size_px: 100, embedding: [1, 0] },
+        { face_id: 'f2', photo_path: 'a.jpg', det_score: 0.9, blur_score: 120, face_size_px: 100, embedding: [0, 1] },
+        { face_id: 'f3', photo_path: 'b.jpg', det_score: 0.9, blur_score: 120, face_size_px: 100, embedding: [1, 0] },
+      ],
+      clusters: [],
+      review_faces: [],
+      no_face_paths: ['c.jpg', 'd.jpg'],
+      unreadable_files: [{ path: 'bad.jpg', reason: 'Corrupt header' }],
+      copy_actions: [],
+    },
+    [{ name: 'clip.mp4', reason: 'Video file' }]
+  );
+  assert.equal(report.totalScanned, 5);
+  assert.equal(report.withFacesCount, 2);
+  assert.equal(report.noFaceCount, 2);
+  assert.equal(report.failedCount, 1);
+  assert.equal(report.skippedCount, 1);
+});
+
