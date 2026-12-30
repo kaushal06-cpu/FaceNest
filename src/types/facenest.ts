@@ -14,6 +14,10 @@ export type ReviewReasonCode =
   | 'ambiguous';
 
 export interface EngineFaceObservation {
+  /** 0..1 exposure quality of the aligned face; absent on scans made before it was measured. */
+  light_score?: number;
+  /** 0..1 visible detail around the eyes (low for dark glasses, closed or blurred eyes). */
+  eye_detail?: number;
   face_id: string;
   photo_path: string;
   bbox?: number[];

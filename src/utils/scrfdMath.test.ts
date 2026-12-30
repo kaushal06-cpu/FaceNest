@@ -33,6 +33,7 @@ import {
   nmsDetections,
   remapDetectionToImage,
   scoreFaceShotFactors,
+  measureFaceAppearance,
   shouldAutoCrowdTile,
   type ScrfdDetection,
 } from './scrfdMath';
@@ -1145,3 +1146,31 @@ test('buildScanFileReport tallies scanned, with-faces, no-face, skipped, and fai
   assert.equal(report.skippedCount, 1);
 });
 
+
+test('measureFaceAppearance rates dark glasses below visible eyes and black frames as badly lit', () => {
+  const crop = (paint: (x: number, y: number) => number) => {
+    const px = new Uint8ClampedArray(112 * 112 * 4);
+    for (let y = 0; y < 112; y++) {
+      for (let x = 0; x < 112; x++) {
+        const v = paint(x, y);
+        px.set([v, v, v, 255], (y * 112 + x) * 4);
+      }
+    }
+    return px;
+  };
+  const inEyeBand = (x: number, y: number) => y >= 45 && y < 58 && ((x >= 29 && x < 49) || (x >= 64 && x < 84));
+  const open = measureFaceAppearance(crop((x, y) => (inEyeBand(x, y) ? (x % 6 < 3 ? 60 : 180) : 135)));
+  const glasses = measureFaceAppearance(crop((x, y) => (inEyeBand(x, y) ? 18 : 135)));
+  const dark = measureFaceAppearance(crop(() => 4));
+  assert.ok(open.eye_detail > 0.7);
+  assert.ok(glasses.eye_detail < 0.1);
+  assert.ok(open.light_score > 0.8);
+  assert.ok(dark.light_score < 0.05);
+});
+
+test('a tiny graphic face never outranks a large clear portrait', () => {
+  const base = { photo_path: 'p', det_score: 0.95, embedding: [1, 0], light_score: 0.8 };
+  const sticker = scoreFaceShotFactors({ ...base, face_id: 's', blur_score: 900, face_size_px: 45, eye_detail: 0.8 });
+  const portrait = scoreFaceShotFactors({ ...base, face_id: 'p', blur_score: 200, face_size_px: 240, eye_detail: 0.7 });
+  assert.ok(portrait.total > sticker.total);
+});
