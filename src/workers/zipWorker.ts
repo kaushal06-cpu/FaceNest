@@ -28,7 +28,6 @@ export type ZipWorkerMessage =
       supportedCount: number;
       skippedUnsupported: number;
       skippedUnsafe: number;
-      truncated?: boolean;
       skippedSystem: number;
       unsafeReasons: string[];
       unsupportedSample: string[];
@@ -77,7 +76,6 @@ self.onmessage = async (event: MessageEvent<ZipWorkerRequest>) => {
       supportedCount: summary.supportedCount,
       skippedUnsupported: summary.skippedUnsupported,
       skippedUnsafe: summary.skippedUnsafe,
-      truncated: summary.truncated,
       skippedSystem: summary.skippedSystem,
       unsafeReasons: summary.unsafeReasons,
       unsupportedSample: summary.unsupportedSample,

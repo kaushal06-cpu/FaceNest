@@ -1748,7 +1748,7 @@ export function ExtrasView({
                           </p>
                           {bd && (
                             <p className="text-[9px] leading-tight text-[var(--fn-muted)] tabular-nums">
-                              Sharp {Math.round(bd.sharpness * 100)} · Eye detail {Math.round(bd.openEyes * 100)} · Pose {Math.round(bd.pose * 100)}{bd.light > 0 ? ` · Light ${Math.round(bd.light * 100)}` : ''} · Framing {Math.round(bd.framing * 100)}
+                              Sharp {Math.round(bd.sharpness * 100)} · Eyes {Math.round(bd.openEyes * 100)} · Smile {Math.round(bd.smile * 100)} · Pose {Math.round(bd.pose * 100)} · Light {Math.round(bd.light * 100)} · Frame {Math.round(bd.framing * 100)}
                             </p>
                           )}
                         </div>

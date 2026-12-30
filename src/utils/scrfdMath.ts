@@ -647,46 +647,6 @@ export function formatDuration(seconds: number | null | undefined): string {
   return `${s}s`;
 }
 
-/**
- * Measures exposure and eye-region detail on an ArcFace-aligned 112x112 RGBA crop.
- * Both are image statistics, not classifiers: dark glasses, closed eyes and blur
- * all lower eye_detail, and very dark or blown-out faces lower light_score.
- */
-export function measureFaceAppearance(rgba: ArrayLike<number>): { light_score: number; eye_detail: number } {
-  const stats = (x0: number, y0: number, x1: number, y1: number) => {
-    let n = 0;
-    let sum = 0;
-    let sq = 0;
-    let clipped = 0;
-    for (let y = y0; y < y1; y++) {
-      for (let x = x0; x < x1; x++) {
-        const o = (y * 112 + x) * 4;
-        const l = 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
-        n += 1;
-        sum += l;
-        sq += l * l;
-        if (l < 16 || l > 244) clipped += 1;
-      }
-    }
-    const mean = sum / n;
-    return { mean, std: Math.sqrt(Math.max(0, sq / n - mean * mean)), clipped: clipped / n };
-  };
-  const clamp = (v: number) => Math.max(0, Math.min(1, v));
-  const face = stats(22, 32, 90, 100);
-  const light = clamp(1 - Math.abs(face.mean - 135) / 135) * (1 - face.clipped);
-  // Eye and cheek patches around the fixed ArcFace template positions.
-  const eyes = [stats(29, 45, 49, 58), stats(64, 45, 84, 58)];
-  const cheeks = [stats(27, 66, 45, 80), stats(68, 66, 86, 80)];
-  const eyeMean = (eyes[0].mean + eyes[1].mean) / 2;
-  const cheekMean = (cheeks[0].mean + cheeks[1].mean) / 2;
-  const contrast = (eyes[0].std + eyes[1].std) / 2 / 48;
-  const darkness = cheekMean > 1 ? clamp((eyeMean / cheekMean - 0.35) / 0.45) : 1;
-  return {
-    light_score: Number(light.toFixed(3)),
-    eye_detail: Number((clamp(contrast) * darkness).toFixed(3)),
-  };
-}
-
 export interface ShotQualityBreakdown {
   sharpness: number;
   openEyes: number;
@@ -725,8 +685,7 @@ export function scoreFaceShotFactors(
   f: EngineFaceObservation,
   lightScore?: number
 ): ShotQualityBreakdown {
-  // Log scale: blur scores of ordinary sharp photos run far above 220, so a linear cap tied them all.
-  const rawSharpness = Math.max(0, Math.min(1, Math.log(Math.max(1, f.blur_score) / 25) / Math.log(40)));
+  const rawSharpness = Math.max(0, Math.min(1, f.blur_score / 220));
   const sharpness = f.blur_score < 55 ? rawSharpness * 0.6 : rawSharpness;
   // Open-eyes proxy from eye detection confidence + horizontal eye alignment stability
   let openEyes = Math.max(0, Math.min(1, f.det_score));
@@ -752,13 +711,8 @@ export function scoreFaceShotFactors(
       openEyes = Math.max(0, Math.min(1, f.det_score * (0.72 + 0.28 * pose)));
     }
   }
-  // Measured eye detail replaces the detector-confidence proxy when the scan recorded it.
-  if (typeof f.eye_detail === 'number' && Number.isFinite(f.eye_detail)) {
-    openEyes = Math.max(0, Math.min(1, f.eye_detail));
-  }
-  const measuredLight = lightScore ?? f.light_score;
-  const hasLight = typeof measuredLight === 'number' && Number.isFinite(measuredLight);
-  const light = hasLight ? Math.max(0, Math.min(1, measuredLight)) : 0;
+  const hasLight = typeof lightScore === 'number' && Number.isFinite(lightScore);
+  const light = hasLight ? Math.max(0, Math.min(1, lightScore)) : 0;
   // Framing: face size + distance from image center (when bbox_norm is present)
   const sizeNorm = Math.max(0, Math.min(1, f.face_size_px / 200));
   let centerNorm = 0.65;
@@ -769,13 +723,18 @@ export function scoreFaceShotFactors(
     centerNorm = Math.max(0, Math.min(1, 1 - dist * 1.3));
   }
   const framing = 0.65 * sizeNorm + 0.35 * centerNorm;
-  // Mouth width is not a reliable smile measure, so it carries no weight.
-  const quality = hasLight
-    ? 0.36 * sharpness + 0.22 * openEyes + 0.20 * pose + 0.12 * light + 0.10 * framing
-    : 0.42 * sharpness + 0.24 * openEyes + 0.22 * pose + 0.12 * framing;
-  // A tiny face (collage, sticker, distant shot) can never outrank a clear portrait.
-  const sizeFactor = 0.55 + 0.45 * Math.max(0, Math.min(1, (f.face_size_px - 30) / 130));
-  const total = quality * sizeFactor;
+  const total = hasLight
+    ? 0.34 * sharpness +
+      0.18 * openEyes +
+      0.06 * smile +
+      0.20 * pose +
+      0.10 * light +
+      0.12 * framing
+    : 0.38 * sharpness +
+      0.20 * openEyes +
+      0.06 * smile +
+      0.22 * pose +
+      0.14 * framing;
   return {
     sharpness: Number(sharpness.toFixed(3)),
     openEyes: Number(openEyes.toFixed(3)),

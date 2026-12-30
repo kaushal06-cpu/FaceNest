@@ -753,17 +753,13 @@ test('resolveScanSettings handles all 16 combinations of scan toggles consistent
   }
 });
 
-test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People on v8', async () => {
+test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and Find People on v7', async () => {
   const { sharedFaceCacheKey, getCandidateCacheKeys } = await import('../utils/browserFaceClient');
   const hash = 'abc123def456';
   const sortKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
   const findKey = sharedFaceCacheKey(hash, 640, 'mbf', false);
   assert.equal(sortKey, findKey);
-  assert.ok(sortKey.endsWith(':v8'));
-  assert.ok(
-    !getCandidateCacheKeys(hash, 640, 'mbf', false).includes(sharedFaceCacheKey(hash, 320, 'mbf', false)),
-    'A full-resolution scan must not reuse a low-resolution Fast scan'
-  );
+  assert.ok(sortKey.endsWith(':v7'));
 
   const cands = getCandidateCacheKeys(hash, 480, 'mbf', false);
   assert.equal(cands[0], sharedFaceCacheKey(hash, 480, 'mbf', false));
@@ -775,7 +771,7 @@ test('sharedFaceCacheKey and getCandidateCacheKeys share scans between Sort and 
   assert.ok(cands.includes(`${hash}:480:mbf:std:fp1`), 'Should still read legacy Find People cache');
 
   const crowdCands = getCandidateCacheKeys(hash, 640, 'mbf', true);
-  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v8`), 'Crowd mode must not silently reuse lower-recall standard scan');
+  assert.ok(!crowdCands.includes(`${hash}:640:mbf:std:v7`), 'Crowd mode must not silently reuse lower-recall standard scan');
 });
 
 test('matchResumedItems skips finished items after reload by id, relPath, or name', async () => {
@@ -1099,31 +1095,3 @@ test('applyKnownPeopleNames lets a much better-matching cluster reclaim a weakly
   assert.equal(new Set(names).size, names.length, 'No duplicate names allowed');
 });
 
-
-test('a cut-off ZIP recovers its complete entries and is flagged as incomplete', async () => {
-  const { extractSafeZipFromBlob } = await import('../utils/zipSecurity');
-  // Two stored entries, sizes only in trailing data descriptors, third entry cut mid-data.
-  const entry = (name: string, body: Uint8Array) => {
-    const n = new TextEncoder().encode(name);
-    const head = new Uint8Array(30 + n.length);
-    const hv = new DataView(head.buffer);
-    hv.setUint32(0, 0x04034b50, true);
-    hv.setUint16(6, 0x08, true);
-    hv.setUint16(26, n.length, true);
-    head.set(n, 30);
-    const desc = new Uint8Array(16);
-    const dv = new DataView(desc.buffer);
-    dv.setUint32(0, 0x08074b50, true);
-    dv.setUint32(8, body.length, true);
-    dv.setUint32(12, body.length, true);
-    return [head, body, desc];
-  };
-  const body = new Uint8Array(5000).map((_, i) => i % 251);
-  const cut = entry('c.jpg', body);
-  const zip = new Blob([...entry('a.jpg', body), ...entry('b.jpg', body), cut[0], body.slice(0, 100)] as BlobPart[]);
-  const res = await extractSafeZipFromBlob(zip, ['images'], { skipStorageCheck: true });
-  assert.equal(res.truncated, true);
-  assert.deepEqual(res.files.map((f) => f.name), ['a.jpg', 'b.jpg']);
-  assert.deepEqual(res.files[1].data, body);
-  await assert.rejects(() => extractSafeZipFromBlob(new Blob([new Uint8Array(200)]), ['images']));
-});

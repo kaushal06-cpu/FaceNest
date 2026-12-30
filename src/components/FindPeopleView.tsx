@@ -28,8 +28,6 @@ import {
 import { sanitizeFolderName } from '../engine/facenestEngine';
 import {
   analyzeBlobWithSlot,
-  STANDARD_DECODE_MAX_SIDE,
-  STANDARD_DET_THRESHOLD,
   ensureFindPeopleWorkerPool,
   requestScreenWakeLock,
   type SpeedProfile,
@@ -1638,9 +1636,9 @@ export function FindPeopleView({
             const res = await analyzeBlobWithSlot(slot, item.file, {
               name: item.file.name,
               inputSize: crowdTilesEnabled ? 640 : 640,
-              maxDecodeSide: crowdTilesEnabled ? 2200 : STANDARD_DECODE_MAX_SIDE,
+              maxDecodeSide: crowdTilesEnabled ? 2400 : 1280,
               crowdMode: crowdTilesEnabled,
-              detScoreThreshold: crowdTilesEnabled ? 0.36 : STANDARD_DET_THRESHOLD,
+              detScoreThreshold: crowdTilesEnabled ? 0.38 : 0.44,
               retryCloseup: true,
               speedProfile,
               useCache: true,

@@ -17,7 +17,6 @@ import {
   remapRotatedDetectionToOriginal,
   rotateRgbaQuarterTurn,
   shouldAutoCrowdTile,
-  measureFaceAppearance,
   shouldRunDetailedPass,
   warpAlignedFace112,
   type QuarterTurnDegrees,
@@ -1316,7 +1315,6 @@ self.onmessage = async (event: MessageEvent) => {
               det_score: Number(det.score.toFixed(4)),
               blur_score: Number(blurScore.toFixed(1)),
               face_size_px: Number(Math.max(faceW, faceH).toFixed(1)),
-              ...measureFaceAppearance(alignedList[i].aligned),
               embedding: embeddings[i],
             };
           })

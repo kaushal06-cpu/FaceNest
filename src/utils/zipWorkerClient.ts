@@ -9,7 +9,6 @@ export interface UnzipResult {
   files: File[];
   skippedUnsupported: number;
   skippedUnsafe: number;
-  truncated?: boolean;
   skippedSystem: number;
   unsafeReasons: string[];
   unsupportedSample: string[];
@@ -70,7 +69,6 @@ export async function unzipFileInWorker(
       files: collected,
       skippedUnsupported: res.skippedUnsupported,
       skippedUnsafe: res.skippedUnsafe,
-      truncated: res.truncated,
       skippedSystem: res.skippedSystem,
       unsafeReasons: res.unsafeReasons,
       unsupportedSample: res.unsupportedSample,
@@ -99,7 +97,6 @@ export async function unzipFileInWorker(
             files: collected,
             skippedUnsupported: res.skippedUnsupported,
             skippedUnsafe: res.skippedUnsafe,
-            truncated: res.truncated,
             skippedSystem: res.skippedSystem,
             unsafeReasons: res.unsafeReasons,
             unsupportedSample: res.unsupportedSample,
@@ -146,7 +143,6 @@ export async function unzipFileInWorker(
             files: collected,
             skippedUnsupported: msg.skippedUnsupported,
             skippedUnsafe: msg.skippedUnsafe,
-            truncated: msg.truncated,
             skippedSystem: msg.skippedSystem,
             unsafeReasons: msg.unsafeReasons,
             unsupportedSample: msg.unsupportedSample,
@@ -183,7 +179,6 @@ export async function expandZipFiles(
   zipCount: number;
   skippedUnsupported: number;
   skippedUnsafe: number;
-  truncated?: boolean;
   unsafeReasons: string[];
   isZip64Count: number;
 }> {
@@ -191,7 +186,6 @@ export async function expandZipFiles(
   let zipCount = 0;
   let skippedUnsupported = 0;
   let skippedUnsafe = 0;
-  let truncated = false;
   let isZip64Count = 0;
   const unsafeReasons: string[] = [];
 
@@ -206,21 +200,19 @@ export async function expandZipFiles(
     if (!onFileStream) out.push(...res.files);
     skippedUnsupported += res.skippedUnsupported;
     skippedUnsafe += res.skippedUnsafe;
-    truncated = truncated || Boolean(res.truncated);
     if (res.isZip64) isZip64Count += 1;
     for (const r of res.unsafeReasons) {
       if (unsafeReasons.length < 5) unsafeReasons.push(r);
     }
   }
 
-  return { files: out, zipCount, skippedUnsupported, skippedUnsafe, truncated, unsafeReasons, isZip64Count };
+  return { files: out, zipCount, skippedUnsupported, skippedUnsafe, unsafeReasons, isZip64Count };
 }
 
 export function formatZipExpandSummary(res: {
   zipCount: number;
   skippedUnsupported: number;
   skippedUnsafe: number;
-  truncated?: boolean;
   unsafeReasons: string[];
   isZip64Count?: number;
 }): string | null {
@@ -228,9 +220,6 @@ export function formatZipExpandSummary(res: {
   const parts: string[] = [];
   if (res.isZip64Count && res.isZip64Count > 0) {
     parts.push('ZIP64 streamed');
-  }
-  if (res.truncated) {
-    parts.push('this ZIP is incomplete, so only its complete files were recovered');
   }
   if (res.skippedUnsupported > 0) {
     parts.push(`${res.skippedUnsupported} unsupported file(s) skipped`);

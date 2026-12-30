@@ -65,14 +65,10 @@ export function detectSilentTotalFailure(params: {
   return null;
 }
 
-/** Standard (non-crowd, non-fast) scan settings used by both Sort and Find People. */
-export const STANDARD_DECODE_MAX_SIDE = 1280;
-export const STANDARD_DET_THRESHOLD = 0.44;
-
 /**
  * Shared cache key used by BOTH Sort and Find People so nothing is ever scanned twice.
  */
-export const FACE_CACHE_VERSION = 'v8';
+export const FACE_CACHE_VERSION = 'v7';
 
 export function sharedFaceCacheKey(
   sha256: string,
@@ -94,9 +90,7 @@ export function getCandidateCacheKeys(
   crowdMode: boolean
 ): string[] {
   const mode = crowdMode ? 'crowd' : 'std';
-  // Only the same or a higher detector size may be reused: a lower-resolution scan
-  // (e.g. Fast mode) must never stand in for a full one.
-  const sizes = Array.from(new Set([inputSize, 640, 480, 320])).filter((s) => s >= inputSize);
+  const sizes = Array.from(new Set([inputSize, 640, 480, 320]));
   const keys: string[] = [];
   for (const s of sizes) {
     keys.push(`${sha256}:${s}:${recModel}:${mode}:${FACE_CACHE_VERSION}`);
@@ -120,7 +114,7 @@ export function getCandidateCacheKeys(
 /**
  * Decides whether a cached face entry is safe to reuse.
  * - Non-empty valid entries can be reused from exact, higher-res, crowd, or legacy keys.
- * - Empty ([]) entries are ONLY trusted when they came from the current version with zeroFaceVerified === true
+ * - Empty ([]) entries are ONLY trusted when they came from :v7 with zeroFaceVerified === true
  *   (padded close-up, 90°/270° retries, and crowd tile pass all ran without error and found 0 faces).
  */
 export function shouldTrustCachedFaceEntry(
@@ -311,10 +305,9 @@ export function resolveScanSettings(options: {
       ? 640
       : speedProfile === 'fast'
         ? 768
-        : STANDARD_DECODE_MAX_SIDE;
+        : 960;
 
-  // Sort and Find People share one face cache, so they must scan with the same values.
-  const detScoreThreshold = crowdMode ? 0.36 : STANDARD_DET_THRESHOLD;
+  const detScoreThreshold = crowdMode ? 0.36 : 0.48;
 
   return {
     speedProfile,

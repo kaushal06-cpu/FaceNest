@@ -95,8 +95,6 @@ export interface ZipExtractSummary {
   isZip64: boolean;
   totalUncompressedBytes: number;
   archiveBytes: number;
-  /** True when the archive was cut off and only its complete entries were recovered. */
-  truncated?: boolean;
 }
 
 export interface ZipBlobSource {
@@ -337,91 +335,6 @@ export interface ExtractZipOptions {
 }
 
 /**
- * A ZIP cut off by an interrupted download or upload has no directory at its end.
- * Rebuild one from the local headers of the entries that are fully present, so the
- * normal parser (with all of its safety checks) can read them. Returns null when
- * nothing complete can be recovered.
- */
-export async function rebuildTruncatedZip(source: Blob): Promise<Blob | null> {
-  const CHUNK = 4 * 1024 * 1024;
-  const MAX_OFFSET = 0xfffffffe; // classic ZIP offsets only
-  const read = async (start: number, end: number) =>
-    new Uint8Array(await source.slice(start, Math.min(end, source.size)).arrayBuffer());
-
-  // Data descriptor (PK\x07\x08) whose stored compressed size matches its distance from the data.
-  const findDescriptor = async (dataStart: number) => {
-    for (let base = dataStart; base < source.size; base += CHUNK) {
-      const buf = await read(base, base + CHUNK + 16);
-      const view = new DataView(buf.buffer);
-      for (let i = 0; i < CHUNK && i + 16 <= buf.length; i++) {
-        if (buf[i] !== 0x50 || buf[i + 1] !== 0x4b || buf[i + 2] !== 7 || buf[i + 3] !== 8) continue;
-        const compressed = view.getUint32(i + 8, true);
-        if (compressed === base + i - dataStart) {
-          return { crc: view.getUint32(i + 4, true), compressed, size: view.getUint32(i + 12, true), end: base + i + 16 };
-        }
-      }
-    }
-    return null;
-  };
-
-  const records: Uint8Array[] = [];
-  let offset = 0;
-  let completeEnd = 0;
-  while (offset + 30 <= source.size && offset < MAX_OFFSET && records.length < ZIP_LIMITS.maxEntries) {
-    const head = await read(offset, offset + 30);
-    const view = new DataView(head.buffer);
-    if (view.getUint32(0, true) !== LOCAL_SIG) break;
-    const flags = view.getUint16(6, true);
-    const method = view.getUint16(8, true);
-    let crc = view.getUint32(14, true);
-    let compressed = view.getUint32(18, true);
-    let size = view.getUint32(22, true);
-    const nameLen = view.getUint16(26, true);
-    const extraLen = view.getUint16(28, true);
-    const name = await read(offset + 30, offset + 30 + nameLen);
-    const dataStart = offset + 30 + nameLen + extraLen;
-    let end: number;
-    const isFolder = name[name.length - 1] === 0x2f;
-    if (flags & 0x08 && compressed === 0 && !isFolder) {
-      const found = await findDescriptor(dataStart);
-      if (!found) break;
-      ({ crc, compressed, size, end } = found);
-    } else {
-      end = dataStart + compressed;
-      if (compressed === 0xffffffff || end > source.size) break;
-    }
-
-    const record = new Uint8Array(46 + name.length);
-    const out = new DataView(record.buffer);
-    out.setUint32(0, CD_SIG, true);
-    out.setUint16(4, 20, true);
-    out.setUint16(6, 20, true);
-    out.setUint16(8, flags, true);
-    out.setUint16(10, method, true);
-    out.setUint32(16, crc, true);
-    out.setUint32(20, compressed, true);
-    out.setUint32(24, size, true);
-    out.setUint16(28, name.length, true);
-    out.setUint32(42, offset, true);
-    record.set(name, 46);
-    if (!isFolder) records.push(record);
-    offset = end;
-    completeEnd = end;
-  }
-  if (records.length === 0 || records.length >= 0xffff) return null;
-
-  const directorySize = records.reduce((sum, r) => sum + r.length, 0);
-  const tail = new Uint8Array(22);
-  const tv = new DataView(tail.buffer);
-  tv.setUint32(0, EOCD_SIG, true);
-  tv.setUint16(8, records.length, true);
-  tv.setUint16(10, records.length, true);
-  tv.setUint32(12, directorySize, true);
-  tv.setUint32(16, completeEnd, true);
-  return new Blob([source.slice(0, completeEnd), ...(records as BlobPart[]), tail as BlobPart]);
-}
-
-/**
  * Safely parses and streams supported entries from a Blob/File ZIP or ZIP64 archive (up to 100 GB).
  * Only the trailing directory tail and Central Directory are read into memory upfront.
  */
@@ -455,12 +368,6 @@ export async function extractSafeZipFromBlob(
     }
   }
   if (eocdLocalOff < 0) {
-    const rebuilt =
-      typeof Blob !== 'undefined' && source instanceof Blob ? await rebuildTruncatedZip(source) : null;
-    if (rebuilt) {
-      const recovered = await extractSafeZipFromBlob(rebuilt, allowedCategories, options);
-      return { ...recovered, truncated: true, archiveBytes: source.size };
-    }
     throw new Error('Could not read the ZIP directory. Make sure the file is a valid .zip archive.');
   }
 

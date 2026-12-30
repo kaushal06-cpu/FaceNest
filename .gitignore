@@ -23,12 +23,7 @@ public/assets/aistudio/
 **/user-uploads/
 test-data/
 .facenest-test-data/
-# Flutter and Android generated files
-**/.gradle/
-**/build/
-.dart_tool/
-.flutter-plugins
-.flutter-plugins-dependencies
+
 # Prevent committing Android signing secrets
 key.properties
 *.jks
