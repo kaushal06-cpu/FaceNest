@@ -8,7 +8,11 @@ coverage/
 .env*
 !.env.example
 
-# Prevent accidental commits of personal photos, screenshots, or uploads
+# Generated Android files
+flutter_app/android/.gradle/
+flutter_app/android/**/build/
+
+# Personal photos and uploads
 public/assets/aistudio/
 **/aistudio/
 **/uploads/
@@ -24,9 +28,7 @@ public/assets/aistudio/
 test-data/
 .facenest-test-data/
 
-# Prevent committing Android signing secrets
+# Android signing secrets
 key.properties
 *.jks
 *.keystore
-
-.facenest-test-data/
