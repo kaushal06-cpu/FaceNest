@@ -32,6 +32,10 @@ import {
 } from './previewUtils';
 import { hydrateClusterPhotoPaths, isValidFaceCacheEntry, scoreFaceShotFactors } from './scrfdMath';
 import { publicAssetUrl } from './assetUrl';
+import { buildResultFromObservations } from './buildResult';
+import { buildResultOffThread } from './groupWorkerClient';
+
+export { buildResultFromObservations };
 import {
   deleteCachedEngineUrls,
   ENGINE_MODEL_CACHE_NAME,
@@ -1428,107 +1432,10 @@ export interface BrowserSortController {
   pause: () => void;
   resume: () => void;
   cancel: () => void;
+  /** Regroup the faces scanned so far with the settings as they are now. */
+  applyLiveSettings?: () => void;
 }
 
-export function buildResultFromObservations(
-  runId: string,
-  sourceLabel: string,
-  allFaces: EngineFaceObservation[],
-  noFacePaths: string[],
-  unreadableFiles: Array<{ path: string; reason: string }>,
-  totalItems: number,
-  matchThreshold: number,
-  provider: string,
-  cacheHits: number,
-  elapsedSeconds: number,
-  constraints?: ClusteringConstraints,
-  applyKnownNames = true,
-  options?: { exactThreshold?: boolean }
-): EngineImportResult {
-  const effectiveConstraints = constraints ?? loadClusteringConstraints();
-  const { clusters: baseClusters, review } = clusterByAverageLink(
-    allFaces,
-    matchThreshold,
-    0.52,
-    15.0,
-    36.0,
-    effectiveConstraints
-  );
-  const rawClusters = options?.exactThreshold
-    ? baseClusters
-    : autoMergeConfidentSplits(
-        baseClusters,
-        allFaces,
-        matchThreshold,
-        effectiveConstraints
-      ).clusters;
-  const known = applyKnownNames ? loadKnownPeople() : [];
-  const { clusters: namedClusters } =
-    known.length > 0 ? applyKnownPeopleNames(rawClusters, known) : { clusters: rawClusters };
-  const { clusters: separatedClusters, others } = options?.exactThreshold
-    ? { clusters: namedClusters, others: [] as EngineFaceObservation[] }
-    : separateOthersFromClusters(namedClusters, allFaces);
-  const clusters = hydrateClusterPhotoPaths(separatedClusters, allFaces);
-  const othersPaths = Array.from(new Set(others.map((f) => f.photo_path)));
-  const reviewPaths = Array.from(new Set(review.map((f) => f.photo_path)));
-
-  const copy_actions: EngineCopyAction[] = [];
-  const usedPerFolder = new Map<string, Set<string>>();
-  const faceToPhoto = new Map<string, string>();
-  for (const f of allFaces) faceToPhoto.set(f.face_id, f.photo_path);
-
-  const pushCopy = (sourcePath: string, folder: string, reason: EngineCopyAction['reason']) => {
-    const cleanFolder = sanitizeFolderName(folder);
-    const used = usedPerFolder.get(cleanFolder) ?? new Set<string>();
-    usedPerFolder.set(cleanFolder, used);
-    const filePart = sourcePath.split(/[/\\]/).pop() ?? 'photo.jpg';
-    const { name } = resolveUniqueFilename(filePart, used);
-    copy_actions.push({
-      source_path: sourcePath,
-      destination_folder: cleanFolder,
-      destination_path: `${cleanFolder}/${name}`,
-      reason,
-    });
-  };
-
-  const photoClusterCount = new Map<string, number>();
-  for (const c of clusters) {
-    for (const p of c.photo_paths ?? []) {
-      photoClusterCount.set(p, (photoClusterCount.get(p) ?? 0) + 1);
-    }
-  }
-  for (const c of clusters) {
-    for (const p of c.photo_paths ?? []) {
-      pushCopy(p, c.name, (photoClusterCount.get(p) ?? 1) > 1 ? 'group' : 'person');
-    }
-  }
-  for (const op of othersPaths) pushCopy(op, 'Others', 'others');
-  for (const rp of reviewPaths) pushCopy(rp, 'Review', 'review');
-  for (const nf of noFacePaths) pushCopy(nf, 'No Face', 'no_face');
-
-  return {
-    run_id: runId,
-    input_dir: sourceLabel,
-    output_dir: `FaceNest_${runId}`,
-    similarity_threshold: matchThreshold,
-    match_threshold: matchThreshold,
-    total_images_scanned: totalItems,
-    model_name: 'On-device face sorting',
-    provider,
-    cache_hits: cacheHits,
-    images_per_sec: elapsedSeconds > 0 ? Number((totalItems / elapsedSeconds).toFixed(2)) : 0,
-    elapsed_seconds: Number(elapsedSeconds.toFixed(2)),
-    clusters,
-    others_faces: others,
-    others_paths: othersPaths,
-    review_faces: review,
-    review_paths: reviewPaths,
-    no_face_paths: noFacePaths,
-    unreadable_files: unreadableFiles,
-    copy_actions,
-    all_faces: allFaces,
-  };
-}
 
 export interface SortCheckpointState {
   runId: string;
@@ -1603,6 +1510,17 @@ export async function runBrowserFaceSort(
       facesCount: number;
     }) => void;
     onFallbackNotice?: (reason: string) => void;
+    /**
+     * Read before every photo and every regroup, so choices changed during a run apply
+     * from the next photo on. Match strictness also regroups the faces already scanned.
+     */
+    getLiveSettings?: () => Partial<{
+      fastMode: boolean;
+      retryCloseup: boolean;
+      crowdMode: boolean;
+      speedProfile: SpeedProfile;
+      matchThreshold: number;
+    }>;
     onProgress: (p: BrowserSortProgress) => void;
     controllerRef?: { current: BrowserSortController | null };
     forceFreshEngine?: boolean;
@@ -1663,9 +1581,11 @@ export async function runBrowserFaceSort(
       resumeResolver?.();
       resumeResolver = null;
     },
+    applyLiveSettings: () => regroupNow(),
   };
   if (options.controllerRef) options.controllerRef.current = controller;
 
+  let regroupNow: () => void = () => {};
   const waitIfPaused = async () => {
     while (paused && !cancelled) {
       options.onProgress({
@@ -1702,8 +1622,19 @@ export async function runBrowserFaceSort(
   const completedSet = new Set<string>(cp?.completedIds ?? []);
   const requestedModel: RecModelKind = 'mbf';
   const inputSize = resolved.inputSize;
-  const decodeMaxSide = resolved.decodeMaxSide;
-  const detScoreThreshold = resolved.detScoreThreshold;
+  const liveThreshold = () => options.getLiveSettings?.().matchThreshold ?? options.matchThreshold;
+  // A strictness changed during the run is applied exactly, the same way the Apply button does it.
+  const groupingOptions = () => ({ exactThreshold: liveThreshold() !== options.matchThreshold });
+  const liveScan = () => {
+    const live = options.getLiveSettings?.() ?? {};
+    return resolveScanSettings({
+      fastMode: live.fastMode ?? options.fastMode,
+      retryCloseup: live.retryCloseup ?? options.retryCloseup,
+      crowdMode: live.crowdMode ?? options.crowdMode,
+      speedProfile: live.speedProfile ?? options.speedProfile,
+      isLowRamDevice,
+    });
+  };
   const startMs = performance.now();
   const baseElapsedMs = cp?.elapsedBeforeMs ?? 0;
   let doneCount = completedSet.size;
@@ -1790,27 +1721,35 @@ export async function runBrowserFaceSort(
   let cursor = 0;
 
   const partialThumbCache = new Map<string, string>();
-  const maybeEmitPartialResult = async () => {
-    if (!options.onPartialResult || partialBusy || cancelled || allFaces.length === 0) return;
+  let regroupQueued = false;
+  const maybeEmitPartialResult = async (force = false) => {
+    if (!options.onPartialResult || cancelled || allFaces.length === 0) return;
+    if (partialBusy) {
+      if (force) regroupQueued = true;
+      return;
+    }
     if (doneCount >= items.length) return;
     const now = performance.now();
-    if (now - lastPartialMs < 3500 || doneCount - lastPartialCount < 12) return;
+    if (!force && (now - lastPartialMs < 3500 || doneCount - lastPartialCount < 12)) return;
     lastPartialMs = now;
     lastPartialCount = doneCount;
     partialBusy = true;
     try {
       const elapsedSec = Math.max(0.05, (baseElapsedMs + (now - startMs)) / 1000);
-      const rawPartial = buildResultFromObservations(
+      const rawPartial = await buildResultOffThread(
         runId,
         options.sourceLabel,
         allFaces,
         noFacePaths,
         unreadableFiles,
         doneCount,
-        options.matchThreshold,
+        liveThreshold(),
         `${activeProvider === 'WebGPU' ? 'Fast graphics mode' : 'On-device'} (live)`,
         cacheHits,
-        elapsedSec
+        elapsedSec,
+        undefined,
+        true,
+        groupingOptions()
       );
       const partialRes = {
         ...rawPartial,
@@ -1850,7 +1789,7 @@ export async function runBrowserFaceSort(
           runType: options.runType ?? 'photos',
           sourceLabel: options.sourceLabel,
           createdAt: Date.now(),
-          matchThreshold: options.matchThreshold,
+          matchThreshold: liveThreshold(),
           provider: `${activeProvider === 'WebGPU' ? 'Fast graphics mode' : 'On-device'} (live)`,
           elapsedSeconds: Number(elapsedSec.toFixed(2)),
           imagesPerSec: Number((doneCount / elapsedSec).toFixed(2)),
@@ -1867,8 +1806,13 @@ export async function runBrowserFaceSort(
       // Partial UI updates must never interrupt sorting.
     } finally {
       partialBusy = false;
+      if (regroupQueued) {
+        regroupQueued = false;
+        void maybeEmitPartialResult(true);
+      }
     }
   };
+  regroupNow = () => void maybeEmitPartialResult(true);
 
   const checkpointEvery = Math.max(4, Math.min(20, Math.floor(items.length / 25)));
   const checkpointIntervalMs = items.length >= 120 ? 4500 : 2000;
@@ -1901,14 +1845,17 @@ export async function runBrowserFaceSort(
   const processOne = async (slot: WorkerSlot, item: BrowserSortInputItem) => {
     try {
       const hash = await fastSha256Blob(item.blob);
-      const cacheKey = sharedFaceCacheKey(hash, inputSize, recModel, Boolean(options.crowdMode));
+      // One consistent snapshot per photo, taken when its turn comes.
+      const scan = liveScan();
+      const { inputSize, decodeMaxSide, detScoreThreshold, crowdMode, retryCloseup, speedProfile } = scan;
+      const cacheKey = sharedFaceCacheKey(hash, inputSize, recModel, crowdMode);
       const validCached = options.ignoreCache
         ? null
         : await lookupSharedFaceCache(
             hash,
             inputSize,
             recModel,
-            Boolean(options.crowdMode)
+            crowdMode
           );
       let rawFaces: Array<Omit<EngineFaceObservation, 'face_id' | 'photo_path'>>;
       let previewBlob = item.blob;
@@ -1951,8 +1898,8 @@ export async function runBrowserFaceSort(
             width: decoded.width,
             height: decoded.height,
             inputSize,
-            retryCloseup: options.retryCloseup,
-            crowdMode: options.crowdMode,
+            retryCloseup,
+            crowdMode,
             detScoreThreshold,
             recModel,
             preferWebGpu,
@@ -1960,7 +1907,7 @@ export async function runBrowserFaceSort(
             threadsPerWorker: slot.threadsPerWorker,
           },
           [decoded.rgba],
-          options.crowdMode ? 90_000 : 45_000
+          crowdMode ? 90_000 : 45_000
         );
         activeProvider = workerRes.provider;
         activeGpuStatus = workerRes.gpuStatus;
@@ -2147,17 +2094,20 @@ export async function runBrowserFaceSort(
     if (doneCount > 0) {
       try {
         const partialProviderLabel = `${activeProvider === 'WebGPU' ? 'Fast graphics mode' : 'On-device'} · cancelled`;
-        const partialResult = buildResultFromObservations(
+        const partialResult = await buildResultOffThread(
           runId,
           options.sourceLabel,
           allFaces,
           noFacePaths,
           unreadableFiles,
           doneCount,
-          options.matchThreshold,
+          liveThreshold(),
           partialProviderLabel,
           cacheHits,
-          elapsedSeconds
+          elapsedSeconds,
+          undefined,
+          true,
+          groupingOptions()
         );
         await saveBrowserRun({
           id: runId,
@@ -2165,7 +2115,7 @@ export async function runBrowserFaceSort(
           runType: options.runType ?? 'photos',
           sourceLabel: options.sourceLabel,
           createdAt: Date.now(),
-          matchThreshold: options.matchThreshold,
+          matchThreshold: liveThreshold(),
           provider: partialProviderLabel,
           elapsedSeconds: Number(elapsedSeconds.toFixed(2)),
           imagesPerSec: doneCount && elapsedSeconds > 0 ? Number((doneCount / elapsedSeconds).toFixed(2)) : 0,
@@ -2237,17 +2187,20 @@ export async function runBrowserFaceSort(
     }
   }
 
-  const result = buildResultFromObservations(
+  const result = await buildResultOffThread(
     runId,
     options.sourceLabel,
     allFaces,
     noFacePaths,
     unreadableFiles,
     items.length,
-    options.matchThreshold,
+    liveThreshold(),
     providerLabel,
     cacheHits,
-    elapsedSeconds
+    elapsedSeconds,
+    undefined,
+    true,
+    groupingOptions()
   );
 
   // Build crisp cropped face thumbnails for every person card so they remain instant after reload & in History.
@@ -2284,7 +2237,7 @@ export async function runBrowserFaceSort(
     runType: options.runType ?? 'photos',
     sourceLabel: options.sourceLabel,
     createdAt: Date.now(),
-    matchThreshold: options.matchThreshold,
+    matchThreshold: liveThreshold(),
     provider: providerLabel,
     elapsedSeconds: Number(elapsedSeconds.toFixed(2)),
     imagesPerSec: items.length && elapsedSeconds > 0 ? Number((items.length / elapsedSeconds).toFixed(2)) : 0,

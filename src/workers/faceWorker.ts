@@ -921,7 +921,11 @@ async function detectCrowdTiled(
       collected.push(...fullDets);
     } else {
       const crop = cropRgbaTile(rgba, srcW, tile.x, tile.y, tile.width, tile.height);
-      const tileDets = await detectOnRgba(crop, tile.width, tile.height, inputSize, Math.max(0.32, scoreThresh - 0.08));
+      // A 400px tile gains nothing from being upscaled to 640, and detection cost grows with
+      // input area, so use the smallest supported size that never shrinks the tile.
+      const longest = Math.max(tile.width, tile.height);
+      const tileInput = detOnGpu ? inputSize : Math.min(inputSize, longest <= 320 ? 320 : longest <= 480 ? 480 : 640);
+      const tileDets = await detectOnRgba(crop, tile.width, tile.height, tileInput, Math.max(0.32, scoreThresh - 0.08));
       for (const d of tileDets) {
         collected.push(remapDetectionToImage(d, tile.x, tile.y, srcW, srcH));
       }
@@ -1170,7 +1174,16 @@ self.onmessage = async (event: MessageEvent) => {
 
         const embeddings: number[][] = new Array(alignedList.length);
         const rawEmbNorms: number[] = new Array(alignedList.length).fill(0);
+        // The mirrored second pass doubles recognition time. Only faces clear enough to be
+        // grouped benefit from it; tiny, faint or blurred ones are filed for review anyway.
         const useFlipTTA = msg.retryCloseup !== false || msg.speedProfile === 'responsive';
+        const needsFlip = alignedList.map(
+          ({ det, blurScore }) =>
+            useFlipTTA &&
+            det.score >= 0.52 &&
+            blurScore >= 15 &&
+            Math.max(det.bbox[2] - det.bbox[0], det.bbox[3] - det.bbox[1]) >= 36
+        );
         let usedBatch = false;
         if (recSupportsBatch && alignedList.length > 1) {
           try {
@@ -1197,18 +1210,22 @@ self.onmessage = async (event: MessageEvent) => {
               if (!embDim || embDim * count !== data.length) {
                 throw new Error('Unexpected batched recognition output shape.');
               }
-              if (useFlipTTA) {
+              const flipIdx: number[] = [];
+              for (let b = 0; b < count; b++) if (needsFlip[start + b]) flipIdx.push(b);
+              if (flipIdx.length > 0) {
                 // Keep a copy of unflipped embeddings before reusing the batch scratch buffer.
                 const origCopy = new Float32Array(data.length);
                 origCopy.set(data);
                 for (let b = 0; b < count; b++) {
                   const base = b * embDim;
-                  rawEmbNorms[start + b] = computeVectorL2Norm(origCopy.subarray(base, base + embDim));
+                  const orig = origCopy.subarray(base, base + embDim);
+                  rawEmbNorms[start + b] = computeVectorL2Norm(orig);
+                  embeddings[start + b] = l2NormalizeFloat32(orig);
                 }
-                const flipBuf = getRecBatchScratch(count);
-                for (let b = 0; b < count; b++) {
-                  const aligned = alignedList[start + b].aligned;
-                  const off = b * stride;
+                const flipBuf = getRecBatchScratch(flipIdx.length);
+                for (let j = 0; j < flipIdx.length; j++) {
+                  const aligned = alignedList[start + flipIdx[j]].aligned;
+                  const off = j * stride;
                   for (let y = 0; y < 112; y++) {
                     const rowBase = y * 112;
                     for (let x = 0; x < 112; x++) {
@@ -1220,14 +1237,14 @@ self.onmessage = async (event: MessageEvent) => {
                     }
                   }
                 }
-                const flipTensor = new ort.Tensor('float32', flipBuf, [count, 3, 112, 112]);
+                const flipTensor = new ort.Tensor('float32', flipBuf, [flipIdx.length, 3, 112, 112]);
                 const flipOut = await recSession.run({ [recInputName]: flipTensor });
                 const flipData = flipOut[recOutputName].data as Float32Array;
                 const sum = new Float32Array(embDim);
-                for (let b = 0; b < count; b++) {
-                  const base = b * embDim;
-                  for (let k = 0; k < embDim; k++) sum[k] = origCopy[base + k] + flipData[base + k];
-                  embeddings[start + b] = l2NormalizeFloat32(sum);
+                for (let j = 0; j < flipIdx.length; j++) {
+                  const base = flipIdx[j] * embDim;
+                  for (let k = 0; k < embDim; k++) sum[k] = origCopy[base + k] + flipData[j * embDim + k];
+                  embeddings[start + flipIdx[j]] = l2NormalizeFloat32(sum);
                 }
               } else {
                 for (let b = 0; b < count; b++) {
@@ -1252,7 +1269,7 @@ self.onmessage = async (event: MessageEvent) => {
             const embRaw = recOut[recOutputName].data as Float32Array;
             rawEmbNorms[i] = computeVectorL2Norm(embRaw);
             // Lightweight horizontal-flip test-time augmentation improves beard, glasses, age, and printed-photo matching
-            if (useFlipTTA) {
+            if (needsFlip[i]) {
               const flipped = new Uint8ClampedArray(aligned.length);
               for (let y = 0; y < 112; y++) {
                 for (let x = 0; x < 112; x++) {

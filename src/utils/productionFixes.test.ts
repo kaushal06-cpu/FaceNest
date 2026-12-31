@@ -171,3 +171,24 @@ test('P5: deploy-pages.yml passes VITE_APP_VERSION during production build', () 
   assert.match(yml, /git rev-parse --short HEAD/);
 });
 
+
+test('off-thread grouping returns the same people as grouping in place', async () => {
+  const { buildResultOffThread } = await import('./groupWorkerClient');
+  const { buildResultFromObservations } = await import('./buildResult');
+  const face = (id: string, embedding: number[]) => ({
+    face_id: id,
+    photo_path: `${id}.jpg`,
+    det_score: 0.9,
+    blur_score: 200,
+    face_size_px: 120,
+    embedding,
+  });
+  const faces = [face('a', [1, 0, 0]), face('b', [0.99, 0.05, 0]), face('c', [0, 1, 0]), face('d', [0.05, 0.99, 0])];
+  const args: Parameters<typeof buildResultFromObservations> = ['run', 'test', faces, [], [], 4, 0.34, 'On-device', 0, 1];
+  const inPlace = buildResultFromObservations(...args);
+  const offThread = await buildResultOffThread(...args);
+  assert.deepEqual(
+    offThread.clusters.map((c) => c.face_ids),
+    inPlace.clusters.map((c) => c.face_ids)
+  );
+});

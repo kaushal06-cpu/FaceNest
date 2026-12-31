@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { buildResultOffThread } from '../utils/groupWorkerClient';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -59,7 +60,6 @@ import {
 } from '../utils/knownPeople';
 import type { BackendHealth, EngineImportResult } from '../types/facenest';
 import {
-  buildResultFromObservations,
   matchResumedItems,
   requestScreenWakeLock,
   runBrowserFaceSort,
@@ -292,6 +292,20 @@ export function SortView({
   const [showReviewScreen, setShowReviewScreen] = useState(false);
   const [includeGroupInPersonZip, setIncludeGroupInPersonZip] = useState(true);
   const [speedProfile, setSpeedProfile] = useState<SpeedProfile>('responsive');
+  // Choices as they are right now; a running sort reads these before every photo.
+  const liveSettingsRef = useRef<{
+    fastMode?: boolean;
+    retryCloseup?: boolean;
+    crowdMode?: boolean;
+    speedProfile?: 'responsive' | 'fast';
+    matchThreshold?: number;
+  }>({});
+  liveSettingsRef.current = { fastMode, retryCloseup, crowdMode, speedProfile, matchThreshold };
+  // Strictness also applies to faces already scanned: regroup them shortly after the slider settles.
+  useEffect(() => {
+    const timer = window.setTimeout(() => controllerRef.current?.applyLiveSettings?.(), 200);
+    return () => window.clearTimeout(timer);
+  }, [matchThreshold]);
   const [preferWebGpu, setPreferWebGpu] = useState(false);
   const [keepLocalCopy, setKeepLocalCopy] = useState<boolean>(() => {
     try {
@@ -854,10 +868,10 @@ export function SortView({
 
   const checkedItems = pickedItems.filter((p) => checkedIds.has(p.id));
 
-  const handleShowSavedCheckpointResults = (cp: SortCheckpointState) => {
+  const handleShowSavedCheckpointResults = async (cp: SortCheckpointState) => {
     const elapsedSec = Math.max(0.1, cp.elapsedBeforeMs / 1000);
     const doneCount = Math.max(cp.storedItems.length, cp.completedIds.length);
-    const rebuilt = buildResultFromObservations(
+    const rebuilt = await buildResultOffThread(
       cp.runId,
       sourceLabel ?? 'Resumed sort (partial)',
       cp.allFaces,
@@ -1026,6 +1040,7 @@ export function SortView({
         },
         onProgress: setProgress,
         controllerRef,
+        getLiveSettings: () => liveSettingsRef.current,
       });
       wasRunningRef.current = false;
       setPartialRun(null);
@@ -1129,7 +1144,7 @@ export function SortView({
 
       if (activeBrowserRun) {
         const currentConstraints = loadClusteringConstraints();
-        const rebuilt = buildResultFromObservations(
+        const rebuilt = await buildResultOffThread(
           activeBrowserRun.id,
           activeBrowserRun.sourceLabel,
           activeBrowserRun.result.all_faces ?? [],
@@ -1952,6 +1967,7 @@ export function SortView({
         onFallbackNotice: (reason) => setNotice(reason),
         onProgress: setProgress,
         controllerRef,
+        getLiveSettings: () => liveSettingsRef.current,
       });
       wasRunningRef.current = false;
       onBrowserRunReady(updatedRun);

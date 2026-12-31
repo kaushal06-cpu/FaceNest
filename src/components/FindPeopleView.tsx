@@ -283,6 +283,9 @@ export function FindPeopleView({
   const [crowdTilesEnabled, setCrowdTilesEnabled] = useState(true);
   const [videoFps, setVideoFps] = useState<number>(2);
   const [speedProfile, setSpeedProfile] = useState<SpeedProfile>('fast');
+  // A running search reads these before every photo, page and frame.
+  const liveScanRef = useRef({ crowdTilesEnabled, speedProfile });
+  liveScanRef.current = { crowdTilesEnabled, speedProfile };
   const [confidentThreshold, setConfidentThreshold] = useState<number>(
     DEFAULT_FIND_CONFIDENT_THRESHOLD
   );
@@ -1633,6 +1636,7 @@ export function FindPeopleView({
           if (cancelScanRef.current) break;
           const item = imageFiles[imgIdx++];
           try {
+            const { crowdTilesEnabled, speedProfile } = liveScanRef.current;
             const res = await analyzeBlobWithSlot(slot, item.file, {
               name: item.file.name,
               inputSize: crowdTilesEnabled ? 640 : 640,
@@ -1732,6 +1736,7 @@ export function FindPeopleView({
               if (cancelScanRef.current) break;
               const page = pages[pIdx++];
               const pageId = `${pdfItem.id}_p${page.pageNumber}`;
+              const { crowdTilesEnabled, speedProfile } = liveScanRef.current;
               const res = await analyzeBlobWithSlot(slot, page.blob, {
                 name: page.name,
                 inputSize: 640,
@@ -1829,6 +1834,7 @@ export function FindPeopleView({
           ) => {
             if (cancelScanRef.current) return;
             const frameId = `${vidItem.id}_t${Math.round(frame.timestampSeconds * 100)}`;
+            const { crowdTilesEnabled, speedProfile } = liveScanRef.current;
             const res = await analyzeBlobWithSlot(slot, frame.blob, {
               name: `${vidItem.file.name}_${formatTimecode(frame.timestampSeconds)}`,
               inputSize: 640,
